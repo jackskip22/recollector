@@ -1,0 +1,34 @@
+{
+  "name": "recollector",
+  "version": "0.1.0-alpha.0",
+  "description": "Minimal intent and open-work record system for agent leads",
+  "keywords": [
+    "agents",
+    "ai-agents",
+    "coding-agent",
+    "intent",
+    "decisions",
+    "records",
+    "git",
+    "cli"
+  ],
+  "license": "MIT",
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/jackskip22/recollector.git"
+  },
+  "homepage": "https://github.com/jackskip22/recollector",
+  "type": "module",
+  "bin": {
+    "recollector": "recollector.mjs"
+  },
+  "engines": {
+    "node": ">=22"
+  },
+  "files": [
+    "recollector.mjs",
+    "mail.mjs",
+    "README.md",
+    "LICENSE"
+  ]
+}
