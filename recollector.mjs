@@ -1,18 +1,22 @@
 #!/usr/bin/env node
-// recollector.mjs: minimal zero-dependency intent and open-work record tool for agent leads (Node 22, MIT).
+// recollector.mjs: minimal zero-dependency record tool for agent leads (Node 22, MIT).
+// Three structured docs read in pieces (intent, open work, procedures), one short HANDOFF.md
+// read whole outside the tool, plus an optional Git-plumbing team mail add-on.
 //
 // Commands:
 //   recollector init [--mail]
 //   recollector brief [--all] [--limit N] [--full] <words...>
 //   recollector now [--days N] [--full]
 //   recollector word [--tags a,b] [--context "..."] <verbatim text...>
-//   recollector decide --area <area> --title "..." [--name slug] [--words cite,...] [--supersedes id,...] [--kind decision|declined] [--tags a,b] [--body "..."]
-//   recollector decide --expire <area/name> [--reason "..."]
+//   recollector intent --area <area> --title "..." [--name slug] [--words cite,...] [--supersedes id,...] [--kind intent|declined|principle] [--tags a,b] [--body "..."]
+//   recollector intent --expire <area/name> [--reason "..."]
 //   recollector item open --title "..." --area <area> --holder "..." [--status ...] [--where "..."] [--next "..."] [--done-when "..."]
 //   recollector item move|update|done|close|decline <id> [--status ...] [--holder "..."] [--where "..."] [--next "..."] [--done-when "..."] [--note "..."] [--outcome "..."]
+//   recollector procedure --title "..." --when "..." [--name slug] [--words cite,...] [--tags a,b] [--body "..."] [--update]
+//   recollector procedure update <id> [--title "..."] [--when "..."] [--words cite,...] [--tags a,b] [--body "..."] [--note "..."]
 //   recollector check [--strict]
 //   recollector render [--check]
-//   recollector mail <send|list|read|done> ...   (optional add-on; enabled with recollector init --mail)
+//   recollector mail <send|list|read|done|clean|check|restore> ...   (optional add-on; enabled with recollector init --mail)
 
 import {existsSync, mkdirSync, readdirSync, readFileSync, writeFileSync} from 'node:fs';
 import {dirname, join, resolve} from 'node:path';
@@ -29,8 +33,8 @@ export const DEFAULT_STATUSES = [
 ];
 const ACTIVE_STATUSES = new Set(['running', 'waiting on the owner', 'blocked', 'queued']);
 const CLOSED_STATUSES = new Set(['done', 'declined']);
-const DECISION_KINDS = new Set(['decision', 'declined']);
-const DECISION_STATUSES = new Set(['live', 'superseded', 'expired']);
+const INTENT_KINDS = new Set(['intent', 'declined', 'principle']);
+const INTENT_STATUSES = new Set(['live', 'superseded', 'expired']);
 
 const STATUS_ALIASES = new Map([
   ['waiting', 'waiting on the owner'],
@@ -41,7 +45,7 @@ const STATUS_ALIASES = new Map([
   ['closed', 'done'],
 ]);
 
-export const DECISION_KEY_ORDER = [
+export const INTENT_KEY_ORDER = [
   'id', 'title', 'area', 'kind', 'status', 'since', 'updated',
   'owner_decision', 'status_inferred', 'words', 'supersedes', 'superseded_by',
   'tags', 'view', 'section', 'order',
@@ -50,6 +54,10 @@ export const DECISION_KEY_ORDER = [
 export const WORK_KEY_ORDER = [
   'id', 'title', 'area', 'status', 'holder', 'where', 'next', 'done_when',
   'updated', 'status_inferred', 'tags', 'view', 'section', 'order',
+];
+
+export const PROCEDURE_KEY_ORDER = [
+  'id', 'title', 'when', 'updated', 'words', 'tags', 'section', 'order',
 ];
 
 export function systemTimezone() {
@@ -81,9 +89,22 @@ export function loadConfig(root) {
   const areas = Array.isArray(raw.areas) && raw.areas.length ? raw.areas : ['general'];
   const statuses = Array.isArray(raw.statuses) && raw.statuses.length ? raw.statuses : DEFAULT_STATUSES;
   const views = Array.isArray(raw.views) ? raw.views : [
-    {id: 'decisions', type: 'decisions', path: 'docs/decisions.md', title: 'Decisions', intro: 'Standing live decisions.', sections: []},
-    {id: 'work', type: 'work', path: 'docs/open-work.md', title: 'Open work', intro: 'Live work items.', sections: []},
+    {id: 'intent', type: 'intent', path: 'docs/intent.md', title: 'Intent', intro: 'Standing intent: verbatim quotes with minimal notes.', sections: []},
+    {id: 'open-work', type: 'work', path: 'docs/open-work.md', title: 'Open work', intro: 'Live work items.', sections: []},
+    {id: 'procedures', type: 'procedures', path: 'docs/procedures.md', title: 'Procedures', intro: 'Step-by-step recipes followed before an action.', sections: []},
   ];
+  const logs = Array.isArray(raw.logs) ? raw.logs : [];
+  const mail = raw.mail && raw.mail.enabled === true
+    ? {
+        enabled: true,
+        branch: 'mail',
+        remote: 'origin',
+        folder: 'mail',
+        alarmFraction: 0.25,
+        alarmMaxFiles: 20,
+        ...raw.mail,
+      }
+    : (raw.mail || null);
   return {
     recordsDir: raw.recordsDir || 'records',
     timezone,
@@ -93,7 +114,8 @@ export function loadConfig(root) {
     statuses,
     statusSet: new Set(statuses),
     views,
-    mail: raw.mail || null,
+    logs,
+    mail,
     raw,
     configPath: existsSync(configPath) ? configPath : null,
   };
@@ -311,12 +333,13 @@ export function loadWords(root, cfg) {
   return {byDay, byCite, allEntries, parseErrors};
 }
 
-export function loadDecisions(root, cfg) {
-  const dir = join(root, cfg.recordsDir, 'decisions');
+export function loadIntent(root, cfg) {
+  const dir = join(root, cfg.recordsDir, 'intent');
   const items = [];
   const byId = new Map();
   const parseErrors = [];
   const prefixParts = cfg.recordsDir.split('/').filter(Boolean).length + 1;
+  const defView = defaultIntentViewId(cfg);
 
   for (const file of listMarkdownFiles(dir)) {
     const rel = file.slice(root.length + 1);
@@ -334,8 +357,8 @@ export function loadDecisions(root, cfg) {
       id: meta.id || expectedId,
       title: meta.title || '',
       area: meta.area || expectedArea,
-      kind: meta.kind || 'decision',
-      status: meta.status || '',
+      kind: meta.kind || 'intent',
+      status: meta.status || 'live',
       since: meta.since || '',
       updated: meta.updated || '',
       owner_decision: meta.owner_decision || '',
@@ -344,7 +367,7 @@ export function loadDecisions(root, cfg) {
       supersedes: parseList(meta.supersedes),
       superseded_by: meta.superseded_by || '',
       tags: parseList(meta.tags),
-      view: meta.view || 'none',
+      view: meta.view || defView,
       section: meta.section || '',
       order: meta.order !== undefined ? Number(meta.order) : 999999,
       meta,
@@ -374,8 +397,8 @@ export function loadWork(root, cfg) {
       expectedId,
       id: meta.id || expectedId,
       title: meta.title || '',
-      area: meta.area || '',
-      status: meta.status || '',
+      area: meta.area || cfg.areas[0] || 'general',
+      status: meta.status || 'running',
       holder: meta.holder || '',
       where: meta.where || '',
       next: meta.next || '',
@@ -395,14 +418,46 @@ export function loadWork(root, cfg) {
   return {items, byId, parseErrors};
 }
 
-function defaultDecisionViewId(cfg) {
-  const v = cfg.views.find(x => x.type === 'decisions');
-  return v ? v.id : 'decisions';
+export function loadProcedures(root, cfg) {
+  const dir = join(root, cfg.recordsDir, 'procedures');
+  const items = [];
+  const byId = new Map();
+  const parseErrors = [];
+
+  for (const file of listMarkdownFiles(dir)) {
+    const rel = file.slice(root.length + 1);
+    const expectedId = rel.split('/').pop().replace(/\.md$/, '');
+    const {meta, body, error} = parseFrontMatter(readFileSync(file, 'utf8'));
+    if (error) { parseErrors.push({file: rel, error}); continue; }
+    const entry = {
+      file: rel,
+      absPath: file,
+      expectedId,
+      id: meta.id || expectedId,
+      title: meta.title || '',
+      when: meta.when || '',
+      updated: meta.updated || '',
+      words: parseList(meta.words),
+      tags: parseList(meta.tags),
+      section: meta.section || '',
+      order: meta.order !== undefined ? Number(meta.order) : 999999,
+      meta,
+      body,
+    };
+    items.push(entry);
+    byId.set(entry.id, entry);
+  }
+  return {items, byId, parseErrors};
+}
+
+function defaultIntentViewId(cfg) {
+  const v = cfg.views.find(x => x.type === 'intent');
+  return v ? v.id : 'intent';
 }
 
 function defaultWorkViewId(cfg) {
   const v = cfg.views.find(x => x.type === 'work');
-  return v ? v.id : 'work';
+  return v ? v.id : 'open-work';
 }
 
 function isLiveWork(w, cfg) {
@@ -489,19 +544,78 @@ export function clip(str, max = 120) {
 const AGENTS_SECTION_START = '<!-- recollector:start -->';
 const AGENTS_SECTION_END = '<!-- recollector:end -->';
 
+const HANDOFF_TEMPLATE = `# Handoff
+
+Keep this file short (about one page) and read it whole at every start and after every compaction. Update it directly when things change. \`recollector\` never parses, ranks, or renders it.
+
+## Who is who
+
+- Owner: <name and how they prefer updates>
+- Lead agent: <role and active branch>
+- Other agents: <names and responsibilities>
+
+## Where things are
+
+- Workspace branch: \`<branch>\`
+- Records: \`records/\` (\`words/\`, \`intent/\`, \`work/\`, \`procedures/\`)
+- Rendered docs: \`docs/intent.md\`, \`docs/open-work.md\`, \`docs/procedures.md\`
+- Key files and tools: <paths>
+
+## Three things that matter now
+
+1. <highest-priority goal or blocker>
+2. <second priority>
+3. <third priority>
+
+## How to start
+
+1. Read this file whole at every start and after every compaction.
+2. Run \`recollector now\` (or read \`docs/open-work.md\` if you have only file access).
+3. Before planning or acting on any topic, run \`recollector brief <topic words>\`.
+`;
+
+function buildMailGuardWorkflow(branch) {
+  return `name: Recollector mail wipe guard
+
+on:
+  push:
+    branches:
+      - ${branch}
+
+permissions:
+  contents: write
+
+jobs:
+  mail-guard:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+      - name: Check mail branch for unrecorded bulk deletions
+        run: |
+          git config user.name "recollector-mail-guard"
+          git config user.email "recollector-mail-guard@users.noreply.github.com"
+          npx --yes recollector mail check --write-alerts
+`;
+}
+
 function buildAgentsSection(withMail) {
   const lines = [
     AGENTS_SECTION_START,
     '## Records',
     '',
-    'Use `recollector` for standing decisions, owner words, and open work:',
-    '- Before planning any work, run `recollector brief <topic words>` and read what it prints.',
-    '- After a restart or compaction, run `recollector now`.',
-    '- Record the owner\'s words verbatim in the same turn with `recollector word "<words>"`, then link them with `recollector decide`.',
-    '- Track work items with `recollector item`, validate with `recollector check`, and regenerate live views with `recollector render`.',
+    'This repository uses `recollector` for intent, open work, procedures, and one short hand-off file. Every record is plain Markdown in Git, usable through the CLI or with plain file reads and writes:',
+    '- Read `HANDOFF.md` whole at every start and after every compaction, then run `recollector now`.',
+    '- Before planning or acting on any topic, run `recollector brief <topic words>` and follow matching procedures and intent entries.',
+    '- Record the owner\'s words verbatim in the same turn with `recollector word "<words>"`, then record standing intent with `recollector intent` (minimal note plus verbatim quotes; use `--kind principle` for standing principles).',
+    '- Track tasks with `recollector item`, keep how-to recipes current with `recollector procedure` (fix a mistake by updating the procedure), validate with `recollector check`, and refresh `docs/intent.md`, `docs/open-work.md`, and `docs/procedures.md` with `recollector render`.',
   ];
   if (withMail) {
-    lines.push('- Coordinate with other agents on the mail branch via `recollector mail list <name>`, `send`, `read`, and `done`.');
+    lines.push('- Coordinate across agents on the mail branch (`mail/<name>/`) via `recollector mail list`, `send`, `read`, `done`, `clean`, `check`, and `restore` — or by reading and writing plain files directly.');
   }
   lines.push(AGENTS_SECTION_END);
   return lines.join('\n');
@@ -511,8 +625,18 @@ function cmdInit(root, flags) {
   const withMail = Boolean(flags.mail);
   const recDir = join(root, 'records');
   mkdirSync(join(recDir, 'words'), {recursive: true});
-  mkdirSync(join(recDir, 'decisions', 'general'), {recursive: true});
+  mkdirSync(join(recDir, 'intent', 'general'), {recursive: true});
   mkdirSync(join(recDir, 'work'), {recursive: true});
+  mkdirSync(join(recDir, 'procedures'), {recursive: true});
+
+  const defaultMailCfg = {
+    enabled: true,
+    branch: 'mail',
+    remote: 'origin',
+    folder: 'mail',
+    alarmFraction: 0.25,
+    alarmMaxFiles: 20,
+  };
 
   const cfgPath = join(recDir, 'config.json');
   let cfgData;
@@ -521,7 +645,7 @@ function cmdInit(root, flags) {
     cfgData = JSON.parse(readFileSync(cfgPath, 'utf8'));
     cfgStatus = 'kept existing';
     if (withMail && !cfgData.mail) {
-      cfgData.mail = {enabled: true, branch: 'mail', remote: 'origin', folder: 'mail'};
+      cfgData.mail = defaultMailCfg;
       writeFileSync(cfgPath, JSON.stringify(cfgData, null, 2) + '\n');
       cfgStatus = 'updated with mail add-on';
     }
@@ -530,11 +654,30 @@ function cmdInit(root, flags) {
       areas: ['general'],
       timezone: systemTimezone(),
     };
-    if (withMail) {
-      cfgData.mail = {enabled: true, branch: 'mail', remote: 'origin', folder: 'mail'};
-    }
+    if (withMail) cfgData.mail = defaultMailCfg;
     writeFileSync(cfgPath, JSON.stringify(cfgData, null, 2) + '\n');
     cfgStatus = 'created';
+  }
+
+  const handoffPath = join(root, 'HANDOFF.md');
+  let handoffStatus;
+  if (existsSync(handoffPath)) {
+    handoffStatus = 'kept existing';
+  } else {
+    writeFileSync(handoffPath, HANDOFF_TEMPLATE);
+    handoffStatus = 'created template';
+  }
+
+  let workflowStatus = null;
+  if (withMail) {
+    const wfPath = join(root, '.github', 'workflows', 'recollector-mail-guard.yml');
+    if (existsSync(wfPath)) {
+      workflowStatus = 'kept existing';
+    } else {
+      mkdirSync(dirname(wfPath), {recursive: true});
+      writeFileSync(wfPath, buildMailGuardWorkflow(cfgData.mail?.branch || 'mail'));
+      workflowStatus = 'created';
+    }
   }
 
   const agentsPath = join(root, 'AGENTS.md');
@@ -567,19 +710,57 @@ function cmdInit(root, flags) {
 
   console.log(`initialized recollector in ${root}`);
   console.log(`  records/config.json: ${cfgStatus} (timezone: ${cfgData.timezone || systemTimezone()}, areas: ${(cfgData.areas || ['general']).join(', ')})`);
+  console.log(`  HANDOFF.md: ${handoffStatus}`);
+  if (workflowStatus) console.log(`  .github/workflows/recollector-mail-guard.yml: ${workflowStatus}`);
   console.log(`  AGENTS.md: ${agentsStatus}`);
 }
 
 // ── Command: brief ───────────────────────────────────────────────────────────
 
+const ACTION_VERBS = new Set([
+  'how', 'procedure', 'procedures', 'recipe', 'recipes', 'checklist', 'runbook', 'steps',
+  'add', 'adding', 'archive', 'archiving', 'audit', 'auditing', 'bank', 'banking',
+  'bench', 'benchmark', 'benchmarking', 'boot', 'booting', 'build', 'building', 'bundle', 'bundling',
+  'capture', 'capturing', 'check', 'checking', 'clean', 'cleaning', 'close', 'closing',
+  'compare', 'comparing', 'compile', 'compiling', 'configure', 'configuring',
+  'continue', 'continuing', 'copy', 'copying', 'create', 'creating', 'cut', 'cutting',
+  'debug', 'debugging', 'decode', 'decoding', 'delete', 'deleting', 'deploy', 'deploying',
+  'dispatch', 'dispatching', 'download', 'downloading', 'edit', 'editing', 'encode', 'encoding',
+  'fetch', 'fetching', 'file', 'filing', 'fix', 'fixing', 'fold', 'folding', 'format', 'formatting',
+  'gate', 'gating', 'generate', 'generating', 'halt', 'halting', 'init', 'initialize',
+  'install', 'installing', 'kill', 'killing', 'launch', 'launching', 'link', 'linking',
+  'mail', 'mailing', 'measure', 'measuring', 'merge', 'merging', 'migrate', 'migrating',
+  'move', 'moving', 'open', 'opening', 'pack', 'packing', 'package', 'packaging',
+  'patch', 'patching', 'pin', 'pinning', 'post', 'posting', 'prepare', 'preparing',
+  'profile', 'profiling', 'prove', 'proving', 'publish', 'publishing', 'pull', 'pulling',
+  'push', 'pushing', 'queue', 'queuing', 'read', 'reading', 'rebase', 'rebasing',
+  'rebuild', 'rebuilding', 'recover', 'recovering', 'recreate', 'recreating',
+  'reissue', 'reissuing', 'release', 'releasing', 'remove', 'removing', 'render', 'rendering',
+  'repair', 'repairing', 'replay', 'replaying', 'reproduce', 'reproducing', 'reset', 'resetting',
+  'restart', 'restarting', 'restore', 'restoring', 'resume', 'resuming', 'review', 'reviewing',
+  'run', 'running', 'save', 'saving', 'score', 'scoring', 'scrub', 'scrubbing',
+  'send', 'sending', 'serve', 'serving', 'set', 'setup', 'ship', 'shipping', 'sign', 'signing',
+  'stage', 'staging', 'start', 'starting', 'stop', 'stopping', 'submit', 'submitting',
+  'switch', 'switching', 'tag', 'tagging', 'test', 'testing', 'train', 'training',
+  'unpack', 'unpacking', 'update', 'updating', 'upload', 'uploading', 'verify', 'verifying',
+  'watch', 'watching', 'write', 'writing',
+]);
+
+const QUERY_FILLER = new Set(['how', 'to', 'a', 'an', 'the']);
+
 function tokenizeQuery(words) {
   const raw = words.join(' ').trim();
-  if (!raw) return {phrase: '', terms: []};
-  const terms = raw.toLowerCase()
-    .split(/\s+/)
-    .map(t => t.replace(/^[^a-z0-9/@.#_-]+|[^a-z0-9/@.#_-]+$/g, ''))
-    .filter(Boolean);
-  return {phrase: raw.toLowerCase(), terms: [...new Set(terms)]};
+  if (!raw) return {phrase: '', rawTerms: [], terms: [], isAction: false};
+  const rawTerms = [...new Set(
+    raw.toLowerCase()
+      .split(/\s+/)
+      .map(t => t.replace(/^[^a-z0-9/@.#_-]+|[^a-z0-9/@.#_-]+$/g, ''))
+      .filter(Boolean),
+  )];
+  const contentTerms = rawTerms.filter(t => !QUERY_FILLER.has(t));
+  const terms = contentTerms.length >= 2 ? contentTerms : rawTerms;
+  const isAction = rawTerms.some(t => ACTION_VERBS.has(t));
+  return {phrase: raw.toLowerCase(), rawTerms, terms, isAction};
 }
 
 function escapeRe(s) {
@@ -588,14 +769,16 @@ function escapeRe(s) {
 
 function scoreCandidate(cand, query, todayMs) {
   const titleL = (cand.title || '').toLowerCase();
+  const whenL = (cand.when || '').toLowerCase();
   const idL = (cand.id || '').toLowerCase();
   const tagsL = (cand.tags || []).map(t => t.toLowerCase());
   const tagsJoin = tagsL.join(' ');
   const bodyL = (cand.body || '').toLowerCase();
-  const allText = `${titleL} ${idL} ${tagsJoin} ${bodyL}`;
+  const allText = `${titleL} ${whenL} ${idL} ${tagsJoin} ${bodyL}`;
 
   let matchedTerms = 0;
   let titleTagHits = 0;
+  let whenHits = 0;
   let score = 0;
 
   for (const term of query.terms) {
@@ -604,6 +787,7 @@ function scoreCandidate(cand, query, todayMs) {
     const wbRe = new RegExp(`(?:^|[^a-z0-9])${escapeRe(term)}(?:$|[^a-z0-9])`);
     const inTagExact = tagsL.includes(term);
     const inTagSub = !inTagExact && tagsL.some(t => t.includes(term));
+    const inWhen = whenL && whenL.includes(term);
     const inTitle = titleL.includes(term);
     const inId = idL.includes(term);
     const inBody = bodyL.includes(term);
@@ -611,10 +795,12 @@ function scoreCandidate(cand, query, todayMs) {
     if (inTagExact) { score += 75; titleTagHits++; }
     else if (inTagSub) { score += 45; titleTagHits++; }
 
+    if (inWhen) { score += wbRe.test(whenL) ? 68 : 46; titleTagHits++; whenHits++; }
+
     if (inTitle) { score += wbRe.test(titleL) ? 65 : 45; titleTagHits++; }
     else if (inId) { score += wbRe.test(idL) ? 55 : 38; titleTagHits++; }
 
-    if (inBody && !inTitle && !inId && !inTagExact && !inTagSub) {
+    if (inBody && !inTitle && !inWhen && !inId && !inTagExact && !inTagSub) {
       score += wbRe.test(bodyL) ? 14 : 9;
     } else if (inBody) {
       score += 4;
@@ -626,7 +812,7 @@ function scoreCandidate(cand, query, todayMs) {
   if (!allMatched) return {allMatched: false, matchedTerms, score};
 
   if (query.terms.length > 1) {
-    if (titleL.includes(query.phrase) || idL.includes(query.phrase)) score += 90;
+    if (titleL.includes(query.phrase) || whenL.includes(query.phrase) || idL.includes(query.phrase)) score += 90;
     else if (bodyL.includes(query.phrase)) score += 20;
   }
   if (titleTagHits >= query.terms.length) score += 40;
@@ -638,8 +824,92 @@ function scoreCandidate(cand, query, todayMs) {
     score += Math.max(0, 32 - Math.min(ageDays, 64) * 0.5);
   }
 
-  score += cand.typeBonus || 0;
+  let typeBonus = cand.typeBonus || 0;
+  if (cand.kind === 'procedure') {
+    if (query.isAction) typeBonus = (whenHits > 0 || titleTagHits > 0) ? 110 : 52;
+    else if (whenHits >= query.terms.length) typeBonus = 44;
+  }
+  score += typeBonus;
   return {allMatched: true, matchedTerms, score};
+}
+
+function loadConfiguredLogs(root, cfg, {includeAll, now}) {
+  const out = [];
+  for (const logCfg of cfg.logs || []) {
+    if (!logCfg || !logCfg.path) continue;
+    if (logCfg.archiveOnly && !includeAll) continue;
+    const abs = join(root, logCfg.path);
+    if (!existsSync(abs)) continue;
+    const text = readFileSync(abs, 'utf8');
+    const lines = text.split('\n');
+    const labelBase = logCfg.label || 'LOG';
+    const baseTag = logCfg.tag || 'log';
+    const bonus = typeof logCfg.typeBonus === 'number' ? logCfg.typeBonus : 8;
+
+    if (logCfg.format === 'numbered') {
+      let cur = null;
+      const flush = () => {
+        if (!cur) return;
+        const bold = /\*\*(.+?)\*\*/.exec(cur.text);
+        const title = bold ? bold[1] : clip(cur.text, 90);
+        out.push({
+          kind: 'log',
+          label: `${labelBase} #${cur.num}`,
+          id: `${baseTag}-${cur.num}`,
+          title,
+          tags: [baseTag, String(cur.num), `${baseTag} ${cur.num}`],
+          body: cur.text,
+          date: extractLatestDateFromText(cur.text, now.year, now.dateStr),
+          file: `${logCfg.path}#L${cur.line}`,
+          typeBonus: bonus,
+          summary: clip(title, 95),
+        });
+        cur = null;
+      };
+      for (let i = 0; i < lines.length; i++) {
+        const line = lines[i];
+        const m = /^(\d+)\.\s+(.*)/.exec(line);
+        if (m) { flush(); cur = {num: Number(m[1]), line: i + 1, text: m[2]}; continue; }
+        if (cur && (/^\s+\S/.test(line) || (line.trim() && !line.startsWith('#')))) { cur.text += ' ' + line.trim(); continue; }
+        flush();
+      }
+      flush();
+    } else {
+      const rows = [];
+      const latest = new Map();
+      for (let i = 0; i < lines.length; i++) {
+        const line = lines[i];
+        if (!line.trim() || line.startsWith('#')) continue;
+        const cols = line.split('\t');
+        const row = {key: cols[0] || `L${i + 1}`, cols, line: i + 1, raw: line};
+        rows.push(row);
+        latest.set(row.key, row);
+      }
+      const chosen = (logCfg.latestOnly && !includeAll) ? [...latest.values()] : rows;
+      for (const r of chosen) {
+        const col2 = r.cols[2] || '';
+        const tail = r.cols.slice(3).join(' ');
+        const label = logCfg.stateColumn !== undefined && r.cols[logCfg.stateColumn]
+          ? `${labelBase}:${r.cols[logCfg.stateColumn]}`
+          : labelBase;
+        out.push({
+          kind: 'log',
+          label,
+          id: r.key,
+          title: r.key,
+          tags: [baseTag, ...(col2 ? [col2] : [])],
+          body: r.raw,
+          date: extractLatestDateFromText(r.raw, now.year, now.dateStr),
+          file: `${logCfg.path}#L${r.line}`,
+          typeBonus: bonus,
+          summary: tail
+            ? `${r.key} (${clip(col2, 24)}): ${clip(tail, 68)}`
+            : clip(r.raw.replace(/\t+/g, ' | '), 100),
+        });
+      }
+    }
+  }
+  return out;
 }
 
 function cmdBrief(root, cfg, flags, pos, hooks) {
@@ -654,22 +924,41 @@ function cmdBrief(root, cfg, flags, pos, hooks) {
   const todayMs = Date.parse(`${now.dateStr}T12:00:00Z`);
   const candidates = [];
 
-  for (const d of loadDecisions(root, cfg).items) {
+  for (const p of loadProcedures(root, cfg).items) {
+    const date = (p.updated ? p.updated.slice(0, 10) : '') || extractLatestDateFromText(p.body, now.year, now.dateStr);
+    candidates.push({
+      kind: 'procedure',
+      label: 'PROCEDURE',
+      id: p.id,
+      title: p.title,
+      when: p.when,
+      tags: [...p.tags, 'procedure'],
+      body: p.body,
+      date,
+      file: p.file,
+      typeBonus: 34,
+      summary: p.when ? `${p.title} — when: ${clip(p.when, 65)}` : (p.title || clip(p.body, 90)),
+    });
+  }
+
+  for (const d of loadIntent(root, cfg).items) {
     if (!includeAll && d.status !== 'live') continue;
     const isDeclined = d.kind === 'declined';
+    const isPrinciple = d.kind === 'principle';
     const label = isDeclined
       ? (d.status === 'live' ? 'DECLINED' : `DECLINED ${d.status}`)
-      : `DECISION ${d.status}`;
+      : (isPrinciple ? `PRINCIPLE ${d.status}` : `INTENT ${d.status}`);
     const date = d.since || (d.updated ? d.updated.slice(0, 10) : '') || extractLatestDateFromText(d.body, now.year, now.dateStr);
     candidates.push({
+      kind: 'intent',
       label,
       id: d.id,
       title: d.title,
-      tags: [...d.tags, d.area, ...(isDeclined ? ['declined'] : [])],
+      tags: [...d.tags, d.area, ...(isDeclined ? ['declined'] : []), ...(isPrinciple ? ['principle'] : [])],
       body: d.body,
       date,
       file: d.file,
-      typeBonus: d.status === 'live' ? (isDeclined ? 38 : 42) : -12,
+      typeBonus: d.status === 'live' ? (isPrinciple ? 46 : (isDeclined ? 38 : 42)) : -12,
       summary: d.title || clip(d.body, 90),
     });
   }
@@ -679,6 +968,7 @@ function cmdBrief(root, cfg, flags, pos, hooks) {
     if (!includeAll && !live) continue;
     const date = (w.updated ? w.updated.slice(0, 10) : '') || extractLatestDateFromText(`${w.where} ${w.next} ${w.body}`, now.year, now.dateStr);
     candidates.push({
+      kind: 'work',
       label: `WORK ${w.status}`,
       id: w.id,
       title: w.title,
@@ -686,13 +976,14 @@ function cmdBrief(root, cfg, flags, pos, hooks) {
       body: `${w.holder} ${w.where} ${w.next} ${w.done_when} ${w.body}`,
       date,
       file: w.file,
-      typeBonus: live ? (w.status === 'parked' ? 28 : 36) : -14,
+      typeBonus: live ? (query.isAction ? 30 : (w.status === 'parked' ? 28 : 36)) : -14,
       summary: `${w.title}${w.holder ? ` [${w.holder}]` : ''}${w.next ? ` — next: ${clip(w.next, 55)}` : ''}`,
     });
   }
 
   for (const w of loadWords(root, cfg).allEntries) {
     candidates.push({
+      kind: 'words',
       label: 'WORDS',
       id: w.cite,
       title: w.date,
@@ -703,6 +994,10 @@ function cmdBrief(root, cfg, flags, pos, hooks) {
       typeBonus: 16,
       summary: `"${clip(w.quote, 95)}"`,
     });
+  }
+
+  if (cfg.logs.length) {
+    candidates.push(...loadConfiguredLogs(root, cfg, {includeAll, now}));
   }
 
   if (hooks?.extraBrief) {
@@ -740,6 +1035,7 @@ function cmdBrief(root, cfg, flags, pos, hooks) {
     const datePart = cand.date ? ` (${cand.date})` : '';
     if (full) {
       console.log(`\n[${cand.label}] ${cand.id}${datePart} — ${cand.file}`);
+      if (cand.when) console.log(`  when: ${cand.when}`);
       console.log(`  ${cand.summary}`);
       const cleanBody = cand.body.trim();
       if (cleanBody && cleanBody !== cand.summary) console.log('  ' + cleanBody.split('\n').join('\n  '));
@@ -756,11 +1052,25 @@ function primaryHolder(holder) {
   return clip(first, 24) || 'unassigned';
 }
 
-function cmdNow(root, cfg, flags) {
+async function cmdNow(root, cfg, flags) {
   const now = nowInZone(cfg);
   const full = Boolean(flags.full);
   const days = flags.days !== undefined ? Math.max(1, Number(flags.days)) : 2;
   if (Number.isNaN(days)) fail('invalid --days value');
+
+  if (cfg.mail && cfg.mail.enabled === true) {
+    try {
+      const {checkMailAlerts, formatMailAlerts} = await import('./mail.mjs');
+      const alertRes = checkMailAlerts(root, cfg.mail, {fetch: true});
+      if (alertRes.alerts.length) {
+        for (const line of formatMailAlerts(alertRes.alerts)) console.log(line);
+      }
+    } catch { /* non-blocking if mail branch unavailable */ }
+  }
+
+  const principles = loadIntent(root, cfg).items
+    .filter(d => d.status === 'live' && d.kind === 'principle')
+    .sort((a, b) => a.order - b.order || a.id.localeCompare(b.id));
 
   const liveWork = loadWork(root, cfg).items.filter(w => isLiveWork(w, cfg));
   const waiting = liveWork.filter(w => w.status === 'waiting on the owner');
@@ -786,9 +1096,18 @@ function cmdNow(root, cfg, flags) {
   }
   const holderGroups = [...byHolder.entries()].sort((a, b) => b[1].length - a[1].length || a[0].localeCompare(b[0]));
 
-  console.log(`recollector now — ${now.stamp} | waiting: ${waiting.length} | blocked: ${blocked.length} | running: ${running.length} | queued: ${queued.length} | parked: ${parked.length}`);
+  const hasPrin = principles.length > 0;
+  const prinPart = hasPrin ? ` | principles: ${principles.length}` : '';
+  console.log(`recollector now — ${now.stamp}${prinPart} | waiting: ${waiting.length} | blocked: ${blocked.length} | running: ${running.length} | queued: ${queued.length} | parked: ${parked.length}`);
 
-  const waitCap = full ? waiting.length : 5;
+  if (hasPrin) {
+    const prinCap = full ? principles.length : 4;
+    console.log(`PRINCIPLES (${principles.length}):`);
+    for (const p of principles.slice(0, prinCap)) console.log(clip(`  - ${p.id}: ${p.title}`, 120));
+    if (principles.length > prinCap) console.log(`  ... (+${principles.length - prinCap} more; recollector now --full)`);
+  }
+
+  const waitCap = full ? waiting.length : (hasPrin ? 4 : 5);
   console.log(`WAITING ON THE OWNER (${waiting.length}):`);
   if (!waiting.length) console.log('  (none)');
   else {
@@ -796,7 +1115,7 @@ function cmdNow(root, cfg, flags) {
     if (waiting.length > waitCap) console.log(`  ... (+${waiting.length - waitCap} more; recollector now --full)`);
   }
 
-  const blockCap = full ? blocked.length : 4;
+  const blockCap = full ? blocked.length : (hasPrin ? 3 : 4);
   console.log(`BLOCKED (${blocked.length}):`);
   if (!blocked.length) console.log('  (none)');
   else {
@@ -812,7 +1131,7 @@ function cmdNow(root, cfg, flags) {
       for (const w of list) console.log(clip(`    - ${w.id}: ${w.title}${w.next ? ` -> ${w.next}` : ''}`, 120));
     }
   } else {
-    const holderCap = 10;
+    const holderCap = hasPrin ? 8 : 10;
     for (const [h, list] of holderGroups.slice(0, holderCap)) {
       const names = list.slice(0, 3).map(w => clip(w.title, 28)).join('; ');
       const extra = list.length > 3 ? ` (+${list.length - 3})` : '';
@@ -825,7 +1144,7 @@ function cmdNow(root, cfg, flags) {
     }
   }
 
-  const wordCap = full ? recentWords.length : 8;
+  const wordCap = full ? recentWords.length : (hasPrin ? 6 : 8);
   console.log(`OWNER WORDS (${recentDates.join(', ') || 'none'} — ${recentWords.length} recorded):`);
   if (!recentWords.length) console.log('  (none)');
   else {
@@ -874,23 +1193,23 @@ function cmdWord(root, cfg, flags, pos) {
   console.log(`recorded ${cite} in ${cfg.recordsDir}/words/${now.dateStr}.md (${now.stamp})`);
 }
 
-// ── Command: decide ──────────────────────────────────────────────────────────
+// ── Command: intent ──────────────────────────────────────────────────────────
 
-function cmdDecide(root, cfg, flags, hooks) {
+function cmdIntent(root, cfg, flags, hooks) {
   rejectInventedTimeFlags(flags);
   const now = nowInZone(cfg);
 
   if (flags.expire) {
     const targetId = String(flags.expire).trim();
-    const entry = loadDecisions(root, cfg).byId.get(targetId);
-    if (!entry) fail(`decision not found: ${targetId}`);
+    const entry = loadIntent(root, cfg).byId.get(targetId);
+    if (!entry) fail(`intent entry not found: ${targetId}`);
     entry.meta.status = 'expired';
     entry.meta.updated = now.stamp;
     delete entry.meta.status_inferred;
     let body = entry.body;
     if (flags.reason) body = `${body.trim()}\n\nExpired (${now.stamp}): ${flags.reason}\n`;
-    writeFileSync(entry.absPath, serializeFrontMatter(entry.meta, body, DECISION_KEY_ORDER));
-    console.log(`expired ${targetId} (${now.stamp})`);
+    writeFileSync(entry.absPath, serializeFrontMatter(entry.meta, body, INTENT_KEY_ORDER));
+    console.log(`expired intent ${targetId} (${now.stamp})`);
     return;
   }
 
@@ -898,8 +1217,8 @@ function cmdDecide(root, cfg, flags, hooks) {
   if (!cfg.areaSet.has(area)) fail(`--area must be one of: ${cfg.areas.join(', ')}`);
   const title = String(flags.title || '').trim();
   if (!title) fail('--title is required');
-  const kind = String(flags.kind || 'decision').trim().toLowerCase();
-  if (!DECISION_KINDS.has(kind)) fail('--kind must be decision or declined');
+  const kind = String(flags.kind || 'intent').trim().toLowerCase();
+  if (!INTENT_KINDS.has(kind)) fail('--kind must be intent, declined, or principle');
 
   const since = flags.since ? String(flags.since).trim() : now.dateStr;
   if (!isValidYmd(since)) fail(`invalid --since date (expected YYYY-MM-DD): ${since}`);
@@ -912,22 +1231,22 @@ function cmdDecide(root, cfg, flags, hooks) {
   }
 
   const supersedes = parseList(flags.supersedes);
-  const {byId: existingDecisions} = loadDecisions(root, cfg);
+  const {byId: existingIntent} = loadIntent(root, cfg);
   for (const oldId of supersedes) {
-    if (!existingDecisions.has(oldId)) fail(`Refused: --supersedes target does not exist: ${oldId}`);
+    if (!existingIntent.has(oldId)) fail(`Refused: --supersedes target does not exist: ${oldId}`);
   }
 
   const slug = flags.name ? slugify(flags.name) : slugify(title);
   const id = `${area}/${slug}`;
-  const dir = join(root, cfg.recordsDir, 'decisions', area);
+  const dir = join(root, cfg.recordsDir, 'intent', area);
   const filePath = join(dir, `${slug}.md`);
 
   if (existsSync(filePath) && !flags.update) {
-    fail(`decision already exists: ${id} (pass --update to modify, or choose a new --name and --supersedes ${id})`);
+    fail(`intent entry already exists: ${id} (pass --update to modify, or choose a new --name and --supersedes ${id})`);
   }
 
-  const defaultPlacement = hooks?.decisionPlacement?.(area, kind, cfg) || {
-    view: defaultDecisionViewId(cfg),
+  const defaultPlacement = hooks?.intentPlacement?.(area, kind, cfg) || {
+    view: defaultIntentViewId(cfg),
     section: area,
   };
   const view = flags.view ? String(flags.view).trim() : defaultPlacement.view;
@@ -959,18 +1278,18 @@ function cmdDecide(root, cfg, flags, hooks) {
   }
 
   mkdirSync(dir, {recursive: true});
-  writeFileSync(filePath, serializeFrontMatter(meta, body, DECISION_KEY_ORDER));
+  writeFileSync(filePath, serializeFrontMatter(meta, body, INTENT_KEY_ORDER));
 
   for (const oldId of supersedes) {
-    const oldRec = existingDecisions.get(oldId);
-    oldRec.meta.status = 'superseded';
-    oldRec.meta.superseded_by = id;
-    oldRec.meta.updated = now.stamp;
-    delete oldRec.meta.status_inferred;
-    writeFileSync(oldRec.absPath, serializeFrontMatter(oldRec.meta, oldRec.body, DECISION_KEY_ORDER));
+    const oldEntry = existingIntent.get(oldId);
+    oldEntry.meta.status = 'superseded';
+    oldEntry.meta.superseded_by = id;
+    oldEntry.meta.updated = now.stamp;
+    delete oldEntry.meta.status_inferred;
+    writeFileSync(oldEntry.absPath, serializeFrontMatter(oldEntry.meta, oldEntry.body, INTENT_KEY_ORDER));
   }
 
-  console.log(`decided ${id} (${kind}, status: live, ${now.stamp})${supersedes.length ? ` — superseded: ${supersedes.join(', ')}` : ''}`);
+  console.log(`recorded intent ${id} (${kind}, status: live, ${now.stamp})${supersedes.length ? ` — superseded: ${supersedes.join(', ')}` : ''}`);
 }
 
 // ── Command: item ────────────────────────────────────────────────────────────
@@ -1088,7 +1407,106 @@ function cmdItem(root, cfg, flags, pos) {
   console.log(`updated work item ${id} (${newStatus}, holder: ${newHolder || 'none'}, ${now.stamp})`);
 }
 
+// ── Command: procedure ───────────────────────────────────────────────────────
+
+function cmdProcedure(root, cfg, flags, pos) {
+  rejectInventedTimeFlags(flags);
+  const now = nowInZone(cfg);
+  const sub = pos[0];
+  const isUpdateSub = sub === 'update' || sub === 'edit';
+
+  const wordCites = parseList(flags.words);
+  if (wordCites.length) {
+    const {byCite} = loadWords(root, cfg);
+    for (const c of wordCites) {
+      if (!byCite.has(c)) fail(`Refused: cited words entry does not exist: ${c} (record it first with recollector word)`);
+    }
+  }
+
+  if (isUpdateSub) {
+    const id = pos[1] || (flags.name ? slugify(flags.name) : '');
+    if (!id) fail('usage: recollector procedure update <id> [--title "..."] [--when "..."] [--words cite,...] [--tags a,b] [--body "..."] [--note "..."]');
+    const entry = loadProcedures(root, cfg).byId.get(id);
+    if (!entry) fail(`procedure not found: ${id}`);
+
+    if (flags.title !== undefined) entry.meta.title = String(flags.title).trim();
+    if (flags.when !== undefined) entry.meta.when = String(flags.when).trim();
+    if (flags.words !== undefined) entry.meta.words = formatList([...parseList(entry.meta.words), ...wordCites]);
+    if (flags.tags !== undefined) entry.meta.tags = formatList([...parseList(entry.meta.tags), ...parseList(flags.tags)]);
+    entry.meta.updated = now.stamp;
+
+    let body = flags.body !== undefined ? String(flags.body).trim() : entry.body.trim();
+    if (flags.note) body = body ? `${body}\n\n- ${flags.note}` : `- ${flags.note}`;
+    writeFileSync(entry.absPath, serializeFrontMatter(entry.meta, body, PROCEDURE_KEY_ORDER));
+    console.log(`updated procedure ${id} (${now.stamp})`);
+    return;
+  }
+
+  const title = String(flags.title || (sub && sub !== 'add' && sub !== 'new' ? pos.join(' ') : pos.slice(1).join(' ')) || '').trim();
+  if (!title) fail('--title is required (usage: recollector procedure --title "..." --when "..." [--body "..."])');
+  const when = String(flags.when || '').trim();
+  if (!when) fail('--when is required (name the actions that call for this procedure)');
+
+  const slug = flags.name ? slugify(flags.name) : slugify(title);
+  const dir = join(root, cfg.recordsDir, 'procedures');
+  const filePath = join(dir, `${slug}.md`);
+  if (existsSync(filePath) && !flags.update) {
+    fail(`procedure already exists: ${slug} (pass --update or use recollector procedure update ${slug} ...)`);
+  }
+
+  const meta = {
+    id: slug,
+    title,
+    when,
+    updated: now.stamp,
+    words: formatList(wordCites),
+    tags: formatList(parseList(flags.tags)),
+  };
+  let body = flags.body !== undefined ? String(flags.body).trim() : '';
+  if (!body && !process.stdin.isTTY) body = readFileSync(0, 'utf8').trim();
+  if (!body) body = `1. Follow the steps for ${title}.`;
+
+  mkdirSync(dir, {recursive: true});
+  writeFileSync(filePath, serializeFrontMatter(meta, body, PROCEDURE_KEY_ORDER));
+  console.log(`${flags.update ? 'updated' : 'recorded'} procedure ${slug} (${now.stamp})`);
+}
+
 // ── Command: check ───────────────────────────────────────────────────────────
+
+const DOMAIN_TLDS = /\.(?:com|org|io|dev|net|website|app|gg|ai|co|edu|gov|cloud|page|site|xyz)\//i;
+const GIT_REF_PREFIX = /^(?:origin|refs|HEAD)\//;
+
+export function extractProcedureRefs(text) {
+  if (!text) return [];
+  const refs = new Set();
+  const accept = raw => {
+    let p = raw.replace(/^\.\//, '');
+    if (!p || p.startsWith('/') || p.startsWith('../') || p.startsWith('@')) return;
+    if (/[<>|*{}$]/.test(p) || p.includes('..') || p.includes('://')) return;
+    if (DOMAIN_TLDS.test(p) || GIT_REF_PREFIX.test(p)) return;
+    if (/^\d+(?:\.\d+)+\//.test(p)) return;
+    refs.add(p);
+  };
+
+  // Explicit repo-relative file paths with a known source/doc/script/config extension
+  const fileRe = /(?:^|[\s`("'])(?:\.\/)?([A-Za-z0-9_.-]+(?:\/[A-Za-z0-9_.-]+)+\.(?:mjs|cjs|jsx|tsx|js|ts|sh|bash|zsh|py|md|json|tsv|csv|yml|yaml|toml|html|css|ps1|cmd|bat|ipynb|txt|rs|go|rb|pl|php|sql))(?=$|[\s`'")\],:;?#])/gm;
+  let m;
+  while ((m = fileRe.exec(text))) {
+    const startIdx = m.index;
+    const before = text.slice(Math.max(0, startIdx - 12), startIdx + 2);
+    if (before.includes('://') || before.endsWith('../') || before.endsWith('/')) continue;
+    accept(m[1]);
+  }
+
+  // Extensionless executable scripts invoked directly via a runtime or ./
+  const toolRe = /(?:^|[\s`("'])(?:(?:node|bash|sh|python3?|deno|bun)\s+|\.\/)([A-Za-z0-9_.-]+(?:\/[A-Za-z0-9_.-]+)+)(?=$|[\s`'")\],:;])/gm;
+  while ((m = toolRe.exec(text))) {
+    if (m[1].startsWith('-')) continue;
+    accept(m[1]);
+  }
+
+  return [...refs];
+}
 
 function cmdCheck(root, cfg, flags, hooks) {
   const t0 = Date.now();
@@ -1111,35 +1529,35 @@ function cmdCheck(root, cfg, flags, hooks) {
     }
   }
 
-  const decisions = loadDecisions(root, cfg);
-  for (const e of decisions.parseErrors) errors.push(`decision parse (${e.file}): ${e.error}`);
-  const missingWordsDecisions = [];
-  for (const d of decisions.items) {
-    if (!d.title) errors.push(`decision missing title: ${d.file}`);
-    if (!cfg.areaSet.has(d.area)) errors.push(`decision invalid area "${d.area}": ${d.file}`);
-    if (d.area !== d.expectedArea) errors.push(`decision area "${d.area}" mismatches directory "${d.expectedArea}": ${d.file}`);
-    if (d.id !== d.expectedId) errors.push(`decision id "${d.id}" mismatches path "${d.expectedId}": ${d.file}`);
-    if (!DECISION_KINDS.has(d.kind)) errors.push(`decision invalid kind "${d.kind}": ${d.file}`);
-    if (!DECISION_STATUSES.has(d.status)) errors.push(`decision invalid status "${d.status}": ${d.file}`);
+  const intent = loadIntent(root, cfg);
+  for (const e of intent.parseErrors) errors.push(`intent parse (${e.file}): ${e.error}`);
+  const missingWordsIntent = [];
+  for (const d of intent.items) {
+    if (!d.title) errors.push(`intent missing title: ${d.file}`);
+    if (!cfg.areaSet.has(d.area)) errors.push(`intent invalid area "${d.area}": ${d.file}`);
+    if (d.area !== d.expectedArea) errors.push(`intent area "${d.area}" mismatches directory "${d.expectedArea}": ${d.file}`);
+    if (d.id !== d.expectedId) errors.push(`intent id "${d.id}" mismatches path "${d.expectedId}": ${d.file}`);
+    if (!INTENT_KINDS.has(d.kind)) errors.push(`intent invalid kind "${d.kind}": ${d.file}`);
+    if (!INTENT_STATUSES.has(d.status)) errors.push(`intent invalid status "${d.status}": ${d.file}`);
     if (d.since) {
-      if (!isValidYmd(d.since)) errors.push(`decision invalid since "${d.since}": ${d.file}`);
-      else if (d.since > now.dateStr) errors.push(`decision future since "${d.since}": ${d.file}`);
+      if (!isValidYmd(d.since)) errors.push(`intent invalid since "${d.since}": ${d.file}`);
+      else if (d.since > now.dateStr) errors.push(`intent future since "${d.since}": ${d.file}`);
     }
     if (d.updated) {
       const p = parseTimestamp(d.updated, now.offsetMs);
-      if (!p) errors.push(`decision invalid updated "${d.updated}": ${d.file}`);
-      else if (p.dateStr > now.dateStr) errors.push(`decision future updated "${d.updated}": ${d.file}`);
+      if (!p) errors.push(`intent invalid updated "${d.updated}": ${d.file}`);
+      else if (p.dateStr > now.dateStr) errors.push(`intent future updated "${d.updated}": ${d.file}`);
     }
-    for (const cite of d.words) if (!words.byCite.has(cite)) errors.push(`decision broken words citation "${cite}": ${d.file}`);
-    for (const sup of d.supersedes) if (!decisions.byId.has(sup)) errors.push(`decision broken supersedes "${sup}": ${d.file}`);
-    if (d.superseded_by && !decisions.byId.has(d.superseded_by)) errors.push(`decision broken superseded_by "${d.superseded_by}": ${d.file}`);
+    for (const cite of d.words) if (!words.byCite.has(cite)) errors.push(`intent broken words citation "${cite}": ${d.file}`);
+    for (const sup of d.supersedes) if (!intent.byId.has(sup)) errors.push(`intent broken supersedes "${sup}": ${d.file}`);
+    if (d.superseded_by && !intent.byId.has(d.superseded_by)) errors.push(`intent broken superseded_by "${d.superseded_by}": ${d.file}`);
     if (d.status_inferred) inferredCount++;
-    if (d.status === 'live' && d.kind === 'decision' && d.owner_decision !== 'false' && d.words.length === 0) {
-      missingWordsDecisions.push(d.id);
+    if (d.status === 'live' && d.kind === 'intent' && d.owner_decision !== 'false' && d.words.length === 0) {
+      missingWordsIntent.push(d.id);
     }
   }
-  if (missingWordsDecisions.length) {
-    warnings.push(`${missingWordsDecisions.length} live decision(s) have no words citation (first 10: ${missingWordsDecisions.slice(0, 10).join(', ')})`);
+  if (missingWordsIntent.length) {
+    warnings.push(`${missingWordsIntent.length} live intent entry(s) have no words citation (first 10: ${missingWordsIntent.slice(0, 10).join(', ')})`);
   }
 
   const work = loadWork(root, cfg);
@@ -1186,14 +1604,40 @@ function cmdCheck(root, cfg, flags, hooks) {
     warnings.push(`${silentRunning.length} running item(s) silent for over 24h (first 10: ${silentRunning.slice(0, 10).join(', ')})`);
   }
 
+  const procedures = loadProcedures(root, cfg);
+  for (const e of procedures.parseErrors) errors.push(`procedure parse (${e.file}): ${e.error}`);
+  const missingRefProcs = [];
+  for (const p of procedures.items) {
+    if (!p.title) errors.push(`procedure missing title: ${p.file}`);
+    if (!p.when) errors.push(`procedure missing when: ${p.file}`);
+    if (p.id !== p.expectedId) errors.push(`procedure id "${p.id}" mismatches filename "${p.expectedId}": ${p.file}`);
+    if (p.updated) {
+      const parsedTs = parseTimestamp(p.updated, now.offsetMs);
+      if (!parsedTs) errors.push(`procedure invalid updated "${p.updated}": ${p.file}`);
+      else if (parsedTs.dateStr > now.dateStr) errors.push(`procedure future updated "${p.updated}": ${p.file}`);
+    }
+    for (const cite of p.words) if (!words.byCite.has(cite)) errors.push(`procedure broken words citation "${cite}": ${p.file}`);
+
+    const missingRefs = extractProcedureRefs(p.body).filter(refPath => !existsSync(join(root, refPath)));
+    if (missingRefs.length) missingRefProcs.push({id: p.id, missingRefs});
+  }
+  if (missingRefProcs.length > 0 && missingRefProcs.length <= 10) {
+    for (const mp of missingRefProcs) {
+      warnings.push(`procedure ${mp.id} names missing file/tool: ${mp.missingRefs.join(', ')}`);
+    }
+  } else if (missingRefProcs.length > 10) {
+    const sample = missingRefProcs.slice(0, 10).map(mp => `${mp.id} (${mp.missingRefs[0]})`).join(', ');
+    warnings.push(`${missingRefProcs.length} procedure(s) name file(s)/tool(s) not present on disk (first 10: ${sample})`);
+  }
+
   if (hooks?.extraCheck) {
-    const extra = hooks.extraCheck(root, cfg, {words, decisions, work, flags, now});
+    const extra = hooks.extraCheck(root, cfg, {words, intent, work, procedures, flags, now});
     if (extra?.errors) errors.push(...extra.errors);
     if (extra?.warnings) warnings.push(...extra.warnings);
   }
 
   const elapsedMs = Date.now() - t0;
-  console.log(`recollector check: ${words.allEntries.length} words (${words.byDay.size} days), ${decisions.items.length} decisions, ${work.items.length} work items — ${errors.length} error(s), ${warnings.length} warning(s) (${elapsedMs} ms)`);
+  console.log(`recollector check: ${words.allEntries.length} words (${words.byDay.size} days), ${intent.items.length} intent, ${work.items.length} work items, ${procedures.items.length} procedures — ${errors.length} error(s), ${warnings.length} warning(s) (${elapsedMs} ms)`);
   if (inferredCount) console.log(`  INFO: ${inferredCount} migrated record(s) marked status_inferred: true awaiting confirmation`);
   for (const err of errors) console.log(`  ERROR: ${err}`);
   for (const warn of warnings) console.log(`  WARN:  ${warn}`);
@@ -1203,17 +1647,17 @@ function cmdCheck(root, cfg, flags, hooks) {
 
 // ── Command: render ──────────────────────────────────────────────────────────
 
-const GENERATED_COMMENT = '<!-- Generated by recollector render — do not edit by hand; edit records via recollector (word, decide, item) and re-run recollector render. -->';
+const GENERATED_COMMENT = '<!-- Generated by recollector render — do not edit by hand; edit records via recollector (word, intent, item, procedure) and re-run recollector render. -->';
 
-function renderDecisionEntry(d) {
+function renderIntentEntry(d) {
   const body = d.body.trim();
   if (body.startsWith('- ')) return body;
   return `- **${d.title}**${d.since ? ` (${d.since})` : ''}: ${body}`;
 }
 
-function renderDecisionsView(decisions, viewCfg) {
+function renderIntentView(intentItems, viewCfg) {
   const canonicalSections = viewCfg.sections || [];
-  const live = decisions.filter(d => d.status === 'live' && d.view === viewCfg.id);
+  const live = intentItems.filter(d => d.status === 'live' && d.view === viewCfg.id);
   const bySection = new Map();
   for (const d of live) {
     const sec = d.section || canonicalSections[0] || d.area || 'General';
@@ -1226,14 +1670,14 @@ function renderDecisionsView(decisions, viewCfg) {
     GENERATED_COMMENT,
     `# ${viewCfg.title}`,
     '',
-    `> Generated view of live records (${live.length} live entries). Do not edit by hand: edit with \`recollector decide\` and run \`recollector render\`.`,
+    `> Generated view of live intent records (${live.length} live entries). Do not edit by hand: edit under \`records/intent/\` (or via \`recollector intent\`) and run \`recollector render\`.`,
     '',
   ];
   if (viewCfg.intro) lines.push(viewCfg.intro, '');
 
   const topKey = canonicalSections[0] === viewCfg.title ? viewCfg.title : null;
   if (topKey && bySection.has(topKey)) {
-    for (const d of bySection.get(topKey)) lines.push(renderDecisionEntry(d));
+    for (const d of bySection.get(topKey)) lines.push(renderIntentEntry(d));
     lines.push('');
     bySection.delete(topKey);
   }
@@ -1244,8 +1688,50 @@ function renderDecisionsView(decisions, viewCfg) {
   ];
   for (const sec of orderedSections) {
     lines.push(`## ${sec}`, '');
-    for (const d of bySection.get(sec)) lines.push(renderDecisionEntry(d));
+    for (const d of bySection.get(sec)) lines.push(renderIntentEntry(d));
     lines.push('');
+  }
+  return lines.join('\n').replace(/\n+$/, '\n');
+}
+
+function renderProceduresView(procedures, viewCfg) {
+  const canonicalSections = viewCfg.sections || [];
+  const sorted = [...procedures].sort((a, b) => a.order - b.order || a.id.localeCompare(b.id));
+
+  const lines = [
+    GENERATED_COMMENT,
+    `# ${viewCfg.title}`,
+    '',
+    `> Generated view of procedures (${sorted.length} procedures). Do not edit by hand: edit under \`records/procedures/\` (or via \`recollector procedure\`) and run \`recollector render\`.`,
+    '',
+  ];
+  if (viewCfg.intro) lines.push(viewCfg.intro, '');
+
+  if (canonicalSections.length > 0 || sorted.some(p => p.section)) {
+    const bySection = new Map();
+    for (const p of sorted) {
+      const sec = p.section || canonicalSections[0] || 'Procedures';
+      if (!bySection.has(sec)) bySection.set(sec, []);
+      bySection.get(sec).push(p);
+    }
+    const orderedSections = [
+      ...canonicalSections.filter(s => bySection.has(s)),
+      ...[...bySection.keys()].filter(s => !canonicalSections.includes(s)).sort(),
+    ];
+    for (const sec of orderedSections) {
+      lines.push(`## ${sec}`, '');
+      for (const p of bySection.get(sec)) {
+        lines.push(`### ${p.title || p.id}`, '');
+        if (p.when) lines.push(`> When: ${p.when}`, '');
+        if (p.body.trim()) lines.push(p.body.trim(), '');
+      }
+    }
+  } else {
+    for (const p of sorted) {
+      lines.push(`## ${p.title || p.id}`, '');
+      if (p.when) lines.push(`> When: ${p.when}`, '');
+      if (p.body.trim()) lines.push(p.body.trim(), '');
+    }
   }
   return lines.join('\n').replace(/\n+$/, '\n');
 }
@@ -1306,12 +1792,14 @@ function renderWorkView(workItems, viewCfg, hooks) {
 }
 
 export function renderAllViews(root, cfg, hooks) {
-  const {items: decisions} = loadDecisions(root, cfg);
+  const {items: intent} = loadIntent(root, cfg);
   const {items: work} = loadWork(root, cfg);
+  const {items: procedures} = loadProcedures(root, cfg);
   const out = {};
   for (const viewCfg of cfg.views) {
-    if (viewCfg.type === 'decisions') out[viewCfg.path] = renderDecisionsView(decisions, viewCfg);
+    if (viewCfg.type === 'intent') out[viewCfg.path] = renderIntentView(intent, viewCfg);
     else if (viewCfg.type === 'work') out[viewCfg.path] = renderWorkView(work, viewCfg, hooks);
+    else if (viewCfg.type === 'procedures') out[viewCfg.path] = renderProceduresView(procedures, viewCfg);
   }
   return out;
 }
@@ -1338,20 +1826,22 @@ function cmdRender(root, cfg, flags, hooks) {
 // ── Usage and entrypoint ─────────────────────────────────────────────────────
 
 function usage(cfg) {
-  console.log(`recollector — minimal intent and open-work record tool (Node 22, zero dependencies)
+  console.log(`recollector — minimal intent, open-work, and procedures record tool for any agent (Node 22, zero dependencies)
 
 Usage:
   recollector init [--mail]
   recollector brief [--all] [--limit N] [--full] <words...>
   recollector now [--days N] [--full]
   recollector word [--tags a,b] [--context "..."] <verbatim text...>
-  recollector decide --area <area> --title "..." [--name slug] [--words cite,...] [--supersedes id,...] [--kind decision|declined] [--tags a,b] [--body "..."]
-  recollector decide --expire <area/name> [--reason "..."]
+  recollector intent --area <area> --title "..." [--name slug] [--words cite,...] [--supersedes id,...] [--kind intent|declined|principle] [--tags a,b] [--body "..."]
+  recollector intent --expire <area/name> [--reason "..."]
   recollector item open --title "..." --area <area> --holder "..." [--status ...] [--where "..."] [--next "..."] [--done-when "..."]
   recollector item move|update|done|close|decline <id> [--status ...] [--holder "..."] [--where "..."] [--next "..."] [--done-when "..."] [--note "..."] [--outcome "..."]
+  recollector procedure --title "..." --when "..." [--name slug] [--words cite,...] [--tags a,b] [--body "..."] [--update]
+  recollector procedure update <id> [--title "..."] [--when "..."] [--words cite,...] [--tags a,b] [--body "..."] [--note "..."]
   recollector check [--strict]
   recollector render [--check]
-  recollector mail <send|list|read|done> ...    (optional add-on; enable with recollector init --mail)
+  recollector mail <send|list|read|done|clean|check|restore> ...    (optional add-on; enable with recollector init --mail)
 
 Config: ${cfg.configPath || '(built-in defaults)'}
 Areas: ${cfg.areas.join(', ')}
@@ -1374,10 +1864,11 @@ export async function main(argv = process.argv.slice(2), opts = {}) {
 
   switch (cmd) {
     case 'brief': return cmdBrief(root, cfg, flags, rest, hooks);
-    case 'now': return cmdNow(root, cfg, flags);
+    case 'now': return await cmdNow(root, cfg, flags);
     case 'word': return cmdWord(root, cfg, flags, rest);
-    case 'decide': return cmdDecide(root, cfg, flags, hooks);
+    case 'intent': return cmdIntent(root, cfg, flags, hooks);
     case 'item': return cmdItem(root, cfg, flags, rest);
+    case 'procedure': return cmdProcedure(root, cfg, flags, rest);
     case 'check': return cmdCheck(root, cfg, flags, hooks);
     case 'render': return cmdRender(root, cfg, flags, hooks);
     case 'mail': {
