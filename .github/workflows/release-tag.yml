@@ -1,0 +1,26 @@
+name: Tag and release
+on:
+  workflow_dispatch:
+    inputs:
+      notes:
+        description: Release notes
+        required: true
+permissions:
+  contents: write
+jobs:
+  tag:
+    if: github.ref == 'refs/heads/main'
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+      - env:
+          GH_TOKEN: ${{ github.token }}
+          NOTES: ${{ inputs.notes }}
+        run: |
+          version="v$(node -p 'require("./package.json").version')"
+          git tag "$version"
+          git push origin "$version"
+          prerelease=""
+          case "$version" in *-*) prerelease="--prerelease";; esac
+          printf '%s\n' "$NOTES" > notes.md
+          gh release create "$version" --title "recollector ${version#v}" --notes-file notes.md $prerelease
