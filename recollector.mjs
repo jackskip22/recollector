@@ -18,7 +18,7 @@ export const DEFAULT_STATUSES = [
   'declined',
   'parked',
 ];
-const CLOSED_STATUSES = new Set(['done', 'declined']);
+const CLOSED_STATUSES = new Set(['done', 'declined', 'superseded']);
 const INACTIVE_INTENT = new Set(['superseded', 'expired']);
 const CLOCK_GRACE_MS = 5 * 60 * 1000;
 
@@ -39,7 +39,7 @@ export const INTENT_KEY_ORDER = [
 
 export const WORK_KEY_ORDER = [
   'id', 'title', 'area', 'status', 'holder', 'where', 'next', 'done_when',
-  'updated', 'status_inferred', 'tags', 'view', 'section', 'order',
+  'updated', 'status_inferred', 'tags', 'view', 'section', 'order', 'branches',
 ];
 
 export const PROCEDURE_KEY_ORDER = [
@@ -168,6 +168,10 @@ export function loadConfig(root) {
     logs: logs.map(log => log?.path ? {...log, path: repoPath(log.path)} : log),
     mail,
     handoff: repoPath(raw.handoff || 'HANDOFF.md'),
+    mainBranches: Array.isArray(raw.mainBranches) ? raw.mainBranches.map(String) : [],
+    looseAfterHours: Number.isFinite(Number(raw.looseAfterHours)) ? Number(raw.looseAfterHours) : 24,
+    inputs: Array.isArray(raw.inputs) ? raw.inputs.filter(i => i && (typeof i === 'string' || i.dir)) : [],
+    inputsWithinDays: Number.isFinite(Number(raw.inputsWithinDays)) ? Number(raw.inputsWithinDays) : 3,
     raw,
     configPath: hasConfig ? configPath : null,
   };
@@ -672,14 +676,16 @@ function buildAgentsSection(withMail) {
     AGENTS_SECTION_START,
     '## Records',
     '',
-    'This repository uses `recollector` for intent, open work, procedures, and one short hand-off file. Every record is plain Markdown in Git, usable through the CLI or with plain file reads and writes:',
-    '- Read `HANDOFF.md` whole at every start and after every compaction, then run `recollector now`.',
-    '- Before planning or acting on any topic, run `recollector brief <topic words>` and follow matching procedures and intent entries.',
-    '- Record the owner\'s exact words with `recollector word "<words>"`. Use `...` where you cut text. Record what the words decide with `recollector intent`.',
-    '- Track tasks with `recollector item`, keep how-to recipes current with `recollector procedure` (fix a mistake by updating the procedure), validate with `recollector check`, and refresh `docs/intent.md`, `docs/open-work.md`, and `docs/procedures.md` with `recollector render`.',
+    'This project keeps its memory in `recollector`: the owner\'s words, what they decide (intent), open work, procedures and a short `HANDOFF.md`, all plain Markdown in Git. Work in this loop:',
+    '- At every start and after every compaction, run `recollector now` and read it whole.',
+    '- Before a task, run `recollector brief <the task>` and follow the procedure it prints. Before asking the owner anything, run `recollector ask <your question>`: if he already answered, use it.',
+    '- The turn it happens, record his exact words (`word`), what they decide (`intent`, citing the word), and every ask, idea and finding as work (`item`, with its holder, branch and done-when). Ideas inside reports and returns count: each becomes work, a note on an item, or a decline with its reason.',
+    '- A lesson becomes a step in its procedure (`procedure update`), never a new check that refuses.',
+    '- Before the turn ends, clear the LOOSE ENDS `now` lists and keep `HANDOFF.md` to where things stand now.',
+    '- Only the owner\'s recorded words approve anything. The records are your workspace: keep them few and true, and close what is done or replaced the same turn.',
   ];
   if (withMail) {
-    lines.push('- Coordinate across agents on the mail branch (`mail/<name>/`) via `recollector mail list`, `send`, `read`, `done`, `clean`, `check`, and `restore` — or by reading and writing plain files directly.');
+    lines.push('- Talk to other agents on the mail branch (`mail/<name>/`) with `recollector mail list`, `send`, `read` and `done`, or plain file reads and writes.');
   }
   lines.push(AGENTS_SECTION_END);
   return lines.join('\n');
@@ -756,6 +762,9 @@ function cmdInit(root, cfg, flags) {
   console.log(`  HANDOFF.md: ${handoffStatus}`);
   if (workflowStatus) console.log(`  .github/workflows/recollector-mail-guard.yml: ${workflowStatus}`);
   console.log(`  AGENTS.md: ${agentsStatus}`);
+  const claudePath = join(root, 'CLAUDE.md');
+  if (!existsSync(claudePath)) { writeFileSync(claudePath, '@AGENTS.md\n'); console.log('  CLAUDE.md: created (imports AGENTS.md)'); }
+  else console.log('  CLAUDE.md: kept existing');
 }
 
 // ── Command: brief ───────────────────────────────────────────────────────────
@@ -976,6 +985,102 @@ function primaryHolder(holder) {
   return clip(first, 24) || 'unassigned';
 }
 
+// Loose ends: the work that gets left behind. Running work nobody touched for `looseAfterHours`, a branch named on an
+// item that no main branch contains, and the owner's words of the last day that no record cites. Each is a line to act
+// on the same turn: move the work, merge the branch, or record what the words decide. Nothing refuses.
+export function looseEnds(root, cfg, now, items, words) {
+  const ends = [];
+  const hours = Number(cfg.looseAfterHours ?? 24);
+  for (const w of items) {
+    if (!['running', 'blocked', 'open'].includes(w.status)) continue;
+    const at = parseTimestamp(w.updated, now.offsetMs, cfg.timezone);
+    if (!at?.hasTime) continue;
+    const idle = Math.floor((now.epochMs - at.epochMs) / 3600000);
+    if (idle >= hours) ends.push({kind: 'untouched', idle, text: `untouched ${idle}h: ${w.id} [${primaryHolder(w.holder) || 'no holder'}]`});
+  }
+  ends.sort((a, b) => b.idle - a.idle);
+  const mains = Array.isArray(cfg.mainBranches) ? cfg.mainBranches : [];
+  if (mains.length) {
+    const git = args => { try { return execFileSync('git', ['-C', root, ...args], {encoding: 'utf8', stdio: ['ignore', 'pipe', 'ignore']}).trim(); } catch { return null; } };
+    const tip = name => git(['rev-parse', '--verify', '-q', `refs/remotes/origin/${name}^{commit}`]) || git(['rev-parse', '--verify', '-q', `refs/heads/${name}^{commit}`]);
+    const mainTips = mains.map(tip).filter(Boolean);
+    if (mainTips.length < mains.length) ends.push({kind: 'unmerged', text: `not checked: main branch missing here (git fetch origin ${mains.join(' ')})`});
+    const seen = new Set();
+    const missing = [];
+    for (const w of items) {
+      if (CLOSED_STATUSES.has(w.status) || w.status === 'parked') continue;
+      for (const branch of parseList(w.meta?.branches)) {
+        if (seen.has(branch)) continue;
+        seen.add(branch);
+        const sha = tip(branch);
+        if (!mainTips.length) continue;
+        if (!sha) { missing.push(branch); continue; }
+        const merged = mainTips.some(m => git(['merge-base', '--is-ancestor', sha, m]) !== null);
+        if (!merged) ends.push({kind: 'unmerged', text: `unmerged: ${branch} (${w.id}, ${w.status})`});
+      }
+    }
+    if (missing.length) ends.push({kind: 'unmerged', text: `not checked: ${missing.length} named branch${missing.length === 1 ? '' : 'es'} not fetched here (git fetch origin <branch> for each, e.g. ${missing[0]})`});
+  }
+  const cited = new Set();
+  const scan = dir => { if (existsSync(dir)) for (const f of listMarkdownFiles(dir)) for (const m of readFileSync(f, 'utf8').matchAll(/\d{4}-\d{2}-\d{2}#w-[0-9a-z-]+/g)) cited.add(m[0]); };
+  for (const sub of ['work', 'intent', 'procedures']) scan(join(root, cfg.recordsDir, sub));
+  const lastDay = words.length ? words[0].date : '';
+  const uncited = words.filter(w => w.date === lastDay && !cited.has(w.cite));
+  for (const w of uncited) ends.push({kind: 'uncited', text: `uncited word ${w.time || w.date}: "${w.quote}"`});
+  // Inputs nobody assessed: a return or report filed in the last `inputsWithinDays` days (its folder name ends in the
+  // date, YYYYMMDD) that no work item or intent record names. Its ideas become work, a note on an item, or a decline with
+  // its reason. Folders are listed from git as well, so a sparse checkout still sees them.
+  const inputs = Array.isArray(cfg.inputs) ? cfg.inputs : [];
+  if (inputs.length) {
+    const days = Number(cfg.inputsWithinDays ?? 3);
+    let records = '';
+    for (const sub of ['work', 'intent']) {
+      const dir = join(root, cfg.recordsDir, sub);
+      if (existsSync(dir)) for (const f of listMarkdownFiles(dir)) records += readFileSync(f, 'utf8') + '\n';
+    }
+    const dayNumber = s => Date.UTC(Number(s.slice(0, 4)), Number(s.slice(4, 6)) - 1, Number(s.slice(6, 8))) / 86400000;
+    const today = dayNumber(now.compactDate);
+    for (const input of inputs) {
+      const dir = String(input.dir || input).replace(/\/+$/, '');
+      const label = input.label || 'input';
+      const names = new Set();
+      if (existsSync(join(root, dir))) for (const d of readdirSync(join(root, dir), {withFileTypes: true})) if (d.isDirectory()) names.add(d.name);
+      try {
+        const listed = execFileSync('git', ['-C', root, 'ls-tree', '--name-only', 'HEAD', `${dir}/`], {encoding: 'utf8', stdio: ['ignore', 'pipe', 'ignore']});
+        for (const line of listed.split('\n')) if (line.trim()) names.add(line.trim().split('/').pop());
+      } catch {}
+      for (const name of [...names].sort()) {
+        const m = /(20\d{6})(?!.*20\d{6})/.exec(name);
+        if (!m || today - dayNumber(m[1]) > days || records.includes(name)) continue;
+        ends.push({kind: 'unassessed', text: `unassessed ${label}: ${dir}/${name} (no work item or intent names it: make its ideas work, a note or a decline)`});
+      }
+    }
+  }
+  // Parked without his word: a parked item whose record cites none of the owner's words. Only his parks are deliberate.
+  const parked = items.filter(w => w.status === 'parked' && !/\d{4}-\d{2}-\d{2}#w-|\bw-\d{8}-\d+/.test(`${w.body || ''}\n${Object.values(w.meta || {}).join('\n')}`));
+  if (parked.length) ends.push({kind: 'parked', text: `parked without his word: ${parked.length} item${parked.length === 1 ? '' : 's'} (bring each back, or cite the word that parked it), e.g. ${parked.slice(0, 3).map(w => w.id).join(', ')}`});
+  return ends;
+}
+
+// ask: before asking the owner anything, print what he already said about it. Every word that holds all the terms,
+// newest first, then the live intent that names them. If this prints his answer, use it and don't ask.
+function cmdAsk(root, cfg, flags, rest) {
+  const terms = rest.join(' ').toLowerCase().split(/\s+/).filter(Boolean);
+  if (!terms.length) fail('ask needs words: recollector ask <what you would ask him>');
+  const {allEntries} = loadWords(root, cfg);
+  const hit = s => { const l = String(s || '').toLowerCase(); return terms.every(t => l.includes(t)); };
+  const words = allEntries.filter(w => hit(`${w.quote}\n${w.context}`)).sort((a, b) => `${b.date} ${b.time}`.localeCompare(`${a.date} ${a.time}`));
+  const limit = Number(flags.limit) || 12;
+  console.log(`HIS WORDS holding "${terms.join(' ')}" (${words.length}):`);
+  if (!words.length) console.log('  (none: he has not said it, so asking is fine)');
+  for (const w of words.slice(0, limit)) console.log(`- ${w.cite} ${w.time || w.date}: "${clip(w.quote.replace(/\s+/g, ' '), 220)}"`);
+  const dir = join(root, cfg.recordsDir, 'intent');
+  const intents = [];
+  if (existsSync(dir)) for (const f of listMarkdownFiles(dir)) { const s = readFileSync(f, 'utf8'); if (/^status: live$/m.test(s) && hit(s)) intents.push(posix(relative(root, f))); }
+  console.log(`LIVE INTENT naming it (${intents.length}):`);
+  for (const f of intents.slice(0, limit)) console.log(`- ${f}`);
+}
+
 async function cmdNow(root, cfg, flags) {
   const now = nowInZone(cfg);
   const full = Boolean(flags.full);
@@ -1002,7 +1107,6 @@ async function cmdNow(root, cfg, flags) {
   const {byDay} = loadWords(root, cfg);
   const recentDates = [...byDay.keys()].sort().reverse().slice(0, days);
   const recentWords = recentDates.flatMap(date => byDay.get(date).entries.toReversed());
-  const fewer = principles.length > 0;
   const printList = (title, items, cap, format) => {
     console.log(`${title} (${items.length}):`);
     if (!items.length) console.log('  (none)');
@@ -1020,16 +1124,29 @@ async function cmdNow(root, cfg, flags) {
     for (const line of lines.slice(0, 150)) console.log(`  ${line}`);
     if (lines.length > 150) console.log(`  ... (${lines.length - 150} more lines in ${cfg.handoff})`);
   }
-  if (principles.length) printList('PRINCIPLES', principles, 4, p => `- ${p.id}: ${p.title}`);
-  printList('WAITING ON THE OWNER', waiting, fewer ? 4 : 5, w => `- ${w.id}: ${task(w)}`);
-  printList('BLOCKED', blocked, fewer ? 3 : 4, w => `- ${w.id} [${primaryHolder(w.holder)}]: ${task(w)}`);
+  if (principles.length) printList('PRINCIPLES', principles, 2, p => `- ${p.id}: ${p.title}`);
+  printList('WAITING ON THE OWNER', waiting, 2, w => `- ${w.id}: ${task(w)}`);
+  printList('BLOCKED', blocked, 2, w => `- ${w.id} [${primaryHolder(w.holder)}]: ${task(w)}`);
+  const ends = looseEnds(root, cfg, now, loadWork(root, cfg).items, recentWords);
+  // Every kind shows its first few, so a long list of one kind never hides another.
+  const order = {uncited: 0, unassessed: 1, parked: 2, unmerged: 3, untouched: 4};
+  ends.sort((a, b) => order[a.kind] - order[b.kind]);
+  if (ends.length) {
+    const each = full ? Infinity : 1;
+    console.log(`LOOSE ENDS (move, merge or record each one this turn) (${ends.length}):`);
+    for (const kind of Object.keys(order)) {
+      const mine = ends.filter(e => e.kind === kind);
+      for (const e of mine.slice(0, each)) console.log(`- ${e.text}`);
+      if (mine.length > each) console.log(`  ... (+${mine.length - each} more ${kind}, recollector now --full)`);
+    }
+  }
 
   if (full) {
     console.log(`RUNNING BY HOLDER (${running.length} across ${byHolder.length} holders):`);
     if (!byHolder.length) console.log('  (none)');
     for (const [holder, tasks] of byHolder) printList(holder, tasks, tasks.length, w => `- ${w.id}: ${task(w)}`);
   } else {
-    printList('RUNNING BY HOLDER', byHolder, fewer ? 8 : 10, ([holder, tasks]) => {
+    printList('RUNNING BY HOLDER', byHolder, 5, ([holder, tasks]) => {
       const titles = tasks.slice(0, 3).map(w => clip(w.title, 28)).join(' / ');
       return `- ${holder} (${tasks.length}): ${titles}${tasks.length > 3 ? ` (+${tasks.length - 3})` : ''}`;
     });
@@ -1039,10 +1156,10 @@ async function cmdNow(root, cfg, flags) {
   if (full) {
     for (const [status, tasks] of byStatus) printList(status, tasks, tasks.length, w => `- ${w.id}: ${task(w)}`);
   } else if (byStatus.size) {
-    printList('OTHER WORK', [...byStatus], 4, ([status, tasks]) =>
+    printList('OTHER WORK', [...byStatus], 3, ([status, tasks]) =>
       `- ${status} (${tasks.length}): ${tasks.slice(0, 3).map(w => clip(w.title, 28)).join(' / ')}`);
   }
-  printList(`OWNER WORDS (${recentDates.join(', ') || 'none'})`, recentWords, fewer ? 6 : 8, w =>
+  printList(`OWNER WORDS (${recentDates.join(', ') || 'none'})`, recentWords, 3, w =>
     `- ${w.time || w.date}${w.tags.length ? ` [${w.tags.slice(0, 3).join(', ')}]` : ''}: "${w.quote}"`);
 }
 
@@ -1269,6 +1386,7 @@ function cmdItem(root, cfg, flags, pos) {
       view,
       section: String(flags.section || defaultSection).trim(),
     };
+    if (flags.branch !== undefined) meta.branches = formatList(parseList(flags.branch));
 
     const note = flags.note ? String(flags.note).trim() : `Opened (${status}, holder: ${holder || 'none'})`;
     const bodyParts = [];
@@ -1314,6 +1432,10 @@ function cmdItem(root, cfg, flags, pos) {
     changes.push('tags updated');
   }
   if (flags.view !== undefined) { entry.meta.view = String(flags.view).trim(); changes.push(`view -> ${entry.meta.view}`); }
+  if (flags.branch !== undefined) {
+    entry.meta.branches = formatList([...parseList(entry.meta.branches), ...parseList(flags.branch)]);
+    changes.push(`branches -> ${entry.meta.branches}`);
+  }
   if (flags.section !== undefined) { entry.meta.section = String(flags.section).trim(); changes.push(`section -> ${entry.meta.section}`); }
 
   const outcome = flags.outcome ? String(flags.outcome).trim() : '';
@@ -1758,6 +1880,7 @@ function usage(command) {
   procedure --title TEXT --body TEXT [--when TEXT]
   procedure update <id> [--title TEXT] [--body TEXT]
   brief [--all] [--limit N] [--full] <words...>
+  ask [--limit N] <words...>   (his past words and live intent on it: run before asking him anything)
   now [--days N] [--full]
   check
   render [--check]
@@ -1782,6 +1905,7 @@ export async function main(argv = process.argv.slice(2), opts = {}) {
     switch (command) {
       case 'init': return locked(cfg => cmdInit(root, cfg, flags));
       case 'brief': return cmdBrief(root, config(), flags, rest, hooks);
+      case 'ask': return cmdAsk(root, config(), flags, rest);
       case 'now': return await cmdNow(root, config(), flags);
       case 'word': return locked(cfg => cmdWord(root, cfg, flags, rest));
       case 'intent': return locked(cfg => cmdIntent(root, cfg, flags, hooks));

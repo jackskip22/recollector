@@ -59,12 +59,14 @@ describe('recollector standalone CLI', () => {
 
     const agents1 = readFileSync(join(root, 'AGENTS.md'), 'utf8');
     assert.ok(agents1.startsWith('# Workspace rules\n\nKeep notes clear.\n'));
-    assert.match(agents1, /HANDOFF\.md.*after every compaction/i);
-    assert.match(agents1, /recollector brief/);
-    assert.match(agents1, /recollector now/);
-    assert.match(agents1, /recollector word/);
-    assert.match(agents1, /recollector intent/);
-    assert.match(agents1, /recollector procedure/);
+    assert.match(agents1, /after every compaction, run `recollector now` and read it whole/i);
+    assert.equal(readFileSync(join(root, 'CLAUDE.md'), 'utf8'), '@AGENTS.md\n', 'init writes a CLAUDE.md that imports AGENTS.md');
+    assert.match(agents1, /recollector brief <the task>/);
+    assert.match(agents1, /recollector ask <your question>/);
+    for (const cmd of ['`word`', '`intent`', '`item`', '`procedure update`']) assert.ok(agents1.includes(cmd), `agent guide names ${cmd}`);
+    assert.match(agents1, /never a new check that refuses/);
+    assert.match(agents1, /Only the owner's recorded words approve anything/);
+    assert.match(agents1, /LOOSE ENDS/);
 
     // Editing HANDOFF.md is preserved on re-init, and the tool never parses or ranks HANDOFF.md
     writeFileSync(join(root, 'HANDOFF.md'), handoff1 + '\nUnique token: xyzzy-handoff-only\n');
@@ -244,6 +246,64 @@ describe('recollector standalone CLI', () => {
       runCmd(root, ['item', 'open', '--area', 'ops', '--name', `flood-${i}`, '--title', `Flood item ${i}`, '--holder', 'bot', '--tags', 'flood']);
     }
     assert.equal(runCmd(root, ['brief', 'flood']).stdout.trim().split('\n').length, 25);
+  });
+
+  it('lists loose ends in now: untouched running work, unmerged branches and uncited words', () => {
+    runCmd(root, ['init', '--config']);
+    git(root, ['init', '-q', '-b', 'main']);
+    git(root, ['-c', 'user.email=t@t', '-c', 'user.name=t', 'commit', '-q', '--allow-empty', '-m', 'base']);
+    git(root, ['branch', 'side']);
+    git(root, ['checkout', '-q', 'side']);
+    git(root, ['-c', 'user.email=t@t', '-c', 'user.name=t', 'commit', '-q', '--allow-empty', '-m', 'side work']);
+    git(root, ['checkout', '-q', 'main']);
+    const cfgPath = join(root, 'records', 'config.json');
+    const cfg = JSON.parse(readFileSync(cfgPath, 'utf8'));
+    writeFileSync(cfgPath, JSON.stringify({...cfg, mainBranches: ['main'], looseAfterHours: 12}, null, 2));
+    const cited = /recorded (\S+)/.exec(runCmd(root, ['word', 'ship the small page']).stdout)[1];
+    runCmd(root, ['word', 'an idea nobody wrote down']);
+    runCmd(root, ['item', 'open', '--name', 'page', '--title', 'Small page', '--status', 'running', '--holder', 'ann', '--branch', 'side', '--note', `from ${cited}`]);
+    runCmd(root, ['item', 'open', '--name', 'old', '--title', 'Old lane', '--status', 'running', '--holder', 'bo']);
+    const oldPath = join(root, 'records', 'work', 'old.md');
+    writeFileSync(oldPath, readFileSync(oldPath, 'utf8').replace(/^updated: .*$/m, 'updated: 2020-01-01 09:00 UTC'));
+    const out = runCmd(root, ['now']).stdout;
+    assert.match(out, /LOOSE ENDS/);
+    assert.match(out, /unmerged: side \(page, running\)/);
+    assert.match(out, /untouched \d+h: old \[bo\]/);
+    assert.match(out, /uncited word .*an idea nobody wrote down/);
+    assert.doesNotMatch(out, /uncited word .*ship the small page/);
+    git(root, ['merge', '-q', '--ff-only', 'side']);
+    assert.doesNotMatch(runCmd(root, ['now']).stdout, /unmerged: side/);
+    runCmd(root, ['item', 'update', 'page', '--branch', 'not-here']);
+    assert.match(runCmd(root, ['now']).stdout, /not checked: 1 named branch not fetched here/);
+  });
+
+  it('ask prints his past words on a topic before anyone asks him again', () => {
+    runCmd(root, ['init']);
+    runCmd(root, ['word', 'the store name is Acme Audio Converter']);
+    runCmd(root, ['word', 'ship the small page']);
+    const out = runCmd(root, ['ask', 'acme', 'name']).stdout;
+    assert.match(out, /HIS WORDS holding "acme name" \(1\)/);
+    assert.match(out, /Acme Audio Converter/);
+    assert.doesNotMatch(out, /small page/);
+    assert.match(runCmd(root, ['ask', 'quest']).stdout, /none: he has not said it/);
+  });
+
+  it('lists inputs nobody assessed and work parked without the owner\'s word', () => {
+    runCmd(root, ['init', '--config']);
+    const cfgPath = join(root, 'records', 'config.json');
+    const cfg = JSON.parse(readFileSync(cfgPath, 'utf8'));
+    writeFileSync(cfgPath, JSON.stringify({...cfg, inputs: [{dir: 'returns', label: 'return'}], inputsWithinDays: 3}, null, 2));
+    const today = new Date().toISOString().slice(0, 10).replace(/-/g, '');
+    for (const name of [`research-${today}`, `labs-${today}`, 'old-report-20200101']) mkdirSync(join(root, 'returns', name), {recursive: true});
+    runCmd(root, ['item', 'open', '--name', 'labs', '--title', 'Lab ideas', '--status', 'running', '--holder', 'ann', '--note', `from returns/labs-${today}`]);
+    const word = /recorded (\S+)/.exec(runCmd(root, ['word', 'park the headset app']).stdout)[1];
+    runCmd(root, ['item', 'open', '--name', 'headset', '--title', 'Headset app', '--status', 'parked', '--holder', 'ann', '--note', `parked by ${word}`]);
+    runCmd(root, ['item', 'open', '--name', 'quiet', '--title', 'Quietly parked', '--status', 'parked', '--holder', 'bo']);
+    const out = runCmd(root, ['now']).stdout;
+    assert.match(out, new RegExp(`unassessed return: returns/research-${today}`));
+    assert.doesNotMatch(out, /unassessed return: returns\/labs-/);
+    assert.doesNotMatch(out, /old-report-20200101/);
+    assert.match(out, /parked without his word: 1 item .*e\.g\. quiet/);
   });
 
   it('prints a one-screen restart view via now, checks faults via check, and renders intent, open-work, and procedures', () => {

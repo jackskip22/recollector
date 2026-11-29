@@ -1,6 +1,24 @@
 # Recollector
 
-Keep project decisions, work, and how-tos in plain Markdown files in Git. Read the handoff when you start. Search the records before you act.
+Project memory for agents: the owner's words, what they decide, open work, how-tos and a one-page hand-off, kept as plain
+Markdown in Git so any agent picks up where the last one stopped.
+
+Work in one loop:
+
+- At every start, run `recollector now`. It prints `HANDOFF.md`, the live work and the LOOSE ENDS.
+- Before a task, `recollector brief <the task>` prints its procedure and the records that touch it. Before asking the owner
+  anything, `recollector ask <the question>` prints what he already said about it.
+- The turn it happens: `word` keeps his exact words, `intent` what they decide, `item` every ask, idea and finding as work
+  (ideas inside reports count), `procedure` how to do things. A lesson becomes a step in its procedure, never a check that refuses.
+- The records are the agents' workspace. Only the owner's recorded words approve anything. Keep them few and true.
+
+LOOSE ENDS are lines to act on the same turn, and nothing refuses:
+
+- the owner's words of the last day that no record cites
+- reports and returns from the last few days that no work item or intent names (folders listed in `inputs`)
+- parked work that cites none of the owner's words
+- branches named on live items (`item update <id> --branch <name>`) that no branch in `mainBranches` contains
+- running work nobody touched for `looseAfterHours`
 
 ## Get started
 
@@ -21,7 +39,7 @@ npx recollector brief send newsletter
 
 Use `...` to mark omitted text in a quote. Keep the original wording and the reason for the decision. `word` prints a citation you can pass to `intent --words` or `procedure --words`. Use `word --` before a quote that begins with a flag.
 
-`init` creates the record folders, a `HANDOFF.md` template, and a Records section in `AGENTS.md`. Use `init --config` to write optional settings or `init --mail` to enable Git mail.
+`init` creates the record folders, a `HANDOFF.md` template, a Records section in `AGENTS.md`, and a `CLAUDE.md` that imports `AGENTS.md` when there is none. Agents load `AGENTS.md` on their own, so it holds the pointer to the records and the few rules every agent must always follow, one line each. Everything else lives in the records. Use `init --config` to write optional settings or `init --mail` to enable Git mail.
 
 ## Read and update the records
 
@@ -57,6 +75,9 @@ Make changes under `records/`, then run `npx recollector sync`. It uses your bra
 Put metadata in single-line `key: value` fields between `---` lines. Use commas in list fields. If you use the CLI, copy its citations and timestamps into any related records.
 
 ## Optional settings
+
+`records/config.json` can set `timezone`, `mainBranches`, `looseAfterHours` (default 24), `inputs` (folders of dated
+returns or reports to watch, as `[{"dir": "returns", "label": "return"}]`) and `inputsWithinDays` (default 3).
 
 Use `records/config.json` to set an IANA `timezone`, a display `tzLabel`, a different `recordsDir`, or a `handoff` file other than `HANDOFF.md`. `recollector now` prints the handoff first, so one command after a restart or a compaction gives the state and the live list. `areas` and `statuses` can list project terms. To change the displayed views, set `views` entries with `id`, `type` (`intent`, `work`, or `procedures`), `path`, `title`, and optional `intro` and `sections`.
 
