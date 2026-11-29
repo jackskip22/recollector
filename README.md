@@ -1,23 +1,25 @@
 # Recollector
 
-Project memory for agents: the owner's words, what they decide, open work, how-tos and a one-page hand-off, kept as plain
-Markdown in Git so any agent picks up where the last one stopped.
+Memory for AI agents that work for people: what the user said and decided, the open work, how to do recurring tasks, and a
+one-page hand-off, kept as plain Markdown in Git. Any agent, or a person, can pick up where the last one stopped.
 
-Work in one loop:
+The loop:
 
-- At every start, run `recollector now`. It prints `HANDOFF.md`, the live work and the LOOSE ENDS.
-- Before a task, `recollector brief <the task>` prints its procedure and the records that touch it. Before asking the owner
-  anything, `recollector ask <the question>` prints what he already said about it.
-- The turn it happens: `word` keeps his exact words, `intent` what they decide, `item` every ask, idea and finding as work
-  (ideas inside reports count), `procedure` how to do things. A lesson becomes a step in its procedure, never a check that refuses.
-- The records are the agents' workspace. Only the owner's recorded words approve anything. Keep them few and true.
+- When you start, and after any reset of your context, run `recollector now`. It prints the hand-off, the live work and
+  the loose ends.
+- Before a task, `recollector brief <the task>` prints its how-to and the records that touch it. Before you ask the user
+  anything, `recollector ask <the question>` prints what they already said about it.
+- When the user says something that matters, `word` keeps their exact words, `intent` what it decides and `item` anything to
+  do. Ideas and findings from anywhere, other agents included, go the same way: work, a note, or a recorded no with its reason.
+- When something goes wrong, fix the how-to it came from with `procedure`.
+- Only the user's own recorded words count as their approval. Keep the records short and true.
 
-LOOSE ENDS are lines to act on the same turn, and nothing refuses:
+Loose ends are lines to act on the same turn. Nothing blocks:
 
-- the owner's words of the last day that no record cites
-- reports and returns from the last few days that no work item or intent names (folders listed in `inputs`)
-- parked work that cites none of the owner's words
-- branches named on live items (`item update <id> --branch <name>`) that no branch in `mainBranches` contains
+- the user's words from the last day that no record cites
+- dated folders of reports or findings (the `inputs` setting) that no work item or intent names
+- parked work that cites none of the user's words
+- branches named on live work that no main branch contains (`mainBranches`)
 - running work nobody touched for `looseAfterHours`
 
 ## Get started

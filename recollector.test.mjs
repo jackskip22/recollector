@@ -59,14 +59,13 @@ describe('recollector standalone CLI', () => {
 
     const agents1 = readFileSync(join(root, 'AGENTS.md'), 'utf8');
     assert.ok(agents1.startsWith('# Workspace rules\n\nKeep notes clear.\n'));
-    assert.match(agents1, /after every compaction, run `recollector now` and read it whole/i);
+    assert.match(agents1, /after any reset of your context, run `recollector now` and read it whole/i);
     assert.equal(readFileSync(join(root, 'CLAUDE.md'), 'utf8'), '@AGENTS.md\n', 'init writes a CLAUDE.md that imports AGENTS.md');
     assert.match(agents1, /recollector brief <the task>/);
     assert.match(agents1, /recollector ask <your question>/);
-    for (const cmd of ['`word`', '`intent`', '`item`', '`procedure update`']) assert.ok(agents1.includes(cmd), `agent guide names ${cmd}`);
-    assert.match(agents1, /never a new check that refuses/);
-    assert.match(agents1, /Only the owner's recorded words approve anything/);
-    assert.match(agents1, /LOOSE ENDS/);
+    for (const cmd of ['`word`', '`intent`', '`item`', '`procedure`']) assert.ok(agents1.includes(cmd), `agent guide names ${cmd}`);
+    assert.match(agents1, /Only the user's own recorded words count as their approval/);
+    assert.match(agents1, /loose ends/);
 
     // Editing HANDOFF.md is preserved on re-init, and the tool never parses or ranks HANDOFF.md
     writeFileSync(join(root, 'HANDOFF.md'), handoff1 + '\nUnique token: xyzzy-handoff-only\n');
@@ -277,18 +276,18 @@ describe('recollector standalone CLI', () => {
     assert.match(runCmd(root, ['now']).stdout, /not checked: 1 named branch not fetched here/);
   });
 
-  it('ask prints his past words on a topic before anyone asks him again', () => {
+  it("ask prints the user's past words on a topic before anyone asks again", () => {
     runCmd(root, ['init']);
     runCmd(root, ['word', 'the store name is Acme Audio Converter']);
     runCmd(root, ['word', 'ship the small page']);
     const out = runCmd(root, ['ask', 'acme', 'name']).stdout;
-    assert.match(out, /HIS WORDS holding "acme name" \(1\)/);
+    assert.match(out, /THE USER'S WORDS holding "acme name" \(1\)/);
     assert.match(out, /Acme Audio Converter/);
     assert.doesNotMatch(out, /small page/);
-    assert.match(runCmd(root, ['ask', 'quest']).stdout, /none: he has not said it/);
+    assert.match(runCmd(root, ['ask', 'quest']).stdout, /none: the user has not said it/);
   });
 
-  it('lists inputs nobody assessed and work parked without the owner\'s word', () => {
+  it('lists inputs nobody assessed and work parked without the user\'s word', () => {
     runCmd(root, ['init', '--config']);
     const cfgPath = join(root, 'records', 'config.json');
     const cfg = JSON.parse(readFileSync(cfgPath, 'utf8'));
@@ -303,7 +302,7 @@ describe('recollector standalone CLI', () => {
     assert.match(out, new RegExp(`unassessed return: returns/research-${today}`));
     assert.doesNotMatch(out, /unassessed return: returns\/labs-/);
     assert.doesNotMatch(out, /old-report-20200101/);
-    assert.match(out, /parked without his word: 1 item .*e\.g\. quiet/);
+    assert.match(out, /parked without the user's word: 1 item .*e\.g\. quiet/);
   });
 
   it('prints a one-screen restart view via now, checks faults via check, and renders intent, open-work, and procedures', () => {

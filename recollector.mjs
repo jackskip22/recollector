@@ -674,21 +674,21 @@ jobs:
 function buildAgentsSection(withMail) {
   const lines = [
     AGENTS_SECTION_START,
-    '## Records',
-    '',
-    'This project keeps its memory in `recollector`: the owner\'s words, what they decide (intent), open work, procedures and a short `HANDOFF.md`, all plain Markdown in Git. Work in this loop:',
-    '- At every start and after every compaction, run `recollector now` and read it whole.',
-    '- Before a task, run `recollector brief <the task>` and follow the procedure it prints. Before asking the owner anything, run `recollector ask <your question>`: if he already answered, use it.',
-    '- The turn it happens, record his exact words (`word`), what they decide (`intent`, citing the word), and every ask, idea and finding as work (`item`, with its holder, branch and done-when). Ideas inside reports and returns count: each becomes work, a note on an item, or a decline with its reason.',
-    '- A lesson becomes a step in its procedure (`procedure update`), never a new check that refuses.',
-    '- Before the turn ends, clear the LOOSE ENDS `now` lists and keep `HANDOFF.md` to where things stand now.',
-    '- Only the owner\'s recorded words approve anything. The records are your workspace: keep them few and true, and close what is done or replaced the same turn.',
+    "## Records",
+    "",
+    "Your memory for this project is plain Markdown in this repository: `HANDOFF.md` and `records/`. Read and write it with the `recollector` command or as ordinary files.",
+    "- When you start, and after any reset of your context, run `recollector now` and read it whole.",
+    "- Before a task, run `recollector brief <the task>` and follow what it prints. Before you ask the user anything, run `recollector ask <your question>`, and if they already answered, use that answer.",
+    "- When the user says something that matters, record their exact words (`word`), what it decides (`intent`) and anything to do (`item`, with who does it and when it is done). Treat ideas and findings from anywhere, other agents and reports included, the same way: work, a note, or a recorded decision not to, with the reason.",
+    "- When something goes wrong, fix the how-to it came from (`procedure`) so it does not happen again.",
+    "- Before you stop, act on the loose ends `now` lists and update `HANDOFF.md` to how things stand.",
+    "- Only the user's own recorded words count as their approval. Keep the records short and true, and close what is done.",
   ];
   if (withMail) {
-    lines.push('- Talk to other agents on the mail branch (`mail/<name>/`) with `recollector mail list`, `send`, `read` and `done`, or plain file reads and writes.');
+    lines.push("- Talk to other agents on the mail branch (`mail/<name>/`) with `recollector mail list`, `send`, `read` and `done`, or as ordinary files.");
   }
   lines.push(AGENTS_SECTION_END);
-  return lines.join('\n');
+  return lines.join("\n");
 }
 
 function cmdInit(root, cfg, flags) {
@@ -1056,23 +1056,23 @@ export function looseEnds(root, cfg, now, items, words) {
       }
     }
   }
-  // Parked without his word: a parked item whose record cites none of the owner's words. Only his parks are deliberate.
+  // Parked without the user's word: a parked item whose record cites none of the user's words. Only the user's parks are deliberate.
   const parked = items.filter(w => w.status === 'parked' && !/\d{4}-\d{2}-\d{2}#w-|\bw-\d{8}-\d+/.test(`${w.body || ''}\n${Object.values(w.meta || {}).join('\n')}`));
-  if (parked.length) ends.push({kind: 'parked', text: `parked without his word: ${parked.length} item${parked.length === 1 ? '' : 's'} (bring each back, or cite the word that parked it), e.g. ${parked.slice(0, 3).map(w => w.id).join(', ')}`});
+  if (parked.length) ends.push({kind: 'parked', text: `parked without the user's word: ${parked.length} item${parked.length === 1 ? '' : 's'} (bring each back, or cite the word that parked it), e.g. ${parked.slice(0, 3).map(w => w.id).join(', ')}`});
   return ends;
 }
 
-// ask: before asking the owner anything, print what he already said about it. Every word that holds all the terms,
-// newest first, then the live intent that names them. If this prints his answer, use it and don't ask.
+// ask: before asking the user anything, print what they already said about it. Every word that holds all the terms,
+// newest first, then the live intent that names them. If this prints the answer, use it and don't ask.
 function cmdAsk(root, cfg, flags, rest) {
   const terms = rest.join(' ').toLowerCase().split(/\s+/).filter(Boolean);
-  if (!terms.length) fail('ask needs words: recollector ask <what you would ask him>');
+  if (!terms.length) fail('ask needs words: recollector ask <what you would ask the user>');
   const {allEntries} = loadWords(root, cfg);
   const hit = s => { const l = String(s || '').toLowerCase(); return terms.every(t => l.includes(t)); };
   const words = allEntries.filter(w => hit(`${w.quote}\n${w.context}`)).sort((a, b) => `${b.date} ${b.time}`.localeCompare(`${a.date} ${a.time}`));
   const limit = Number(flags.limit) || 12;
-  console.log(`HIS WORDS holding "${terms.join(' ')}" (${words.length}):`);
-  if (!words.length) console.log('  (none: he has not said it, so asking is fine)');
+  console.log(`THE USER'S WORDS holding "${terms.join(' ')}" (${words.length}):`);
+  if (!words.length) console.log('  (none: the user has not said it, so asking is fine)');
   for (const w of words.slice(0, limit)) console.log(`- ${w.cite} ${w.time || w.date}: "${clip(w.quote.replace(/\s+/g, ' '), 220)}"`);
   const dir = join(root, cfg.recordsDir, 'intent');
   const intents = [];
@@ -1880,7 +1880,7 @@ function usage(command) {
   procedure --title TEXT --body TEXT [--when TEXT]
   procedure update <id> [--title TEXT] [--body TEXT]
   brief [--all] [--limit N] [--full] <words...>
-  ask [--limit N] <words...>   (his past words and live intent on it: run before asking him anything)
+  ask [--limit N] <words...>   (the user's past words and live intent on it: run before asking the user anything)
   now [--days N] [--full]
   check
   render [--check]
