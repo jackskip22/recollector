@@ -10,7 +10,7 @@
 //     line raises an ALERT (exit code 2 on mail check; optional workflow writes mail/<name>/ALERT.md)
 //
 // Commands:
-//   recollector mail send <to> <file> [subject] [--from <sender>]
+//   recollector mail send <to> [file|-] [subject] [--body "..."] [--from <sender>]
 //   recollector mail list <name> [--since <stamp>] [--all]
 //   recollector mail read <path>
 //   recollector mail done <path>
@@ -19,7 +19,7 @@
 //   recollector mail restore <commit> [--who <name>]
 
 import {execFileSync} from 'node:child_process';
-import {mkdtempSync, readFileSync, rmSync} from 'node:fs';
+import {existsSync, mkdtempSync, readFileSync, rmSync} from 'node:fs';
 import {tmpdir} from 'node:os';
 import {join} from 'node:path';
 
@@ -28,13 +28,28 @@ function fail(msg, code = 1) {
   process.exit(code);
 }
 
+function toPosix(p) {
+  return String(p || '').replace(/\\/g, '/');
+}
+
+function safeSlice(str, maxLen) {
+  if (str.length <= maxLen) return str;
+  let end = maxLen;
+  const code = str.charCodeAt(end - 1);
+  if (code >= 0xD800 && code <= 0xDBFF) end--;
+  return str.slice(0, end);
+}
+
 function slug(s, maxLen = 48) {
-  return String(s || '')
-    .toLowerCase()
-    .replace(/[^a-z0-9]+/g, '-')
-    .replace(/^-+|-+$/g, '')
-    .slice(0, maxLen)
-    .replace(/-+$/g, '') || 'note';
+  return safeSlice(
+    String(s || '')
+      .normalize('NFC')
+      .toLowerCase()
+      .replace(/['"`’‘“”]/g, '')
+      .replace(/[^\p{L}\p{M}\p{N}]+/gu, '-')
+      .replace(/^-+|-+$/g, ''),
+    maxLen,
+  ).replace(/-+$/g, '') || 'note';
 }
 
 function utcStamp(date = new Date()) {
@@ -44,7 +59,7 @@ function utcStamp(date = new Date()) {
 
 function mailSettings(mailCfg = {}) {
   return {
-    folder: (mailCfg.folder || 'mail').replace(/^\/+|\/+$/g, ''),
+    folder: toPosix(mailCfg.folder || 'mail').replace(/^\/+|\/+$/g, ''),
     remote: mailCfg.remote || 'origin',
     branch: mailCfg.branch || 'mail',
     alarmFraction: typeof mailCfg.alarmFraction === 'number' ? mailCfg.alarmFraction : 0.25,
@@ -53,7 +68,7 @@ function mailSettings(mailCfg = {}) {
 }
 
 function git(root, args, opts = {}) {
-  return execFileSync('git', ['-C', root, ...args], {
+  return execFileSync('git', ['-c', 'core.quotepath=false', '-C', root, ...args], {
     encoding: 'utf8',
     maxBuffer: 1 << 25,
     stdio: ['pipe', 'pipe', 'pipe'],
@@ -67,6 +82,11 @@ function tryGit(root, args, opts = {}) {
   } catch (err) {
     return {ok: false, out: String(err.stdout || ''), err: String(err.stderr || err.message || '')};
   }
+}
+
+function ensureGitRepo(root) {
+  const r = tryGit(root, ['rev-parse', '--git-dir']);
+  if (!r.ok) fail(`not a Git repository: ${root} (run "git init" first)`);
 }
 
 function hasRemote(root, remote) {
@@ -83,7 +103,7 @@ function localMailRef(root, remote, branch) {
 
 function fetchMailRef(root, remote, branch) {
   if (hasRemote(root, remote)) {
-    const f = tryGit(root, ['fetch', '-q', remote, `${branch}:refs/remotes/${remote}/${branch}`]);
+    const f = tryGit(root, ['fetch', '-q', remote, `+${branch}:refs/remotes/${remote}/${branch}`]);
     if (f.ok) return `refs/remotes/${remote}/${branch}`;
     const f2 = tryGit(root, ['fetch', '-q', remote, branch]);
     if (f2.ok) return 'FETCH_HEAD';
@@ -104,6 +124,24 @@ function defaultSender(root) {
   return 'agent';
 }
 
+function buildCommitEnv(root, baseEnv, authorHint = 'agent') {
+  const env = {...baseEnv};
+  if (!env.GIT_AUTHOR_NAME || !env.GIT_COMMITTER_NAME) {
+    const cfgName = tryGit(root, ['config', 'user.name']);
+    const name = (cfgName.ok && cfgName.out.trim()) || authorHint || 'recollector';
+    if (!env.GIT_AUTHOR_NAME) env.GIT_AUTHOR_NAME = name;
+    if (!env.GIT_COMMITTER_NAME) env.GIT_COMMITTER_NAME = name;
+  }
+  if (!env.GIT_AUTHOR_EMAIL || !env.GIT_COMMITTER_EMAIL) {
+    const cfgEmail = tryGit(root, ['config', 'user.email']);
+    const asciiId = String(authorHint || 'agent').toLowerCase().replace(/[^a-z0-9]+/g, '-').replace(/^-+|-+$/g, '') || 'agent';
+    const email = (cfgEmail.ok && cfgEmail.out.trim()) || `${asciiId}@recollector.local`;
+    if (!env.GIT_AUTHOR_EMAIL) env.GIT_AUTHOR_EMAIL = email;
+    if (!env.GIT_COMMITTER_EMAIL) env.GIT_COMMITTER_EMAIL = email;
+  }
+  return env;
+}
+
 function isMailMessagePath(filePath, folder) {
   if (!filePath.startsWith(`${folder}/`)) return false;
   if (filePath === `${folder}/CLEANUPS.md`) return false;
@@ -120,9 +158,9 @@ function parseMailStampMs(filename) {
   );
 }
 
-function commitWithPlumbing(root, remote, branch, message, mutateIndex) {
+function commitWithPlumbing(root, remote, branch, message, mutateIndex, authorHint = 'agent') {
   const useRemote = hasRemote(root, remote);
-  const maxTries = useRemote ? 8 : 1;
+  const maxTries = 12;
 
   for (let attempt = 1; attempt <= maxTries; attempt++) {
     const parentRef = fetchMailRef(root, remote, branch);
@@ -130,7 +168,7 @@ function commitWithPlumbing(root, remote, branch, message, mutateIndex) {
 
     const scratch = mkdtempSync(join(tmpdir(), 'recollector-mail-'));
     const indexPath = join(scratch, 'index');
-    const env = {...process.env, GIT_INDEX_FILE: indexPath};
+    const env = buildCommitEnv(root, {...process.env, GIT_INDEX_FILE: indexPath}, authorHint);
     let result;
     try {
       if (parentSha) git(root, ['read-tree', parentSha], {env});
@@ -141,7 +179,7 @@ function commitWithPlumbing(root, remote, branch, message, mutateIndex) {
       const tree = git(root, ['write-tree'], {env}).trim();
       const commitArgs = ['commit-tree', tree, '-m', message];
       if (parentSha) commitArgs.push('-p', parentSha);
-      const commitSha = git(root, commitArgs).trim();
+      const commitSha = git(root, commitArgs, {env}).trim();
 
       if (useRemote) {
         const pushRes = tryGit(root, ['push', '-q', remote, `${commitSha}:refs/heads/${branch}`]);
@@ -149,11 +187,22 @@ function commitWithPlumbing(root, remote, branch, message, mutateIndex) {
           tryGit(root, ['update-ref', `refs/remotes/${remote}/${branch}`, commitSha]);
           return {commitSha, result};
         }
-        if (attempt < maxTries) { sleepSync(attempt * 100); continue; }
+        if (attempt < maxTries) {
+          sleepSync(attempt * 50 + Math.floor(Math.random() * 40));
+          continue;
+        }
         fail(`push to ${remote}/${branch} failed after ${maxTries} attempts: ${pushRes.err.trim()}`);
       } else {
-        git(root, ['update-ref', `refs/heads/${branch}`, commitSha]);
-        return {commitSha, result};
+        const expectedOld = parentSha || '';
+        const updRes = tryGit(root, ['update-ref', `refs/heads/${branch}`, commitSha, expectedOld]);
+        if (updRes.ok) {
+          return {commitSha, result};
+        }
+        if (attempt < maxTries) {
+          sleepSync(attempt * 20 + Math.floor(Math.random() * 25));
+          continue;
+        }
+        fail(`concurrent update to ${branch} failed after ${maxTries} attempts: ${updRes.err.trim()}`);
       }
     } finally {
       rmSync(scratch, {recursive: true, force: true});
@@ -167,7 +216,7 @@ function appendCleanupsLine(root, env, parentSha, folder, line) {
   let prev = '';
   if (parentSha) {
     const shown = tryGit(root, ['show', `${parentSha}:${cleanupsPath}`]);
-    if (shown.ok) prev = shown.out;
+    if (shown.ok) prev = shown.out.replace(/\r\n/g, '\n');
   }
   const base = prev
     ? prev.replace(/\n*$/, '\n')
@@ -186,7 +235,6 @@ export function checkMailAlerts(root, mailCfg, opts = {}) {
     : fetchMailRef(root, remote, branch);
   if (!ref) return {checked: 0, alerts: [], ref: null};
 
-  // Track commits already restored via CLEANUPS.md
   const restoredShas = new Set();
   const cleanupsPath = `${folder}/CLEANUPS.md`;
   const cleanupsShow = tryGit(root, ['show', `${ref}:${cleanupsPath}`]);
@@ -196,44 +244,45 @@ export function checkMailAlerts(root, mailCfg, opts = {}) {
     while ((m = re.exec(cleanupsShow.out))) restoredShas.add(m[1].toLowerCase());
   }
 
-  const logRes = tryGit(root, ['log', '-n', String(limit), '--format=%H\t%an\t%aI\t%s', ref]);
+  const logRes = tryGit(root, [
+    'log', '-n', String(limit), '--first-parent', '-m', '-M', '--raw', '--no-abbrev',
+    '--format=__COMMIT__\t%H\t%P\t%an\t%aI\t%s', ref, '--', `${folder}/`,
+  ]);
   if (!logRes.ok || !logRes.out.trim()) return {checked: 0, alerts: [], ref};
 
-  const commits = logRes.out.trim().split('\n').map(l => {
-    const [sha, author, date, ...subj] = l.split('\t');
-    return {sha, author, date, subject: subj.join('\t')};
-  });
+  const commits = [];
+  let cur = null;
+  for (const rawLine of logRes.out.split('\n')) {
+    const line = rawLine.replace(/\r$/, '');
+    if (line.startsWith('__COMMIT__\t')) {
+      const [, sha, parents, author, date, ...subj] = line.split('\t');
+      const parentSha = (parents || '').trim().split(/\s+/).filter(Boolean)[0] || '';
+      cur = {sha, parentSha, author, date, subject: subj.join('\t'), touchedCleanups: false, deleted: []};
+      commits.push(cur);
+      continue;
+    }
+    if (!cur || !line.startsWith(':')) continue;
+    const cols = line.split('\t');
+    const metaTokens = (cols[0] || '').trim().split(/\s+/);
+    const st = metaTokens[4] || '';
+    const p1 = cols[1] || '';
+    const p2 = cols[2] || '';
+    if (p1 === cleanupsPath || p2 === cleanupsPath) {
+      cur.touchedCleanups = true;
+      continue;
+    }
+    if (st === 'D' && isMailMessagePath(p1, folder)) {
+      cur.deleted.push(p1);
+    }
+  }
 
   const alerts = [];
   for (const c of commits) {
+    if (!c.parentSha || c.touchedCleanups || c.deleted.length === 0) continue;
     const shaLow = c.sha.toLowerCase();
     if ([...restoredShas].some(r => shaLow.startsWith(r) || r.startsWith(shaLow))) continue;
 
-    const parentRes = tryGit(root, ['rev-parse', '--verify', `${c.sha}^`]);
-    if (!parentRes.ok) continue;
-    const parentSha = parentRes.out.trim();
-
-    const diffRes = tryGit(root, ['diff-tree', '-r', '--no-commit-id', '--name-status', '-M', parentSha, c.sha, '--', `${folder}/`]);
-    if (!diffRes.ok || !diffRes.out.trim()) continue;
-
-    let touchedCleanups = false;
-    const deleted = [];
-    for (const line of diffRes.out.trim().split('\n')) {
-      const cols = line.split('\t');
-      const st = cols[0] || '';
-      const p1 = cols[1] || '';
-      const p2 = cols[2] || '';
-      if (p1 === cleanupsPath || p2 === cleanupsPath) {
-        touchedCleanups = true;
-        continue;
-      }
-      if (st === 'D' && isMailMessagePath(p1, folder)) {
-        deleted.push(p1);
-      }
-    }
-    if (touchedCleanups || deleted.length === 0) continue;
-
-    const prevTree = tryGit(root, ['ls-tree', '-r', '--name-only', parentSha, '--', `${folder}/`]);
+    const prevTree = tryGit(root, ['ls-tree', '-r', '--name-only', c.parentSha, '--', `${folder}/`]);
     const prevFiles = prevTree.ok
       ? prevTree.out.split('\n').map(s => s.trim()).filter(p => isMailMessagePath(p, folder))
       : [];
@@ -241,17 +290,17 @@ export function checkMailAlerts(root, mailCfg, opts = {}) {
     if (prevCount === 0) continue;
 
     const threshold = Math.min(alarmMaxFiles, Math.floor(prevCount * alarmFraction));
-    if (deleted.length > threshold) {
+    if (c.deleted.length > threshold) {
       alerts.push({
         commit: c.sha,
-        parent: parentSha,
+        parent: c.parentSha,
         author: c.author,
         date: c.date,
         subject: c.subject,
         prevCount,
-        deletedCount: deleted.length,
+        deletedCount: c.deleted.length,
         threshold,
-        deleted,
+        deleted: c.deleted,
       });
     }
   }
@@ -277,12 +326,13 @@ function parseMailArgs(argv) {
   const boolFlags = new Set(['all', 'done', 'write-alerts', 'help']);
   for (let i = 0; i < argv.length; i++) {
     const a = argv[i];
-    if (a.startsWith('--')) {
+    if (a === '--') { pos.push(...argv.slice(i + 1)); break; }
+    if (/^--[A-Za-z0-9_-]+(?:=|$)/.test(a)) {
       const eq = a.indexOf('=');
       if (eq > 0) flags[a.slice(2, eq)] = a.slice(eq + 1);
       else {
         const key = a.slice(2);
-        if (boolFlags.has(key) || i + 1 >= argv.length || argv[i + 1].startsWith('--')) flags[key] = true;
+        if (boolFlags.has(key) || i + 1 >= argv.length || /^--[A-Za-z0-9_-]+(?:=|$)/.test(argv[i + 1])) flags[key] = true;
         else flags[key] = argv[++i];
       }
     } else {
@@ -293,13 +343,36 @@ function parseMailArgs(argv) {
 }
 
 function cmdSend(root, mailCfg, flags, pos) {
-  const [toRaw, fileArg, ...subjectParts] = pos;
-  if (!toRaw || !fileArg) fail('usage: recollector mail send <to> <file> [subject] [--from <sender>]');
+  const hasInlineBody = flags.body !== undefined && flags.body !== true;
+  let toRaw, fileArg, subjectParts;
+  if (hasInlineBody) {
+    [toRaw, ...subjectParts] = pos;
+    fileArg = null;
+  } else {
+    [toRaw, fileArg, ...subjectParts] = pos;
+  }
+  if (!toRaw || (!hasInlineBody && !fileArg)) {
+    fail('usage: recollector mail send <to> <file|-> [subject] [--from <sender>] (or pass --body "...")');
+  }
   const to = slug(toRaw, 48);
   const from = flags.from ? slug(flags.from, 24) : defaultSender(root);
-  const subject = subjectParts.join(' ').trim() || (fileArg === '-' ? 'message' : fileArg.split('/').pop().replace(/\.md$/i, ''));
+  const cleanFileBase = fileArg && fileArg !== '-'
+    ? toPosix(fileArg).split('/').pop().replace(/\.md$/i, '')
+    : 'message';
+  const subject = subjectParts.join(' ').trim() || cleanFileBase;
   const topic = slug(subject, 48);
-  const content = fileArg === '-' ? readFileSync(0) : readFileSync(fileArg);
+
+  let content;
+  if (hasInlineBody) {
+    const text = String(flags.body).replace(/\r\n/g, '\n');
+    content = Buffer.from(text.endsWith('\n') ? text : `${text}\n`, 'utf8');
+  } else if (fileArg === '-') {
+    content = readFileSync(0);
+  } else {
+    if (!existsSync(fileArg)) fail(`message file not found: ${fileArg}`);
+    try { content = readFileSync(fileArg); }
+    catch (err) { fail(`cannot read message file "${fileArg}": ${err.message}`); }
+  }
 
   const stamp = utcStamp();
   const {folder, remote, branch} = mailSettings(mailCfg);
@@ -317,6 +390,7 @@ function cmdSend(root, mailCfg, flags, pos) {
       git(root, ['update-index', '--add', '--cacheinfo', `100644,${blob},${path}`], {env});
       return path;
     },
+    from,
   );
   console.log(`sent ${destPath} (${commitSha.slice(0, 10)} on ${branch})`);
 }
@@ -364,8 +438,9 @@ function cmdList(root, mailCfg, flags, pos) {
 }
 
 function cmdRead(root, mailCfg, pos) {
-  const [mailPath] = pos;
-  if (!mailPath) fail('usage: recollector mail read <path>');
+  const [rawPath] = pos;
+  if (!rawPath) fail('usage: recollector mail read <path>');
+  const mailPath = toPosix(rawPath).replace(/^\/+/, '');
   const {remote, branch} = mailSettings(mailCfg);
   const ref = fetchMailRef(root, remote, branch);
   if (!ref) fail(`mail branch "${branch}" does not exist yet`);
@@ -375,8 +450,9 @@ function cmdRead(root, mailCfg, pos) {
 }
 
 function cmdDone(root, mailCfg, pos) {
-  const [mailPath] = pos;
-  if (!mailPath) fail('usage: recollector mail done <path>');
+  const [rawPath] = pos;
+  if (!rawPath) fail('usage: recollector mail done <path>');
+  const mailPath = toPosix(rawPath).replace(/^\/+/, '');
   const {folder, remote, branch} = mailSettings(mailCfg);
 
   const parts = mailPath.split('/');
@@ -397,6 +473,7 @@ function cmdDone(root, mailCfg, pos) {
       git(root, ['update-index', '--add', '--cacheinfo', `${m[1]},${m[2]},${destPath}`], {env});
       return destPath;
     },
+    parts[1],
   );
   console.log(`moved ${mailPath} -> ${destPath} (${commitSha.slice(0, 10)} on ${branch})`);
 }
@@ -453,6 +530,7 @@ function cmdClean(root, mailCfg, flags) {
       );
       return toRemove.length;
     },
+    who,
   );
   if (removedCount === 0) {
     console.log(`mail clean: 0 matching files (${scope})`);
@@ -508,6 +586,7 @@ function cmdCheck(root, mailCfg, flags) {
           }
           return inboxes.size;
         },
+        'mail-guard',
       );
       console.log(`wrote ALERT.md to ${inboxes.size} inbox(es): ${[...inboxes].sort().join(', ')}`);
     }
@@ -553,7 +632,6 @@ function cmdRestore(root, mailCfg, flags, pos) {
         git(root, ['update-index', '--add', '--cacheinfo', `${m[1]},${m[2]},${p}`], {env});
         count++;
       }
-      // Clear stale ALERT.md files from inboxes
       if (curHead) {
         const curFiles = tryGit(root, ['ls-tree', '-r', '--name-only', curHead, '--', `${folder}/`]);
         if (curFiles.ok) {
@@ -570,6 +648,7 @@ function cmdRestore(root, mailCfg, flags, pos) {
       );
       return count;
     },
+    who,
   );
   console.log(`restored ${restoredCount} file(s) from ${targetSha.slice(0, 10)} (${commitSha.slice(0, 10)} on ${branch})`);
 }
@@ -577,6 +656,10 @@ function cmdRestore(root, mailCfg, flags, pos) {
 export function runMail(root, mailCfg, argv) {
   const {flags, pos} = parseMailArgs(argv);
   const sub = pos[0];
+  if (!sub || sub === 'help' || flags.help) {
+    fail('usage: recollector mail <send|list|read|done|clean|check|restore> ...');
+  }
+  ensureGitRepo(root);
   const rest = pos.slice(1);
   switch (sub) {
     case 'send': return cmdSend(root, mailCfg, flags, rest);

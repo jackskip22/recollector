@@ -3,23 +3,10 @@
 // Three structured docs read in pieces (intent, open work, procedures), one short HANDOFF.md
 // read whole outside the tool, plus an optional Git-plumbing team mail add-on.
 //
-// Commands:
-//   recollector init [--mail]
-//   recollector brief [--all] [--limit N] [--full] <words...>
-//   recollector now [--days N] [--full]
-//   recollector word [--tags a,b] [--context "..."] <verbatim text...>
-//   recollector intent --area <area> --title "..." [--name slug] [--words cite,...] [--supersedes id,...] [--kind intent|declined|principle] [--tags a,b] [--body "..."]
-//   recollector intent --expire <area/name> [--reason "..."]
-//   recollector item open --title "..." --area <area> --holder "..." [--status ...] [--where "..."] [--next "..."] [--done-when "..."]
-//   recollector item move|update|done|close|decline <id> [--status ...] [--holder "..."] [--where "..."] [--next "..."] [--done-when "..."] [--note "..."] [--outcome "..."]
-//   recollector procedure --title "..." --when "..." [--name slug] [--words cite,...] [--tags a,b] [--body "..."] [--update]
-//   recollector procedure update <id> [--title "..."] [--when "..."] [--words cite,...] [--tags a,b] [--body "..."] [--note "..."]
-//   recollector check [--strict]
-//   recollector render [--check]
-//   recollector mail <send|list|read|done|clean|check|restore> ...   (optional add-on; enabled with recollector init --mail)
-
-import {existsSync, mkdirSync, readdirSync, readFileSync, writeFileSync} from 'node:fs';
-import {dirname, join, resolve} from 'node:path';
+import {execFileSync} from 'node:child_process';
+import {randomUUID} from 'node:crypto';
+import {existsSync, mkdirSync, readdirSync, readFileSync, realpathSync, renameSync, rmSync, rmdirSync, statSync, unlinkSync, writeFileSync} from 'node:fs';
+import {basename, dirname, join, relative, resolve} from 'node:path';
 import {fileURLToPath} from 'node:url';
 
 export const DEFAULT_STATUSES = [
@@ -31,10 +18,9 @@ export const DEFAULT_STATUSES = [
   'declined',
   'parked',
 ];
-const ACTIVE_STATUSES = new Set(['running', 'waiting on the owner', 'blocked', 'queued']);
 const CLOSED_STATUSES = new Set(['done', 'declined']);
-const INTENT_KINDS = new Set(['intent', 'declined', 'principle']);
-const INTENT_STATUSES = new Set(['live', 'superseded', 'expired']);
+const INACTIVE_INTENT = new Set(['superseded', 'expired']);
+const CLOCK_GRACE_MS = 5 * 60 * 1000;
 
 const STATUS_ALIASES = new Map([
   ['waiting', 'waiting on the owner'],
@@ -60,6 +46,69 @@ export const PROCEDURE_KEY_ORDER = [
   'id', 'title', 'when', 'updated', 'words', 'tags', 'section', 'order',
 ];
 
+function posix(path) {
+  return String(path).replace(/\\/g, '/');
+}
+
+function repoPath(value) {
+  const path = posix(value || '').replace(/^\.\//, '').replace(/\/+$/, '');
+  if (!path || path.startsWith('/') || /^[A-Za-z]:/.test(path) || path.split('/').some(part => ['.', '..', '.git'].includes(part.toLowerCase()))) {
+    fail(`expected a path inside the project: ${value}`);
+  }
+  return path;
+}
+
+function writeFileAtomic(path, content) {
+  mkdirSync(dirname(path), {recursive: true});
+  const tmp = `${path}.${randomUUID()}.tmp`;
+  try {
+    writeFileSync(tmp, content, {flag: 'wx'});
+    renameSync(tmp, path);
+  } finally {
+    rmSync(tmp, {force: true});
+  }
+}
+
+function withRecordsLock(root, fn) {
+  const dir = join(root, 'records', '.recollector-lock');
+  const owner = join(dir, `${process.pid}-${randomUUID()}`);
+  mkdirSync(dirname(dir), {recursive: true});
+  const delay = new Int32Array(new SharedArrayBuffer(4));
+  const deadline = Date.now() + 30000;
+  while (true) {
+    try {
+      mkdirSync(dir);
+      break;
+    } catch (err) {
+      if (err.code !== 'EEXIST') throw err;
+      if (Date.now() >= deadline) fail(`timed out waiting for ${posix(relative(root, dir))}`);
+      let lock;
+      try { [lock] = readdirSync(dir); }
+      catch (err) { if (err.code === 'ENOENT') continue; throw err; }
+      if (lock) {
+        try { process.kill(Number(lock.split('-')[0]), 0); }
+        catch (err) {
+          if (err.code === 'ESRCH') {
+            try { unlinkSync(join(dir, lock)); rmdirSync(dir); }
+            catch (err) { if (err.code !== 'ENOENT') throw err; }
+          }
+        }
+      } else if (Date.now() - (statSync(dir, {throwIfNoEntry: false})?.mtimeMs ?? Date.now()) > 2000) {
+        try { rmdirSync(dir); }
+        catch (err) { if (!['ENOENT', 'ENOTEMPTY', 'EEXIST'].includes(err.code)) throw err; }
+      }
+      Atomics.wait(delay, 0, 0, 15);
+    }
+  }
+  try {
+    writeFileSync(owner, '', {flag: 'wx'});
+    return fn();
+  } finally {
+    rmSync(owner, {force: true});
+    rmdirSync(dir);
+  }
+}
+
 export function systemTimezone() {
   try {
     return Intl.DateTimeFormat().resolvedOptions().timeZone || 'UTC';
@@ -81,11 +130,15 @@ function defaultTzLabel(timeZone, date = new Date()) {
 export function loadConfig(root) {
   const configPath = join(root, 'records', 'config.json');
   let raw = {};
-  if (existsSync(configPath)) {
-    try { raw = JSON.parse(readFileSync(configPath, 'utf8')); }
+  const hasConfig = existsSync(configPath);
+  if (hasConfig) {
+    try { raw = JSON.parse(readFileSync(configPath, 'utf8').replace(/^\uFEFF/, '')); }
     catch (err) { fail(`invalid JSON in ${configPath}: ${err.message}`); }
+    if (!raw || typeof raw !== 'object' || Array.isArray(raw)) fail('records/config.json must be a JSON object');
   }
   const timezone = raw.timezone || systemTimezone();
+  try { new Intl.DateTimeFormat('en', {timeZone: timezone}); }
+  catch { fail(`invalid IANA timezone: ${timezone}`); }
   const areas = Array.isArray(raw.areas) && raw.areas.length ? raw.areas : ['general'];
   const statuses = Array.isArray(raw.statuses) && raw.statuses.length ? raw.statuses : DEFAULT_STATUSES;
   const views = Array.isArray(raw.views) ? raw.views : [
@@ -106,34 +159,33 @@ export function loadConfig(root) {
       }
     : (raw.mail || null);
   return {
-    recordsDir: raw.recordsDir || 'records',
+    recordsDir: repoPath(raw.recordsDir || 'records'),
     timezone,
     tzLabel: raw.tzLabel || defaultTzLabel(timezone),
     areas,
-    areaSet: new Set(areas),
     statuses,
-    statusSet: new Set(statuses),
-    views,
-    logs,
+    views: views.map(view => ({...view, path: repoPath(view.path)})),
+    logs: logs.map(log => log?.path ? {...log, path: repoPath(log.path)} : log),
     mail,
+    handoff: repoPath(raw.handoff || 'HANDOFF.md'),
     raw,
-    configPath: existsSync(configPath) ? configPath : null,
+    configPath: hasConfig ? configPath : null,
   };
 }
 
 // ── Clock helpers (system clock in configured IANA timezone) ─────────────────
 
+const clockFormats = new Map();
+
 function getClockParts(date, timeZone) {
+  if (!clockFormats.has(timeZone)) clockFormats.set(timeZone, new Intl.DateTimeFormat('en-GB', {
+    timeZone, year: 'numeric', month: '2-digit', day: '2-digit',
+    hour: '2-digit', minute: '2-digit', second: '2-digit', hourCycle: 'h23',
+  }));
   const parts = {};
-  for (const p of new Intl.DateTimeFormat('en-GB', {
-    timeZone,
-    year: 'numeric', month: '2-digit', day: '2-digit',
-    hour: '2-digit', minute: '2-digit', second: '2-digit',
-    hour12: false,
-  }).formatToParts(date)) {
+  for (const p of clockFormats.get(timeZone).formatToParts(date)) {
     if (p.type !== 'literal') parts[p.type] = p.value;
   }
-  if (parts.hour === '24') parts.hour = '00';
   return parts;
 }
 
@@ -172,47 +224,55 @@ export function isValidYmd(s) {
   return dt.getUTCFullYear() === y && dt.getUTCMonth() === m - 1 && dt.getUTCDate() === d;
 }
 
-export function parseTimestamp(s, offsetMs = 0) {
+export function parseTimestamp(s, offsetMs = 0, timezone = '') {
   if (!s) return null;
-  const m = /^(\d{4}-\d{2}-\d{2})(?: (\d{2}):(\d{2})(?: [A-Za-z0-9/_+-]+)?)?$/.exec(String(s).trim());
+  const m = /^(\d{4}-\d{2}-\d{2})(?:[ T](\d{2}):(\d{2})(?::(\d{2}))?\s*([A-Za-z0-9/_+:-]+)?)?$/.exec(String(s).trim());
   if (!m || !isValidYmd(m[1])) return null;
   const [y, mo, d] = m[1].split('-').map(Number);
   if (m[2] !== undefined) {
-    const hh = Number(m[2]), mm = Number(m[3]);
-    if (hh > 23 || mm > 59) return null;
-    return {dateStr: m[1], hasTime: true, epochMs: Date.UTC(y, mo - 1, d, hh, mm, 0) - offsetMs};
+    const hh = Number(m[2]), mm = Number(m[3]), ss = Number(m[4] || 0);
+    if (hh > 23 || mm > 59 || ss > 59) return null;
+    const wall = Date.UTC(y, mo - 1, d, hh, mm, ss);
+    const zone = m[5] || '';
+    const offset = /^([+-])(\d{2}):?(\d{2})$/.exec(zone);
+    if (/^(UTC|GMT|Z)$/i.test(zone)) offsetMs = 0;
+    else if (offset) {
+      if (Number(offset[2]) > 23 || Number(offset[3]) > 59) return null;
+      offsetMs = (offset[1] === '+' ? 1 : -1) * (Number(offset[2]) * 60 + Number(offset[3])) * 60000;
+    } else if (timezone && !/^(?:Etc\/)?UTC$/i.test(timezone)) {
+      offsetMs = getTzOffsetMs(timezone, new Date(wall - offsetMs));
+    }
+    return {dateStr: m[1], hasTime: true, epochMs: wall - offsetMs};
   }
   return {dateStr: m[1], hasTime: false, epochMs: Date.UTC(y, mo - 1, d, 23, 59, 59) - offsetMs};
 }
 
 export function slugify(text, maxLen = 64) {
-  const s = String(text || '')
+  const s = Array.from(String(text || '').normalize('NFC')
     .toLowerCase()
-    .replace(/['"`]/g, '')
-    .replace(/[^a-z0-9]+/g, '-')
-    .replace(/^-+|-+$/g, '')
-    .slice(0, maxLen)
-    .replace(/-+$/g, '');
+    .replace(/['"`’]/g, '')
+    .replace(/[^\p{L}\p{M}\p{N}]+/gu, '-')
+    .replace(/^-+|-+$/g, ''))
+    .slice(0, maxLen).join('').replace(/-+$/g, '');
   return s || 'record';
 }
 
 // ── Front matter parser and serializer (zero dependency) ─────────────────────
 
 export function parseFrontMatter(text) {
-  const norm = text.replace(/\r\n/g, '\n');
-  if (!norm.startsWith('---\n')) {
+  const norm = text.replace(/^\uFEFF/, '').replace(/\r\n/g, '\n');
+  const start = /^---[ \t]*\n/.exec(norm);
+  if (!start) {
     return {meta: {}, body: norm, error: 'missing opening front matter delimiter (---)'};
   }
-  const endIdx = norm.indexOf('\n---', 4);
-  if (endIdx < 0) {
+  const end = /^---[ \t]*$/gm;
+  end.lastIndex = start[0].length;
+  const closing = end.exec(norm);
+  if (!closing) {
     return {meta: {}, body: norm, error: 'missing closing front matter delimiter (---)'};
   }
-  const afterEnd = norm.slice(endIdx + 4);
-  if (afterEnd.length > 0 && !afterEnd.startsWith('\n')) {
-    return {meta: {}, body: norm, error: 'closing front matter delimiter must be alone on its line'};
-  }
-  const header = norm.slice(4, endIdx);
-  const body = afterEnd.replace(/^\n+/, '');
+  const header = norm.slice(start[0].length, closing.index);
+  const body = norm.slice(end.lastIndex).replace(/^\n+/, '');
   const meta = {};
   for (const rawLine of header.split('\n')) {
     const line = rawLine.trim();
@@ -258,14 +318,9 @@ export function formatList(arr) {
 }
 
 export function normalizeStatus(raw, cfg) {
-  if (!raw) return '';
-  const low = String(raw).trim().toLowerCase();
-  const mapped = STATUS_ALIASES.get(low) || low;
-  if (cfg && !cfg.statusSet.has(mapped)) {
-    const exact = cfg.statuses.find(s => s.toLowerCase() === low);
-    if (exact) return exact;
-  }
-  return mapped;
+  const text = String(raw || '').trim();
+  const lower = text.toLowerCase();
+  return STATUS_ALIASES.get(lower) || cfg?.statuses.find(s => s.toLowerCase() === lower) || text;
 }
 
 // ── File loaders ─────────────────────────────────────────────────────────────
@@ -281,16 +336,18 @@ function listMarkdownFiles(dir) {
   return out.sort();
 }
 
-export function loadWords(root, cfg) {
+export function loadWords(root, cfg, onlyDate) {
   const dir = join(root, cfg.recordsDir, 'words');
   const byDay = new Map();
   const byCite = new Map();
   const allEntries = [];
   const parseErrors = [];
 
-  for (const file of listMarkdownFiles(dir)) {
-    const rel = file.slice(root.length + 1);
-    const base = rel.split('/').pop().replace(/\.md$/, '');
+  const dayFile = onlyDate ? join(dir, `${onlyDate}.md`) : '';
+  const files = onlyDate ? (existsSync(dayFile) ? [dayFile] : []) : listMarkdownFiles(dir);
+  for (const file of files) {
+    const rel = posix(relative(root, file));
+    const base = basename(file, '.md');
     const {meta, body, error} = parseFrontMatter(readFileSync(file, 'utf8'));
     if (error) { parseErrors.push({file: rel, error}); continue; }
     const date = meta.date || base;
@@ -316,7 +373,10 @@ export function loadWords(root, cfg) {
         cur = {id: line.slice(3).trim(), date, time: '', tags: [], source: '', context: '', quoteLines: [], quote: '', file: rel, line: i + 1};
         continue;
       }
-      if (!cur) continue;
+      if (!cur) {
+        if (line.trim() && !line.startsWith('# ')) parseErrors.push({file: rel, error: `words outside an entry at line ${i + 1}`});
+        continue;
+      }
       if (cur.quoteLines.length === 0) {
         if (line.startsWith('time:')) { cur.time = line.slice(5).trim(); continue; }
         if (line.startsWith('tags:')) { cur.tags = parseList(line.slice(5)); continue; }
@@ -342,10 +402,10 @@ export function loadIntent(root, cfg) {
   const defView = defaultIntentViewId(cfg);
 
   for (const file of listMarkdownFiles(dir)) {
-    const rel = file.slice(root.length + 1);
+    const rel = posix(relative(root, file));
     const parts = rel.split('/');
-    const expectedArea = parts[prefixParts];
-    const expectedSlug = parts.slice(prefixParts + 1).join('/').replace(/\.md$/, '');
+    const expectedArea = parts.length > prefixParts + 1 ? parts[prefixParts] : 'general';
+    const expectedSlug = (parts.slice(prefixParts + 1).join('/') || basename(file)).replace(/\.md$/, '');
     const expectedId = `${expectedArea}/${expectedSlug}`;
     const {meta, body, error} = parseFrontMatter(readFileSync(file, 'utf8'));
     if (error) { parseErrors.push({file: rel, error}); continue; }
@@ -387,8 +447,8 @@ export function loadWork(root, cfg) {
   const defView = defaultWorkViewId(cfg);
 
   for (const file of listMarkdownFiles(dir)) {
-    const rel = file.slice(root.length + 1);
-    const expectedId = rel.split('/').pop().replace(/\.md$/, '');
+    const rel = posix(relative(root, file));
+    const expectedId = basename(file, '.md');
     const {meta, body, error} = parseFrontMatter(readFileSync(file, 'utf8'));
     if (error) { parseErrors.push({file: rel, error}); continue; }
     const entry = {
@@ -425,8 +485,8 @@ export function loadProcedures(root, cfg) {
   const parseErrors = [];
 
   for (const file of listMarkdownFiles(dir)) {
-    const rel = file.slice(root.length + 1);
-    const expectedId = rel.split('/').pop().replace(/\.md$/, '');
+    const rel = posix(relative(root, file));
+    const expectedId = basename(file, '.md');
     const {meta, body, error} = parseFrontMatter(readFileSync(file, 'utf8'));
     if (error) { parseErrors.push({file: rel, error}); continue; }
     const entry = {
@@ -462,9 +522,7 @@ function defaultWorkViewId(cfg) {
 
 function isLiveWork(w, cfg) {
   if (CLOSED_STATUSES.has(w.status)) return false;
-  const workViewIds = new Set(cfg.views.filter(v => v.type === 'work').map(v => v.id));
-  if (workViewIds.size > 0 && w.view && !workViewIds.has(w.view)) return false;
-  return true;
+  return !w.view || !cfg.views.some(v => v.type === 'work') || cfg.views.some(v => v.type === 'work' && v.id === w.view);
 }
 
 // ── Date extraction from prose for recency ranking ───────────────────────────
@@ -499,30 +557,37 @@ export function extractLatestDateFromText(text, fallbackYear = new Date().getUTC
 
 // ── CLI option parsing ───────────────────────────────────────────────────────
 
+const TIME_FLAGS = new Set(['time', 'date', 'updated', 'timestamp', 'at']);
+const WORD_FLAGS = new Set(['tags', 'context', 'source', 'help', 'root', ...TIME_FLAGS]);
+const BRIEF_FLAGS = new Set(['all', 'limit', 'full', 'help', 'root']);
+const BOOL_FLAGS = new Set(['all', 'full', 'strict', 'check', 'update', 'help', 'mail', 'config']);
+
 function parseCli(argv) {
-  const flags = {};
+  const flags = Object.create(null);
   const pos = [];
-  const boolFlags = new Set(['all', 'full', 'strict', 'check', 'update', 'help', 'mail']);
   for (let i = 0; i < argv.length; i++) {
-    const a = argv[i];
-    if (a === '--') { pos.push(...argv.slice(i + 1)); break; }
-    if (a.startsWith('--')) {
-      const eq = a.indexOf('=');
-      if (eq > 0) flags[a.slice(2, eq)] = a.slice(eq + 1);
-      else {
-        const key = a.slice(2);
-        if (boolFlags.has(key) || i + 1 >= argv.length || argv[i + 1].startsWith('--')) flags[key] = true;
-        else flags[key] = argv[++i];
-      }
+    const arg = argv[i];
+    if (arg === '--') { pos.push(...argv.slice(i + 1)); break; }
+    const allowed = pos[0] === 'word' ? (pos.length > 1 ? TIME_FLAGS : WORD_FLAGS)
+      : pos[0] === 'brief' ? BRIEF_FLAGS : null;
+    const match = /^--([\w-]+)(?:=([\s\S]*))?$/.exec(arg);
+    if (!match || (allowed && !allowed.has(match[1]))) {
+      pos.push(arg);
+      continue;
+    }
+    const [, key, value] = match;
+    if (value !== undefined) flags[key] = value;
+    else if (BOOL_FLAGS.has(key) || i + 1 >= argv.length || /^--(?:[\w-]+(?:=|$)|$)/.test(argv[i + 1])) {
+      flags[key] = true;
     } else {
-      pos.push(a);
+      flags[key] = argv[++i];
     }
   }
   return {flags, pos};
 }
 
 function rejectInventedTimeFlags(flags) {
-  for (const forbidden of ['time', 'date', 'updated', 'timestamp', 'at']) {
+  for (const forbidden of TIME_FLAGS) {
     if (flags[forbidden] !== undefined) {
       fail(`Refused: --${forbidden} is not allowed. Times come from the system clock and are never invented.`);
     }
@@ -530,13 +595,12 @@ function rejectInventedTimeFlags(flags) {
 }
 
 export function fail(msg) {
-  console.error(`recollector: ${msg}`);
-  process.exit(1);
+  throw new Error(msg);
 }
 
 export function clip(str, max = 120) {
   const clean = String(str || '').replace(/\s+/g, ' ').trim();
-  return clean.length > max ? clean.slice(0, max - 3) + '...' : clean;
+  return clean.length > max ? clean.slice(0, max - 3).replace(/[\ud800-\udbff]$/, '') + '...' : clean;
 }
 
 // ── Command: init ────────────────────────────────────────────────────────────
@@ -611,7 +675,7 @@ function buildAgentsSection(withMail) {
     'This repository uses `recollector` for intent, open work, procedures, and one short hand-off file. Every record is plain Markdown in Git, usable through the CLI or with plain file reads and writes:',
     '- Read `HANDOFF.md` whole at every start and after every compaction, then run `recollector now`.',
     '- Before planning or acting on any topic, run `recollector brief <topic words>` and follow matching procedures and intent entries.',
-    '- Record the owner\'s words verbatim in the same turn with `recollector word "<words>"`, then record standing intent with `recollector intent` (minimal note plus verbatim quotes; use `--kind principle` for standing principles).',
+    '- Record the owner\'s exact words with `recollector word "<words>"`. Use `...` where you cut text. Record what the words decide with `recollector intent`.',
     '- Track tasks with `recollector item`, keep how-to recipes current with `recollector procedure` (fix a mistake by updating the procedure), validate with `recollector check`, and refresh `docs/intent.md`, `docs/open-work.md`, and `docs/procedures.md` with `recollector render`.',
   ];
   if (withMail) {
@@ -621,42 +685,20 @@ function buildAgentsSection(withMail) {
   return lines.join('\n');
 }
 
-function cmdInit(root, flags) {
+function cmdInit(root, cfg, flags) {
   const withMail = Boolean(flags.mail);
-  const recDir = join(root, 'records');
+  const recDir = join(root, cfg.recordsDir);
   mkdirSync(join(recDir, 'words'), {recursive: true});
   mkdirSync(join(recDir, 'intent', 'general'), {recursive: true});
   mkdirSync(join(recDir, 'work'), {recursive: true});
   mkdirSync(join(recDir, 'procedures'), {recursive: true});
 
-  const defaultMailCfg = {
-    enabled: true,
-    branch: 'mail',
-    remote: 'origin',
-    folder: 'mail',
-    alarmFraction: 0.25,
-    alarmMaxFiles: 20,
-  };
-
-  const cfgPath = join(recDir, 'config.json');
-  let cfgData;
-  let cfgStatus;
-  if (existsSync(cfgPath)) {
-    cfgData = JSON.parse(readFileSync(cfgPath, 'utf8'));
-    cfgStatus = 'kept existing';
-    if (withMail && !cfgData.mail) {
-      cfgData.mail = defaultMailCfg;
-      writeFileSync(cfgPath, JSON.stringify(cfgData, null, 2) + '\n');
-      cfgStatus = 'updated with mail add-on';
-    }
-  } else {
-    cfgData = {
-      areas: ['general'],
-      timezone: systemTimezone(),
-    };
-    if (withMail) cfgData.mail = defaultMailCfg;
-    writeFileSync(cfgPath, JSON.stringify(cfgData, null, 2) + '\n');
-    cfgStatus = 'created';
+  const cfgData = cfg.configPath ? cfg.raw : {timezone: cfg.timezone};
+  if (withMail && !cfgData.mail?.enabled) {
+    cfgData.mail = {...cfgData.mail, enabled: true};
+    writeFileAtomic(join(root, 'records', 'config.json'), JSON.stringify(cfgData, null, 2) + '\n');
+  } else if (flags.config && !cfg.configPath) {
+    writeFileAtomic(join(root, 'records', 'config.json'), JSON.stringify(cfgData, null, 2) + '\n');
   }
 
   const handoffPath = join(root, 'HANDOFF.md');
@@ -688,10 +730,12 @@ function cmdInit(root, flags) {
     agentsStatus = 'created';
   } else {
     const prev = readFileSync(agentsPath, 'utf8');
+    const eol = prev.includes('\r\n') ? '\r\n' : '\n';
+    const nextSection = section.replace(/\n/g, eol);
     if (prev.includes(AGENTS_SECTION_START) && prev.includes(AGENTS_SECTION_END)) {
       const next = prev.replace(
         new RegExp(`${AGENTS_SECTION_START}[\\s\\S]*?${AGENTS_SECTION_END}`),
-        section,
+        nextSection,
       );
       if (next !== prev) {
         writeFileSync(agentsPath, next);
@@ -702,14 +746,13 @@ function cmdInit(root, flags) {
     } else if (/^## Records\b/m.test(prev) && prev.includes('recollector brief')) {
       agentsStatus = 'unchanged (already configured)';
     } else {
-      const sep = prev.endsWith('\n\n') ? '' : (prev.endsWith('\n') ? '\n' : '\n\n');
-      writeFileSync(agentsPath, prev + sep + section + '\n');
+      const sep = prev.endsWith(eol + eol) ? '' : (prev.endsWith(eol) ? eol : eol + eol);
+      writeFileSync(agentsPath, prev + sep + nextSection + eol);
       agentsStatus = 'appended Records section';
     }
   }
 
   console.log(`initialized recollector in ${root}`);
-  console.log(`  records/config.json: ${cfgStatus} (timezone: ${cfgData.timezone || systemTimezone()}, areas: ${(cfgData.areas || ['general']).join(', ')})`);
   console.log(`  HANDOFF.md: ${handoffStatus}`);
   if (workflowStatus) console.log(`  .github/workflows/recollector-mail-guard.yml: ${workflowStatus}`);
   console.log(`  AGENTS.md: ${agentsStatus}`);
@@ -717,120 +760,46 @@ function cmdInit(root, flags) {
 
 // ── Command: brief ───────────────────────────────────────────────────────────
 
-const ACTION_VERBS = new Set([
-  'how', 'procedure', 'procedures', 'recipe', 'recipes', 'checklist', 'runbook', 'steps',
-  'add', 'adding', 'archive', 'archiving', 'audit', 'auditing', 'bank', 'banking',
-  'bench', 'benchmark', 'benchmarking', 'boot', 'booting', 'build', 'building', 'bundle', 'bundling',
-  'capture', 'capturing', 'check', 'checking', 'clean', 'cleaning', 'close', 'closing',
-  'compare', 'comparing', 'compile', 'compiling', 'configure', 'configuring',
-  'continue', 'continuing', 'copy', 'copying', 'create', 'creating', 'cut', 'cutting',
-  'debug', 'debugging', 'decode', 'decoding', 'delete', 'deleting', 'deploy', 'deploying',
-  'dispatch', 'dispatching', 'download', 'downloading', 'edit', 'editing', 'encode', 'encoding',
-  'fetch', 'fetching', 'file', 'filing', 'fix', 'fixing', 'fold', 'folding', 'format', 'formatting',
-  'gate', 'gating', 'generate', 'generating', 'halt', 'halting', 'init', 'initialize',
-  'install', 'installing', 'kill', 'killing', 'launch', 'launching', 'link', 'linking',
-  'mail', 'mailing', 'measure', 'measuring', 'merge', 'merging', 'migrate', 'migrating',
-  'move', 'moving', 'open', 'opening', 'pack', 'packing', 'package', 'packaging',
-  'patch', 'patching', 'pin', 'pinning', 'post', 'posting', 'prepare', 'preparing',
-  'profile', 'profiling', 'prove', 'proving', 'publish', 'publishing', 'pull', 'pulling',
-  'push', 'pushing', 'queue', 'queuing', 'read', 'reading', 'rebase', 'rebasing',
-  'rebuild', 'rebuilding', 'recover', 'recovering', 'recreate', 'recreating',
-  'reissue', 'reissuing', 'release', 'releasing', 'remove', 'removing', 'render', 'rendering',
-  'repair', 'repairing', 'replay', 'replaying', 'reproduce', 'reproducing', 'reset', 'resetting',
-  'restart', 'restarting', 'restore', 'restoring', 'resume', 'resuming', 'review', 'reviewing',
-  'run', 'running', 'save', 'saving', 'score', 'scoring', 'scrub', 'scrubbing',
-  'send', 'sending', 'serve', 'serving', 'set', 'setup', 'ship', 'shipping', 'sign', 'signing',
-  'stage', 'staging', 'start', 'starting', 'stop', 'stopping', 'submit', 'submitting',
-  'switch', 'switching', 'tag', 'tagging', 'test', 'testing', 'train', 'training',
-  'unpack', 'unpacking', 'update', 'updating', 'upload', 'uploading', 'verify', 'verifying',
-  'watch', 'watching', 'write', 'writing',
-]);
+const QUERY_FILLER = new Set(['a', 'an', 'are', 'for', 'from', 'how', 'in', 'is', 'of', 'on', 'the', 'to', 'with']);
 
-const QUERY_FILLER = new Set(['how', 'to', 'a', 'an', 'the']);
-
-function tokenizeQuery(words) {
-  const raw = words.join(' ').trim();
-  if (!raw) return {phrase: '', rawTerms: [], terms: [], isAction: false};
-  const rawTerms = [...new Set(
-    raw.toLowerCase()
-      .split(/\s+/)
-      .map(t => t.replace(/^[^a-z0-9/@.#_-]+|[^a-z0-9/@.#_-]+$/g, ''))
-      .filter(Boolean),
-  )];
-  const contentTerms = rawTerms.filter(t => !QUERY_FILLER.has(t));
-  const terms = contentTerms.length >= 2 ? contentTerms : rawTerms;
-  const isAction = rawTerms.some(t => ACTION_VERBS.has(t));
-  return {phrase: raw.toLowerCase(), rawTerms, terms, isAction};
+function searchText(value) {
+  return (value || '').normalize('NFC').toLowerCase();
 }
 
-function escapeRe(s) {
-  return s.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
-}
-
-function scoreCandidate(cand, query, todayMs) {
-  const titleL = (cand.title || '').toLowerCase();
-  const whenL = (cand.when || '').toLowerCase();
-  const idL = (cand.id || '').toLowerCase();
-  const tagsL = (cand.tags || []).map(t => t.toLowerCase());
-  const tagsJoin = tagsL.join(' ');
-  const bodyL = (cand.body || '').toLowerCase();
-  const allText = `${titleL} ${whenL} ${idL} ${tagsJoin} ${bodyL}`;
-
-  let matchedTerms = 0;
-  let titleTagHits = 0;
-  let whenHits = 0;
-  let score = 0;
-
-  for (const term of query.terms) {
-    if (!allText.includes(term)) continue;
-    matchedTerms++;
-    const wbRe = new RegExp(`(?:^|[^a-z0-9])${escapeRe(term)}(?:$|[^a-z0-9])`);
-    const inTagExact = tagsL.includes(term);
-    const inTagSub = !inTagExact && tagsL.some(t => t.includes(term));
-    const inWhen = whenL && whenL.includes(term);
-    const inTitle = titleL.includes(term);
-    const inId = idL.includes(term);
-    const inBody = bodyL.includes(term);
-
-    if (inTagExact) { score += 75; titleTagHits++; }
-    else if (inTagSub) { score += 45; titleTagHits++; }
-
-    if (inWhen) { score += wbRe.test(whenL) ? 68 : 46; titleTagHits++; whenHits++; }
-
-    if (inTitle) { score += wbRe.test(titleL) ? 65 : 45; titleTagHits++; }
-    else if (inId) { score += wbRe.test(idL) ? 55 : 38; titleTagHits++; }
-
-    if (inBody && !inTitle && !inWhen && !inId && !inTagExact && !inTagSub) {
-      score += wbRe.test(bodyL) ? 14 : 9;
-    } else if (inBody) {
-      score += 4;
+function searchTerms(phrase) {
+  const tokens = phrase.match(/[\p{L}\p{M}\p{N}/@.#_-]+|\p{Extended_Pictographic}/gu) || [];
+  const terms = [...new Set(tokens.map(token => token.replace(/^\.+|\.+$/g, '')).filter(Boolean))];
+  const useful = terms.filter(term => !QUERY_FILLER.has(term));
+  return (useful.length ? useful : terms).map(term => {
+    if (/[\p{Script=Han}\p{Script=Hiragana}\p{Script=Katakana}\p{Script=Hangul}\p{Script=Thai}]/u.test(term)) {
+      return text => text.includes(term);
     }
-  }
+    const escaped = term.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+    const plural = /^[a-z]{3,}$/.test(term) && !term.endsWith('s') ? '(?:s|es)?' : '';
+    const pattern = new RegExp(`(?:^|[^\\p{L}\\p{M}\\p{N}])${escaped}${plural}(?=$|[^\\p{L}\\p{M}\\p{N}])`, 'u');
+    return text => text.includes(term) && pattern.test(text);
+  });
+}
 
-  if (matchedTerms === 0) return null;
-  const allMatched = matchedTerms === query.terms.length;
-  if (!allMatched) return {allMatched: false, matchedTerms, score};
-
-  if (query.terms.length > 1) {
-    if (titleL.includes(query.phrase) || whenL.includes(query.phrase) || idL.includes(query.phrase)) score += 90;
-    else if (bodyL.includes(query.phrase)) score += 20;
+function matchRecord(candidate, terms, phrase) {
+  const title = searchText(candidate.title);
+  const labels = searchText([candidate.id, candidate.when, ...candidate.tags].join(' '));
+  const body = searchText(candidate.body);
+  let matched = 0;
+  let score = 0;
+  for (const match of terms) {
+    if (match(title)) score += 4;
+    else if (match(labels)) score += 3;
+    else if (match(body)) score += 1;
+    else continue;
+    matched++;
   }
-  if (titleTagHits >= query.terms.length) score += 40;
-
-  const dateStr = cand.date || '';
-  if (dateStr && isValidYmd(dateStr)) {
-    const dtMs = Date.parse(`${dateStr}T12:00:00Z`);
-    const ageDays = Math.max(0, (todayMs - dtMs) / 86400000);
-    score += Math.max(0, 32 - Math.min(ageDays, 64) * 0.5);
+  if (matched) {
+    const exactHint = candidate.when?.split(',').some(hint => searchText(hint.trim()) === phrase);
+    if (title === phrase || exactHint) score += 5;
+    else if (title.includes(phrase) || labels.includes(phrase)) score += 3;
   }
-
-  let typeBonus = cand.typeBonus || 0;
-  if (cand.kind === 'procedure') {
-    if (query.isAction) typeBonus = (whenHits > 0 || titleTagHits > 0) ? 110 : 52;
-    else if (whenHits >= query.terms.length) typeBonus = 44;
-  }
-  score += typeBonus;
-  return {allMatched: true, matchedTerms, score};
+  return {candidate, matched, score, exactProcedure: matched === terms.length && candidate.kind === 'procedure'};
 }
 
 function loadConfiguredLogs(root, cfg, {includeAll, now}) {
@@ -841,10 +810,9 @@ function loadConfiguredLogs(root, cfg, {includeAll, now}) {
     const abs = join(root, logCfg.path);
     if (!existsSync(abs)) continue;
     const text = readFileSync(abs, 'utf8');
-    const lines = text.split('\n');
+    const lines = text.split(/\r?\n/);
     const labelBase = logCfg.label || 'LOG';
     const baseTag = logCfg.tag || 'log';
-    const bonus = typeof logCfg.typeBonus === 'number' ? logCfg.typeBonus : 8;
 
     if (logCfg.format === 'numbered') {
       let cur = null;
@@ -861,7 +829,6 @@ function loadConfiguredLogs(root, cfg, {includeAll, now}) {
           body: cur.text,
           date: extractLatestDateFromText(cur.text, now.year, now.dateStr),
           file: `${logCfg.path}#L${cur.line}`,
-          typeBonus: bonus,
           summary: clip(title, 95),
         });
         cur = null;
@@ -901,7 +868,6 @@ function loadConfiguredLogs(root, cfg, {includeAll, now}) {
           body: r.raw,
           date: extractLatestDateFromText(r.raw, now.year, now.dateStr),
           file: `${logCfg.path}#L${r.line}`,
-          typeBonus: bonus,
           summary: tail
             ? `${r.key} (${clip(col2, 24)}): ${clip(tail, 68)}`
             : clip(r.raw.replace(/\t+/g, ' | '), 100),
@@ -912,135 +878,93 @@ function loadConfiguredLogs(root, cfg, {includeAll, now}) {
   return out;
 }
 
+function isLiveIntent(record) {
+  return !INACTIVE_INTENT.has(record.status);
+}
+
 function cmdBrief(root, cfg, flags, pos, hooks) {
-  const query = tokenizeQuery(pos);
-  if (!query.terms.length) fail('usage: recollector brief [--all] [--limit N] [--full] <words...>');
+  const query = pos.join(' ').trim();
+  const phrase = searchText(query);
+  const terms = searchTerms(phrase);
+  if (!terms.length) fail('usage: recollector brief <words...>');
   const includeAll = Boolean(flags.all);
   const full = Boolean(flags.full);
-  const limit = flags.limit !== undefined ? Math.max(1, Number(flags.limit)) : 24;
-  if (Number.isNaN(limit)) fail('invalid --limit value');
-
+  const limit = flags.limit === undefined ? 24 : Number(flags.limit);
+  if (!Number.isInteger(limit) || limit < 1) fail('--limit must be a positive integer');
   const now = nowInZone(cfg);
-  const todayMs = Date.parse(`${now.dateStr}T12:00:00Z`);
   const candidates = [];
 
   for (const p of loadProcedures(root, cfg).items) {
-    const date = (p.updated ? p.updated.slice(0, 10) : '') || extractLatestDateFromText(p.body, now.year, now.dateStr);
-    candidates.push({
-      kind: 'procedure',
-      label: 'PROCEDURE',
-      id: p.id,
-      title: p.title,
-      when: p.when,
-      tags: [...p.tags, 'procedure'],
-      body: p.body,
-      date,
-      file: p.file,
-      typeBonus: 34,
-      summary: p.when ? `${p.title} — when: ${clip(p.when, 65)}` : (p.title || clip(p.body, 90)),
-    });
+    candidates.push({...p, kind: 'procedure', label: 'PROCEDURE', date: p.updated.slice(0, 10)});
   }
-
   for (const d of loadIntent(root, cfg).items) {
-    if (!includeAll && d.status !== 'live') continue;
-    const isDeclined = d.kind === 'declined';
-    const isPrinciple = d.kind === 'principle';
-    const label = isDeclined
-      ? (d.status === 'live' ? 'DECLINED' : `DECLINED ${d.status}`)
-      : (isPrinciple ? `PRINCIPLE ${d.status}` : `INTENT ${d.status}`);
-    const date = d.since || (d.updated ? d.updated.slice(0, 10) : '') || extractLatestDateFromText(d.body, now.year, now.dateStr);
+    const live = isLiveIntent(d);
+    if (!includeAll && !live) continue;
+    const kind = d.kind === 'principle' ? 'PRINCIPLE' : d.kind === 'declined' ? 'DECLINED' : 'INTENT';
     candidates.push({
+      ...d,
       kind: 'intent',
-      label,
-      id: d.id,
-      title: d.title,
-      tags: [...d.tags, d.area, ...(isDeclined ? ['declined'] : []), ...(isPrinciple ? ['principle'] : [])],
-      body: d.body,
-      date,
-      file: d.file,
-      typeBonus: d.status === 'live' ? (isPrinciple ? 46 : (isDeclined ? 38 : 42)) : -12,
-      summary: d.title || clip(d.body, 90),
+      label: kind === 'DECLINED' && live ? kind : `${kind} ${d.status}`,
+      tags: [...d.tags, d.area, d.kind],
+      date: d.since || d.updated.slice(0, 10),
     });
   }
-
   for (const w of loadWork(root, cfg).items) {
-    const live = isLiveWork(w, cfg);
-    if (!includeAll && !live) continue;
-    const date = (w.updated ? w.updated.slice(0, 10) : '') || extractLatestDateFromText(`${w.where} ${w.next} ${w.body}`, now.year, now.dateStr);
+    if (!includeAll && !isLiveWork(w, cfg)) continue;
     candidates.push({
+      ...w,
       kind: 'work',
       label: `WORK ${w.status}`,
-      id: w.id,
-      title: w.title,
-      tags: [...w.tags, w.area, w.status, ...(w.holder ? [w.holder] : [])],
-      body: `${w.holder} ${w.where} ${w.next} ${w.done_when} ${w.body}`,
-      date,
-      file: w.file,
-      typeBonus: live ? (query.isAction ? 30 : (w.status === 'parked' ? 28 : 36)) : -14,
-      summary: `${w.title}${w.holder ? ` [${w.holder}]` : ''}${w.next ? ` — next: ${clip(w.next, 55)}` : ''}`,
+      tags: [...w.tags, w.area, w.holder, w.status],
+      body: [w.where, w.next, w.done_when, w.body].join('\n'),
+      date: w.updated.slice(0, 10),
     });
   }
-
   for (const w of loadWords(root, cfg).allEntries) {
-    candidates.push({
-      kind: 'words',
-      label: 'WORDS',
-      id: w.cite,
-      title: w.date,
-      tags: w.tags,
-      body: `${w.context ? w.context + ': ' : ''}${w.quote}`,
-      date: w.date,
-      file: w.file,
-      typeBonus: 16,
-      summary: `"${clip(w.quote, 95)}"`,
-    });
+    candidates.push({...w, id: w.cite, kind: 'words', label: 'WORDS', body: [w.context, w.quote].join('\n')});
   }
+  candidates.push(...loadConfiguredLogs(root, cfg, {includeAll, now}));
+  candidates.push(...(hooks?.extraBrief?.(root, cfg, {includeAll, now}) || []));
 
-  if (cfg.logs.length) {
-    candidates.push(...loadConfiguredLogs(root, cfg, {includeAll, now}));
+  const matches = [];
+  for (const candidate of candidates) {
+    const match = matchRecord(candidate, terms, phrase);
+    if (!match.matched) continue;
+    candidate.date ||= extractLatestDateFromText(candidate.body, now.year, now.dateStr);
+    matches.push(match);
   }
-
-  if (hooks?.extraBrief) {
-    candidates.push(...hooks.extraBrief(root, cfg, {includeAll, now}));
-  }
-
-  const exact = [];
-  const partial = [];
-  for (const c of candidates) {
-    const res = scoreCandidate(c, query, todayMs);
-    if (!res) continue;
-    if (res.allMatched) exact.push({cand: c, score: res.score});
-    else partial.push({cand: c, score: res.score, matchedTerms: res.matchedTerms});
-  }
-
-  const cmp = (a, b) =>
+  const exactCount = matches.filter(match => match.matched === terms.length).length;
+  const ranked = exactCount ? matches.filter(match => match.matched === terms.length) : matches;
+  ranked.sort((a, b) =>
+    Number(b.exactProcedure) - Number(a.exactProcedure) ||
+    b.matched - a.matched ||
     b.score - a.score ||
-    (b.cand.date || '').localeCompare(a.cand.date || '') ||
-    a.cand.id.localeCompare(b.cand.id);
-
-  exact.sort(cmp);
-  const usingPartial = exact.length === 0 && partial.length > 0;
-  const list = usingPartial
-    ? partial.sort((a, b) => b.matchedTerms - a.matchedTerms || cmp(a, b))
-    : exact;
-
-  const shown = list.slice(0, limit);
+    (b.candidate.date || '').localeCompare(a.candidate.date || '') ||
+    (b.candidate.updated || b.candidate.time || '').localeCompare(a.candidate.updated || a.candidate.time || '') ||
+    a.candidate.id.localeCompare(b.candidate.id));
+  const shown = ranked.slice(0, limit).map(match => match.candidate);
   const scope = includeAll ? 'all' : 'live';
-  const hdrNote = usingPartial
-    ? `0 all-word matches; showing ${shown.length}/${list.length} partial`
-    : `${list.length} ${scope} matches; showing ${shown.length}${!includeAll ? ' (--all for archive)' : ''}`;
-  console.log(`brief "${pos.join(' ')}" (${hdrNote})`);
+  const note = !exactCount && ranked.length ? ' (partial)' : '';
+  console.log(`brief "${query}" (${ranked.length} ${scope} matches${note}; showing ${shown.length})`);
 
-  for (const {cand} of shown) {
-    const datePart = cand.date ? ` (${cand.date})` : '';
+  const firstProcedure = shown.find(candidate => candidate.kind === 'procedure');
+  for (const candidate of shown) {
+    const {kind, label, id, date, title, when, file, body, quote, holder, next} = candidate;
+    const heading = `[${label}] ${id}${date ? ` (${date})` : ''}`;
+    let summary = candidate.summary || title;
+    if (kind === 'words') summary = `"${clip(quote, 95)}"`;
+    if (kind === 'procedure' && when) summary += ` — when: ${clip(when, 65)}`;
+    if (kind === 'work') summary += `${holder ? ` [${holder}]` : ''}${next ? ` — next: ${clip(next, 55)}` : ''}`;
+
     if (full) {
-      console.log(`\n[${cand.label}] ${cand.id}${datePart} — ${cand.file}`);
-      if (cand.when) console.log(`  when: ${cand.when}`);
-      console.log(`  ${cand.summary}`);
-      const cleanBody = cand.body.trim();
-      if (cleanBody && cleanBody !== cand.summary) console.log('  ' + cleanBody.split('\n').join('\n  '));
+      console.log(`\n${heading} — ${file}`);
+      if (when) console.log(`  when: ${when}`);
+      console.log(`  ${summary}`);
     } else {
-      console.log(clip(`[${cand.label}] ${cand.id}${datePart}: ${cand.summary}`, 142));
+      console.log(clip(`${heading}: ${summary}`, 142));
+    }
+    if ((full || candidate === firstProcedure) && body.trim() && body.trim() !== summary) {
+      console.log('  ' + body.trim().split('\n').join('\n  '));
     }
   }
 }
@@ -1055,106 +979,71 @@ function primaryHolder(holder) {
 async function cmdNow(root, cfg, flags) {
   const now = nowInZone(cfg);
   const full = Boolean(flags.full);
-  const days = flags.days !== undefined ? Math.max(1, Number(flags.days)) : 2;
-  if (Number.isNaN(days)) fail('invalid --days value');
+  const days = flags.days === undefined ? 2 : Number(flags.days);
+  if (!Number.isInteger(days) || days < 1) fail('--days must be a positive integer');
 
-  if (cfg.mail && cfg.mail.enabled === true) {
+  if (cfg.mail?.enabled) {
     try {
       const {checkMailAlerts, formatMailAlerts} = await import('./mail.mjs');
-      const alertRes = checkMailAlerts(root, cfg.mail, {fetch: true});
-      if (alertRes.alerts.length) {
-        for (const line of formatMailAlerts(alertRes.alerts)) console.log(line);
-      }
-    } catch { /* non-blocking if mail branch unavailable */ }
+      const {alerts} = checkMailAlerts(root, cfg.mail, {fetch: true});
+      for (const line of formatMailAlerts(alerts)) console.log(line);
+    } catch { /* The record view is available even when the mail branch is offline. */ }
   }
 
-  const principles = loadIntent(root, cfg).items
-    .filter(d => d.status === 'live' && d.kind === 'principle')
+  const principles = loadIntent(root, cfg).items.filter(d => isLiveIntent(d) && d.kind === 'principle')
     .sort((a, b) => a.order - b.order || a.id.localeCompare(b.id));
-
-  const liveWork = loadWork(root, cfg).items.filter(w => isLiveWork(w, cfg));
-  const waiting = liveWork.filter(w => w.status === 'waiting on the owner');
-  const blocked = liveWork.filter(w => w.status === 'blocked');
-  const running = liveWork.filter(w => w.status === 'running');
-  const queued = liveWork.filter(w => w.status === 'queued');
-  const parked = liveWork.filter(w => w.status === 'parked');
+  const byStatus = Map.groupBy(loadWork(root, cfg).items.filter(w => isLiveWork(w, cfg)), w => w.status);
+  const waiting = byStatus.get('waiting on the owner') || [];
+  const blocked = byStatus.get('blocked') || [];
+  const running = byStatus.get('running') || [];
+  const byHolder = [...Map.groupBy(running, w => primaryHolder(w.holder))]
+    .sort((a, b) => b[1].length - a[1].length || a[0].localeCompare(b[0]));
 
   const {byDay} = loadWords(root, cfg);
   const recentDates = [...byDay.keys()].sort().reverse().slice(0, days);
-  const recentWords = [];
-  for (const d of recentDates) {
-    const dayObj = byDay.get(d);
-    if (!dayObj) continue;
-    for (let i = dayObj.entries.length - 1; i >= 0; i--) recentWords.push(dayObj.entries[i]);
+  const recentWords = recentDates.flatMap(date => byDay.get(date).entries.toReversed());
+  const fewer = principles.length > 0;
+  const printList = (title, items, cap, format) => {
+    console.log(`${title} (${items.length}):`);
+    if (!items.length) console.log('  (none)');
+    for (const item of items.slice(0, full ? items.length : cap)) console.log(clip(format(item), 120));
+    if (!full && items.length > cap) console.log(`  ... (+${items.length - cap} more, recollector now --full)`);
+  };
+  const task = w => `${w.title}${w.next ? ` -> ${w.next}` : ''}`;
+
+  console.log(`recollector now — ${now.stamp}`);
+  // The handoff first: after a compaction this one command gives the state and the live list (config `handoff`).
+  const handoffPath = join(root, cfg.handoff);
+  if (existsSync(handoffPath)) {
+    const lines = readFileSync(handoffPath, 'utf8').trimEnd().split('\n');
+    console.log(`HANDOFF (${cfg.handoff}, read whole):`);
+    for (const line of lines.slice(0, 150)) console.log(`  ${line}`);
+    if (lines.length > 150) console.log(`  ... (${lines.length - 150} more lines in ${cfg.handoff})`);
   }
+  if (principles.length) printList('PRINCIPLES', principles, 4, p => `- ${p.id}: ${p.title}`);
+  printList('WAITING ON THE OWNER', waiting, fewer ? 4 : 5, w => `- ${w.id}: ${task(w)}`);
+  printList('BLOCKED', blocked, fewer ? 3 : 4, w => `- ${w.id} [${primaryHolder(w.holder)}]: ${task(w)}`);
 
-  const byHolder = new Map();
-  for (const w of running) {
-    const key = primaryHolder(w.holder);
-    if (!byHolder.has(key)) byHolder.set(key, []);
-    byHolder.get(key).push(w);
-  }
-  const holderGroups = [...byHolder.entries()].sort((a, b) => b[1].length - a[1].length || a[0].localeCompare(b[0]));
-
-  const hasPrin = principles.length > 0;
-  const prinPart = hasPrin ? ` | principles: ${principles.length}` : '';
-  console.log(`recollector now — ${now.stamp}${prinPart} | waiting: ${waiting.length} | blocked: ${blocked.length} | running: ${running.length} | queued: ${queued.length} | parked: ${parked.length}`);
-
-  if (hasPrin) {
-    const prinCap = full ? principles.length : 4;
-    console.log(`PRINCIPLES (${principles.length}):`);
-    for (const p of principles.slice(0, prinCap)) console.log(clip(`  - ${p.id}: ${p.title}`, 120));
-    if (principles.length > prinCap) console.log(`  ... (+${principles.length - prinCap} more; recollector now --full)`);
-  }
-
-  const waitCap = full ? waiting.length : (hasPrin ? 4 : 5);
-  console.log(`WAITING ON THE OWNER (${waiting.length}):`);
-  if (!waiting.length) console.log('  (none)');
-  else {
-    for (const w of waiting.slice(0, waitCap)) console.log(clip(`  - ${w.id}: ${w.title}${w.next ? ` -> ${w.next}` : ''}`, 120));
-    if (waiting.length > waitCap) console.log(`  ... (+${waiting.length - waitCap} more; recollector now --full)`);
-  }
-
-  const blockCap = full ? blocked.length : (hasPrin ? 3 : 4);
-  console.log(`BLOCKED (${blocked.length}):`);
-  if (!blocked.length) console.log('  (none)');
-  else {
-    for (const w of blocked.slice(0, blockCap)) console.log(clip(`  - ${w.id} [${primaryHolder(w.holder)}]: ${w.title}${w.next ? ` -> ${w.next}` : ''}`, 120));
-    if (blocked.length > blockCap) console.log(`  ... (+${blocked.length - blockCap} more; recollector now --full)`);
-  }
-
-  console.log(`RUNNING BY HOLDER (${running.length} across ${holderGroups.length} holders):`);
-  if (!holderGroups.length) console.log('  (none)');
-  else if (full) {
-    for (const [h, list] of holderGroups) {
-      console.log(`  ${h} (${list.length}):`);
-      for (const w of list) console.log(clip(`    - ${w.id}: ${w.title}${w.next ? ` -> ${w.next}` : ''}`, 120));
-    }
+  if (full) {
+    console.log(`RUNNING BY HOLDER (${running.length} across ${byHolder.length} holders):`);
+    if (!byHolder.length) console.log('  (none)');
+    for (const [holder, tasks] of byHolder) printList(holder, tasks, tasks.length, w => `- ${w.id}: ${task(w)}`);
   } else {
-    const holderCap = hasPrin ? 8 : 10;
-    for (const [h, list] of holderGroups.slice(0, holderCap)) {
-      const names = list.slice(0, 3).map(w => clip(w.title, 28)).join('; ');
-      const extra = list.length > 3 ? ` (+${list.length - 3})` : '';
-      console.log(clip(`  - ${h} (${list.length}): ${names}${extra}`, 120));
-    }
-    if (holderGroups.length > holderCap) {
-      const restCount = holderGroups.slice(holderCap).reduce((s, [, l]) => s + l.length, 0);
-      const restHolders = holderGroups.slice(holderCap).map(([h, l]) => `${h}(${l.length})`).join(', ');
-      console.log(clip(`  - others (${restCount}): ${restHolders}`, 120));
-    }
+    printList('RUNNING BY HOLDER', byHolder, fewer ? 8 : 10, ([holder, tasks]) => {
+      const titles = tasks.slice(0, 3).map(w => clip(w.title, 28)).join(' / ');
+      return `- ${holder} (${tasks.length}): ${titles}${tasks.length > 3 ? ` (+${tasks.length - 3})` : ''}`;
+    });
   }
 
-  const wordCap = full ? recentWords.length : (hasPrin ? 6 : 8);
-  console.log(`OWNER WORDS (${recentDates.join(', ') || 'none'} — ${recentWords.length} recorded):`);
-  if (!recentWords.length) console.log('  (none)');
-  else {
-    for (const w of recentWords.slice(0, wordCap)) {
-      const stamp = w.time || w.date;
-      const tagStr = w.tags.length ? ` [${w.tags.slice(0, 3).join(', ')}]` : '';
-      console.log(clip(`  - ${stamp}${tagStr}: "${w.quote}"`, 120));
-    }
-    if (recentWords.length > wordCap) console.log(`  ... (+${recentWords.length - wordCap} more; recollector now --full)`);
+  for (const status of ['waiting on the owner', 'blocked', 'running']) byStatus.delete(status);
+  if (full) {
+    for (const [status, tasks] of byStatus) printList(status, tasks, tasks.length, w => `- ${w.id}: ${task(w)}`);
+  } else if (byStatus.size) {
+    printList('OTHER WORK', [...byStatus], 4, ([status, tasks]) =>
+      `- ${status} (${tasks.length}): ${tasks.slice(0, 3).map(w => clip(w.title, 28)).join(' / ')}`);
   }
+  printList(`OWNER WORDS (${recentDates.join(', ') || 'none'})`, recentWords, fewer ? 6 : 8, w =>
+    `- ${w.time || w.date}${w.tags.length ? ` [${w.tags.slice(0, 3).join(', ')}]` : ''}: "${w.quote}"`);
 }
 
 // ── Command: word ────────────────────────────────────────────────────────────
@@ -1163,7 +1052,7 @@ function cmdWord(root, cfg, flags, pos) {
   rejectInventedTimeFlags(flags);
   let text = pos.join(' ').trim();
   if ((!text || text === '-') && !process.stdin.isTTY) text = readFileSync(0, 'utf8').trim();
-  if (!text) fail('usage: recollector word [--tags a,b] [--context "..."] <verbatim text>');
+  if (!text) fail('usage: recollector word <quote>');
 
   const now = nowInZone(cfg);
   const dir = join(root, cfg.recordsDir, 'words');
@@ -1171,7 +1060,7 @@ function cmdWord(root, cfg, flags, pos) {
   const file = join(dir, `${now.dateStr}.md`);
 
   const existing = existsSync(file)
-    ? readFileSync(file, 'utf8')
+    ? readFileSync(file, 'utf8').replace(/\r\n/g, '\n')
     : `---\ndate: ${now.dateStr}\n---\n\n# Owner words, ${now.dateStr}\n`;
 
   const idRe = new RegExp(`^## w-${now.compactDate}-(\\d+)`, 'gm');
@@ -1180,20 +1069,60 @@ function cmdWord(root, cfg, flags, pos) {
   const id = `w-${now.compactDate}-${String(maxSeq + 1).padStart(2, '0')}`;
   const cite = `${now.dateStr}#${id}`;
 
+  const context = String(flags.context || '').replace(/[\r\n]+/g, ' ').trim();
+  const entries = loadWords(root, cfg, now.dateStr).allEntries;
+  const duplicate = entries.find(entry => quoteKey(entry.quote, entry.context) === quoteKey(text, context));
+  if (duplicate) console.warn(`Warning: quote already recorded at ${duplicate.cite}`);
+  noteClock(now, cfg, entries.at(-1)?.time, entries.at(-1)?.cite);
+
   const tags = formatList(parseList(flags.tags));
   const blockLines = [`\n## ${id}`, `time: ${now.stamp}`];
   if (tags) blockLines.push(`tags: ${tags}`);
-  if (flags.context) blockLines.push(`context: ${String(flags.context).replace(/[\r\n]+/g, ' ').trim()}`);
+  if (context) blockLines.push(`context: ${context}`);
   if (flags.source) blockLines.push(`source: ${String(flags.source).replace(/[\r\n]+/g, ' ').trim()}`);
   blockLines.push('');
   for (const line of text.replace(/\r\n/g, '\n').split('\n')) blockLines.push(line ? `> ${line}` : '>');
   blockLines.push('');
 
-  writeFileSync(file, existing.replace(/\n*$/, '\n') + blockLines.join('\n'));
+  writeFileAtomic(file, existing.replace(/\n*$/, '\n') + blockLines.join('\n'));
   console.log(`recorded ${cite} in ${cfg.recordsDir}/words/${now.dateStr}.md (${now.stamp})`);
 }
 
-// ── Command: intent ──────────────────────────────────────────────────────────
+function quoteKey(quote, context) {
+  return JSON.stringify([quote.replace(/\s+/g, ' ').trim().normalize('NFC'), context]);
+}
+
+function noteClock(now, cfg, stamp, id) {
+  const time = parseTimestamp(stamp, now.offsetMs, cfg.timezone);
+  if (time?.hasTime && time.epochMs > now.epochMs + CLOCK_GRACE_MS) {
+    console.warn(`Warning: the clock is behind the last timestamp for ${id} (${stamp})`);
+  }
+}
+
+function optionText(value) {
+  return typeof value === 'string' ? value.trim() : '';
+}
+
+function optionBody(value) {
+  return value === '-' ? readFileSync(0, 'utf8').trim() : optionText(value);
+}
+
+function recordSlug(dir, name, title, update = false) {
+  const base = slugify(name || title);
+  if (name || update) return base;
+  let slug = base;
+  for (let seq = 2; existsSync(join(dir, `${slug}.md`)); seq++) slug = `${base}-${seq}`;
+  return slug;
+}
+
+function citedWords(root, cfg, ids) {
+  if (!ids.length) return new Map();
+  const {byCite} = loadWords(root, cfg);
+  for (const id of ids) {
+    if (!byCite.has(id)) console.warn(`Warning: cited words entry does not exist: ${id}`);
+  }
+  return byCite;
+}
 
 function cmdIntent(root, cfg, flags, hooks) {
   rejectInventedTimeFlags(flags);
@@ -1203,116 +1132,123 @@ function cmdIntent(root, cfg, flags, hooks) {
     const targetId = String(flags.expire).trim();
     const entry = loadIntent(root, cfg).byId.get(targetId);
     if (!entry) fail(`intent entry not found: ${targetId}`);
+    noteClock(now, cfg, entry.updated, targetId);
     entry.meta.status = 'expired';
     entry.meta.updated = now.stamp;
     delete entry.meta.status_inferred;
     let body = entry.body;
     if (flags.reason) body = `${body.trim()}\n\nExpired (${now.stamp}): ${flags.reason}\n`;
-    writeFileSync(entry.absPath, serializeFrontMatter(entry.meta, body, INTENT_KEY_ORDER));
+    writeFileAtomic(entry.absPath, serializeFrontMatter(entry.meta, body, INTENT_KEY_ORDER));
     console.log(`expired intent ${targetId} (${now.stamp})`);
     return;
   }
 
-  const area = String(flags.area || cfg.areas[0]).trim().toLowerCase();
-  if (!cfg.areaSet.has(area)) fail(`--area must be one of: ${cfg.areas.join(', ')}`);
-  const title = String(flags.title || '').trim();
+  const requestedName = optionText(flags.name);
+  const fullId = flags.update && requestedName.includes('/') ? requestedName : '';
+  const existing = fullId ? loadIntent(root, cfg).byId.get(fullId) : null;
+  if (fullId && !existing) fail(`intent entry not found: ${fullId}`);
+  const area = optionText(flags.area) || existing?.area || cfg.areas[0] || 'general';
+  const areaPath = slugify(area);
+  const dir = join(root, cfg.recordsDir, 'intent', areaPath);
+  const requestedTitle = optionText(flags.title);
+  if (!requestedTitle && !(flags.update && requestedName)) fail('--title is required');
+  const slug = recordSlug(dir, requestedName, requestedTitle, flags.update);
+  const id = existing?.id || `${areaPath}/${slug}`;
+  const filePath = existing?.absPath || join(dir, `${slug}.md`);
+  let entry = existing;
+  if (!entry && existsSync(filePath)) {
+    if (!flags.update) fail(`intent entry already exists: ${id} (use --update to edit it)`);
+    entry = parseFrontMatter(readFileSync(filePath, 'utf8'));
+    if (entry.error) fail(`${id}: ${entry.error}`);
+  }
+  const title = requestedTitle || entry?.meta.title;
   if (!title) fail('--title is required');
-  const kind = String(flags.kind || 'intent').trim().toLowerCase();
-  if (!INTENT_KINDS.has(kind)) fail('--kind must be intent, declined, or principle');
-
-  const since = flags.since ? String(flags.since).trim() : now.dateStr;
-  if (!isValidYmd(since)) fail(`invalid --since date (expected YYYY-MM-DD): ${since}`);
-  if (since > now.dateStr) fail(`Refused: --since ${since} is ahead of the clock (${now.dateStr}).`);
-
+  const kind = optionText(flags.kind) || entry?.meta.kind || 'intent';
+  const status = optionText(flags.status) || entry?.meta.status || 'live';
+  const since = optionText(flags.since) || (entry ? entry.meta.since || '' : now.dateStr);
+  if (flags.since !== undefined && (!isValidYmd(since) || since > now.dateStr)) {
+    fail(`Refused: --since is invalid or ahead of the clock (${now.dateStr})`);
+  }
   const wordCites = parseList(flags.words);
-  const {byCite} = loadWords(root, cfg);
-  for (const c of wordCites) {
-    if (!byCite.has(c)) fail(`Refused: cited words entry does not exist: ${c} (record it first with recollector word)`);
-  }
-
+  const byCite = citedWords(root, cfg, wordCites);
   const supersedes = parseList(flags.supersedes);
-  const {byId: existingIntent} = loadIntent(root, cfg);
+  const oldEntries = supersedes.length ? loadIntent(root, cfg).byId : new Map();
+  const oldIds = parseList(entry?.meta.supersedes);
+  const replacements = [];
   for (const oldId of supersedes) {
-    if (!existingIntent.has(oldId)) fail(`Refused: --supersedes target does not exist: ${oldId}`);
+    const old = oldEntries.get(oldId);
+    if (oldId === id || INACTIVE_INTENT.has(status) || (old && (INACTIVE_INTENT.has(old.status) || old.superseded_by))) {
+      if (!oldIds.includes(oldId)) console.warn(`Warning: cannot supersede ${oldId}${old?.superseded_by ? ` (superseded by ${old.superseded_by})` : ''}`);
+      continue;
+    }
+    oldIds.push(oldId);
+    if (old) replacements.push(old);
+    else console.warn(`Warning: --supersedes target does not exist: ${oldId}`);
   }
-
-  const slug = flags.name ? slugify(flags.name) : slugify(title);
-  const id = `${area}/${slug}`;
-  const dir = join(root, cfg.recordsDir, 'intent', area);
-  const filePath = join(dir, `${slug}.md`);
-
-  if (existsSync(filePath) && !flags.update) {
-    fail(`intent entry already exists: ${id} (pass --update to modify, or choose a new --name and --supersedes ${id})`);
-  }
-
   const defaultPlacement = hooks?.intentPlacement?.(area, kind, cfg) || {
     view: defaultIntentViewId(cfg),
     section: area,
   };
-  const view = flags.view ? String(flags.view).trim() : defaultPlacement.view;
-  const section = flags.section ? String(flags.section).trim() : defaultPlacement.section;
-  const ownerDecision = flags['owner-decision'] !== undefined
-    ? String(flags['owner-decision'])
-    : (wordCites.length > 0 ? 'true' : (kind === 'declined' ? 'false' : 'true'));
-
+  noteClock(now, cfg, entry?.meta.updated, id);
   const meta = {
+    ...entry?.meta,
     id,
     title,
-    area,
+    area: optionText(flags.area) || entry?.meta.area || area,
     kind,
-    status: 'live',
+    status,
     since,
     updated: now.stamp,
-    owner_decision: ownerDecision,
-    words: formatList(wordCites),
-    supersedes: formatList(supersedes),
-    tags: formatList([...parseList(flags.tags), area]),
-    view,
-    section,
+    owner_decision: flags['owner-decision'] ?? entry?.meta.owner_decision ?? (wordCites.length ? 'true' : ''),
+    words: formatList([...parseList(entry?.meta.words), ...wordCites]),
+    supersedes: formatList(oldIds),
+    tags: formatList([...parseList(entry?.meta.tags), ...parseList(flags.tags)]),
+    view: flags.view ?? entry?.meta.view ?? defaultPlacement.view,
+    section: flags.section ?? entry?.meta.section ?? defaultPlacement.section,
   };
-
-  let body = flags.body ? String(flags.body).trim() : `- **${title}** (${since}).`;
-  if (wordCites.length && !flags.body) {
-    const quotes = wordCites.map(c => `> "${byCite.get(c).quote}" (${c})`).join('\n\n');
-    body = `${body}\n\n${quotes}`;
+  let body = flags.body !== undefined ? optionBody(flags.body) : (entry?.body ?? `- **${title}** (${since}).`);
+  if (!entry && flags.body === undefined) {
+    for (const c of wordCites) {
+      if (byCite.has(c)) body += `\n\n> "${byCite.get(c).quote}" (${c})`;
+    }
   }
-
-  mkdirSync(dir, {recursive: true});
-  writeFileSync(filePath, serializeFrontMatter(meta, body, INTENT_KEY_ORDER));
-
-  for (const oldId of supersedes) {
-    const oldEntry = existingIntent.get(oldId);
+  writeFileAtomic(filePath, serializeFrontMatter(meta, body, INTENT_KEY_ORDER));
+  for (const oldEntry of replacements) {
     oldEntry.meta.status = 'superseded';
     oldEntry.meta.superseded_by = id;
     oldEntry.meta.updated = now.stamp;
     delete oldEntry.meta.status_inferred;
-    writeFileSync(oldEntry.absPath, serializeFrontMatter(oldEntry.meta, oldEntry.body, INTENT_KEY_ORDER));
+    writeFileAtomic(oldEntry.absPath, serializeFrontMatter(oldEntry.meta, oldEntry.body, INTENT_KEY_ORDER));
   }
-
-  console.log(`recorded intent ${id} (${kind}, status: live, ${now.stamp})${supersedes.length ? ` — superseded: ${supersedes.join(', ')}` : ''}`);
+  console.log(`${entry ? 'updated' : 'recorded'} intent ${id} (${kind}, status: ${status}, ${now.stamp})`);
 }
 
 // ── Command: item ────────────────────────────────────────────────────────────
 
+function findRecord(root, cfg, folder, id, load) {
+  const file = join(root, cfg.recordsDir, folder, `${id}.md`);
+  if (!/[\\/]/.test(id) && existsSync(file)) {
+    const parsed = parseFrontMatter(readFileSync(file, 'utf8'));
+    if (parsed.error) fail(`${id}: ${parsed.error}`);
+    if (!parsed.meta.id || parsed.meta.id === id) return {...parsed, absPath: file};
+  }
+  return load(root, cfg).byId.get(id);
+}
+
 function cmdItem(root, cfg, flags, pos) {
   rejectInventedTimeFlags(flags);
   const now = nowInZone(cfg);
-  const sub = pos[0];
+  const sub = pos[0] || (flags.title ? 'open' : '');
   if (!sub) fail('usage: recollector item <open|move|update|done|close|decline> ...');
 
   if (sub === 'open' || sub === 'add' || sub === 'new') {
-    const title = String(flags.title || pos.slice(1).join(' ') || '').trim();
+    const title = optionText(flags.title) || pos.slice(1).join(' ').trim();
     if (!title) fail('--title is required');
-    const area = String(flags.area || cfg.areas[0]).trim().toLowerCase();
-    if (!cfg.areaSet.has(area)) fail(`--area must be one of: ${cfg.areas.join(', ')}`);
-    const status = normalizeStatus(flags.status || 'running', cfg);
-    if (!cfg.statusSet.has(status)) fail(`--status must be one of: ${cfg.statuses.join(', ')}`);
-    const holder = String(flags.holder || '').trim();
-    if (ACTIVE_STATUSES.has(status) && (!holder || /^(none|unassigned|tbd)$/i.test(holder))) {
-      fail(`Refused: active work item (${status}) requires a --holder`);
-    }
-    const slug = flags.name ? slugify(flags.name) : slugify(title);
+    const area = optionText(flags.area) || cfg.areas[0] || 'general';
+    const status = normalizeStatus(flags.status, cfg) || 'open';
+    const holder = optionText(flags.holder);
     const dir = join(root, cfg.recordsDir, 'work');
+    const slug = recordSlug(dir, optionText(flags.name), title);
     const filePath = join(dir, `${slug}.md`);
     if (existsSync(filePath)) fail(`work item already exists: ${slug} (use recollector item move ${slug} ...)`);
 
@@ -1329,46 +1265,40 @@ function cmdItem(root, cfg, flags, pos) {
       next: String(flags.next || '').trim(),
       done_when: String(flags['done-when'] || flags.done_when || '').trim(),
       updated: now.stamp,
-      tags: formatList([...parseList(flags.tags), area]),
+      tags: formatList(parseList(flags.tags)),
       view,
       section: String(flags.section || defaultSection).trim(),
     };
 
     const note = flags.note ? String(flags.note).trim() : `Opened (${status}, holder: ${holder || 'none'})`;
     const bodyParts = [];
-    if (flags.body) bodyParts.push(String(flags.body).trim(), '');
+    if (flags.body) bodyParts.push(optionBody(flags.body), '');
     bodyParts.push('## Log', '', `- ${now.stamp}: ${note}`);
-    mkdirSync(dir, {recursive: true});
-    writeFileSync(filePath, serializeFrontMatter(meta, bodyParts.join('\n'), WORK_KEY_ORDER));
+    writeFileAtomic(filePath, serializeFrontMatter(meta, bodyParts.join('\n'), WORK_KEY_ORDER));
     console.log(`opened work item ${slug} (${status}, holder: ${holder || 'none'}, ${now.stamp})`);
     return;
   }
 
-  const isActionWord = ['move', 'update', 'done', 'close', 'decline'].includes(sub);
+  const isActionWord = ['move', 'update', 'done', 'close', 'decline', 'declined'].includes(sub);
   const id = isActionWord ? pos[1] : sub;
   if (!id) fail(`usage: recollector item ${sub} <id> [options]`);
-  const entry = loadWork(root, cfg).byId.get(id);
+  const entry = findRecord(root, cfg, 'work', id, loadWork);
   if (!entry) fail(`work item not found: ${id}`);
 
-  const prevStatus = entry.meta.status || '';
+  const prevStatus = entry.meta.status || 'running';
   const prevHolder = entry.meta.holder || '';
   let newStatus = prevStatus;
   if (sub === 'done' || sub === 'close') newStatus = 'done';
-  else if (sub === 'decline') newStatus = 'declined';
-  else if (flags.status !== undefined) newStatus = normalizeStatus(flags.status, cfg);
+  else if (sub === 'decline' || sub === 'declined') newStatus = 'declined';
+  else if (flags.status !== undefined) newStatus = normalizeStatus(flags.status, cfg) || 'open';
 
-  if (!cfg.statusSet.has(newStatus)) fail(`--status must be one of: ${cfg.statuses.join(', ')}`);
   const newHolder = flags.holder !== undefined ? String(flags.holder).trim() : prevHolder;
-  if (ACTIVE_STATUSES.has(newStatus) && (!newHolder || /^(none|unassigned|tbd)$/i.test(newHolder))) {
-    fail(`Refused: active work item (${newStatus}) requires a --holder`);
-  }
 
   const changes = [];
   if (newStatus !== prevStatus) { entry.meta.status = newStatus; changes.push(`status ${prevStatus} -> ${newStatus}`); }
   if (newHolder !== prevHolder) { entry.meta.holder = newHolder; changes.push(`holder -> ${newHolder}`); }
   if (flags.area !== undefined) {
-    const area = String(flags.area).trim().toLowerCase();
-    if (!cfg.areaSet.has(area)) fail(`--area must be one of: ${cfg.areas.join(', ')}`);
+    const area = optionText(flags.area);
     entry.meta.area = area;
     changes.push(`area -> ${area}`);
   }
@@ -1388,10 +1318,7 @@ function cmdItem(root, cfg, flags, pos) {
 
   const outcome = flags.outcome ? String(flags.outcome).trim() : '';
   const note = flags.note ? String(flags.note).trim() : '';
-  if (CLOSED_STATUSES.has(newStatus) && !outcome && !note) {
-    fail(`Refused: marking an item ${newStatus} requires --outcome "..." or --note "..."`);
-  }
-
+  noteClock(now, cfg, entry.meta.updated, id);
   entry.meta.updated = now.stamp;
   delete entry.meta.status_inferred;
 
@@ -1403,7 +1330,7 @@ function cmdItem(root, cfg, flags, pos) {
 
   let body = entry.body.trim();
   body = /^## Log\b/m.test(body) ? `${body}\n${logLine}` : `${body}\n\n## Log\n\n${logLine}`;
-  writeFileSync(entry.absPath, serializeFrontMatter(entry.meta, body, WORK_KEY_ORDER));
+  writeFileAtomic(entry.absPath, serializeFrontMatter(entry.meta, body, WORK_KEY_ORDER));
   console.log(`updated work item ${id} (${newStatus}, holder: ${newHolder || 'none'}, ${now.stamp})`);
 }
 
@@ -1412,237 +1339,150 @@ function cmdItem(root, cfg, flags, pos) {
 function cmdProcedure(root, cfg, flags, pos) {
   rejectInventedTimeFlags(flags);
   const now = nowInZone(cfg);
-  const sub = pos[0];
-  const isUpdateSub = sub === 'update' || sub === 'edit';
-
-  const wordCites = parseList(flags.words);
-  if (wordCites.length) {
-    const {byCite} = loadWords(root, cfg);
-    for (const c of wordCites) {
-      if (!byCite.has(c)) fail(`Refused: cited words entry does not exist: ${c} (record it first with recollector word)`);
-    }
-  }
-
-  if (isUpdateSub) {
-    const id = pos[1] || (flags.name ? slugify(flags.name) : '');
-    if (!id) fail('usage: recollector procedure update <id> [--title "..."] [--when "..."] [--words cite,...] [--tags a,b] [--body "..."] [--note "..."]');
-    const entry = loadProcedures(root, cfg).byId.get(id);
-    if (!entry) fail(`procedure not found: ${id}`);
-
-    if (flags.title !== undefined) entry.meta.title = String(flags.title).trim();
-    if (flags.when !== undefined) entry.meta.when = String(flags.when).trim();
-    if (flags.words !== undefined) entry.meta.words = formatList([...parseList(entry.meta.words), ...wordCites]);
-    if (flags.tags !== undefined) entry.meta.tags = formatList([...parseList(entry.meta.tags), ...parseList(flags.tags)]);
-    entry.meta.updated = now.stamp;
-
-    let body = flags.body !== undefined ? String(flags.body).trim() : entry.body.trim();
-    if (flags.note) body = body ? `${body}\n\n- ${flags.note}` : `- ${flags.note}`;
-    writeFileSync(entry.absPath, serializeFrontMatter(entry.meta, body, PROCEDURE_KEY_ORDER));
-    console.log(`updated procedure ${id} (${now.stamp})`);
-    return;
-  }
-
-  const title = String(flags.title || (sub && sub !== 'add' && sub !== 'new' ? pos.join(' ') : pos.slice(1).join(' ')) || '').trim();
-  if (!title) fail('--title is required (usage: recollector procedure --title "..." --when "..." [--body "..."])');
-  const when = String(flags.when || '').trim();
-  if (!when) fail('--when is required (name the actions that call for this procedure)');
-
-  const slug = flags.name ? slugify(flags.name) : slugify(title);
+  const [sub, target] = pos;
+  const editing = sub === 'update' || sub === 'edit';
+  const name = optionText(flags.name);
+  const title = optionText(flags.title) || (editing ? '' : (['add', 'new'].includes(sub) ? pos.slice(1) : pos).join(' ').trim());
   const dir = join(root, cfg.recordsDir, 'procedures');
-  const filePath = join(dir, `${slug}.md`);
-  if (existsSync(filePath) && !flags.update) {
-    fail(`procedure already exists: ${slug} (pass --update or use recollector procedure update ${slug} ...)`);
-  }
+  const id = editing ? target || (name ? slugify(name) : '') : recordSlug(dir, name, title, flags.update);
+  if (!id) fail('usage: recollector procedure update <id>');
+  const entry = findRecord(root, cfg, 'procedures', id, loadProcedures);
+  if (editing && !entry) fail(`procedure not found: ${id}`);
+  if (entry && !editing && !flags.update) fail(`procedure already exists: ${id} (use recollector procedure update ${id})`);
+  if (!entry && !title) fail('--title is required');
 
+  let body = flags.body !== undefined ? optionBody(flags.body) : entry?.body.trim();
+  if (!entry && flags.body === undefined && !process.stdin.isTTY) body = optionBody('-');
+  if (!entry && !body) fail('--body is required. Use --body - to read it from stdin.');
+  if (flags.note) body = body ? `${body}\n\n- ${flags.note}` : `- ${flags.note}`;
+
+  const words = parseList(flags.words);
+  citedWords(root, cfg, words);
+  noteClock(now, cfg, entry?.meta.updated, id);
   const meta = {
-    id: slug,
-    title,
-    when,
+    ...entry?.meta,
+    id,
+    title: title || entry?.meta.title,
+    when: flags.when ?? entry?.meta.when,
+    words: formatList([...parseList(entry?.meta.words), ...words]),
+    tags: formatList([...parseList(entry?.meta.tags), ...parseList(flags.tags)]),
     updated: now.stamp,
-    words: formatList(wordCites),
-    tags: formatList(parseList(flags.tags)),
   };
-  let body = flags.body !== undefined ? String(flags.body).trim() : '';
-  if (!body && !process.stdin.isTTY) body = readFileSync(0, 'utf8').trim();
-  if (!body) body = `1. Follow the steps for ${title}.`;
-
-  mkdirSync(dir, {recursive: true});
-  writeFileSync(filePath, serializeFrontMatter(meta, body, PROCEDURE_KEY_ORDER));
-  console.log(`${flags.update ? 'updated' : 'recorded'} procedure ${slug} (${now.stamp})`);
+  writeFileAtomic(entry?.absPath || join(dir, `${id}.md`), serializeFrontMatter(meta, body, PROCEDURE_KEY_ORDER));
+  console.log(`${entry ? 'updated' : 'recorded'} procedure ${id} (${now.stamp})`);
 }
 
 // ── Command: check ───────────────────────────────────────────────────────────
 
-const DOMAIN_TLDS = /\.(?:com|org|io|dev|net|website|app|gg|ai|co|edu|gov|cloud|page|site|xyz)\//i;
-const GIT_REF_PREFIX = /^(?:origin|refs|HEAD)\//;
-
-export function extractProcedureRefs(text) {
-  if (!text) return [];
-  const refs = new Set();
-  const accept = raw => {
-    let p = raw.replace(/^\.\//, '');
-    if (!p || p.startsWith('/') || p.startsWith('../') || p.startsWith('@')) return;
-    if (/[<>|*{}$]/.test(p) || p.includes('..') || p.includes('://')) return;
-    if (DOMAIN_TLDS.test(p) || GIT_REF_PREFIX.test(p)) return;
-    if (/^\d+(?:\.\d+)+\//.test(p)) return;
-    refs.add(p);
-  };
-
-  // Explicit repo-relative file paths with a known source/doc/script/config extension
-  const fileRe = /(?:^|[\s`("'])(?:\.\/)?([A-Za-z0-9_.-]+(?:\/[A-Za-z0-9_.-]+)+\.(?:mjs|cjs|jsx|tsx|js|ts|sh|bash|zsh|py|md|json|tsv|csv|yml|yaml|toml|html|css|ps1|cmd|bat|ipynb|txt|rs|go|rb|pl|php|sql))(?=$|[\s`'")\],:;?#])/gm;
-  let m;
-  while ((m = fileRe.exec(text))) {
-    const startIdx = m.index;
-    const before = text.slice(Math.max(0, startIdx - 12), startIdx + 2);
-    if (before.includes('://') || before.endsWith('../') || before.endsWith('/')) continue;
-    accept(m[1]);
+function recordProblems(records) {
+  const problems = records.parseErrors.map(({file, error}) => `${file}: ${error}`);
+  const ids = new Set();
+  for (const record of records.items) {
+    if (ids.has(record.id)) problems.push(`duplicate record id ${record.id}: ${record.file}`);
+    ids.add(record.id);
+    if (record.meta.order !== undefined && !Number.isFinite(record.order)) {
+      problems.push(`invalid order "${record.meta.order}": ${record.file}`);
+    }
   }
-
-  // Extensionless executable scripts invoked directly via a runtime or ./
-  const toolRe = /(?:^|[\s`("'])(?:(?:node|bash|sh|python3?|deno|bun)\s+|\.\/)([A-Za-z0-9_.-]+(?:\/[A-Za-z0-9_.-]+)+)(?=$|[\s`'")\],:;])/gm;
-  while ((m = toolRe.exec(text))) {
-    if (m[1].startsWith('-')) continue;
-    accept(m[1]);
-  }
-
-  return [...refs];
+  return problems;
 }
 
 function cmdCheck(root, cfg, flags, hooks) {
-  const t0 = Date.now();
+  const started = Date.now();
   const now = nowInZone(cfg);
-  const strict = Boolean(flags.strict);
-
-  const errors = [];
-  const warnings = [];
-  let inferredCount = 0;
-
   const words = loadWords(root, cfg);
-  for (const e of words.parseErrors) errors.push(`words parse (${e.file}): ${e.error}`);
-  for (const [date, day] of words.byDay) {
-    if (isValidYmd(date) && date > now.dateStr) errors.push(`words future date (${day.file}): ${date} > ${now.dateStr}`);
-    const seenIds = new Set();
-    for (const ent of day.entries) {
-      if (seenIds.has(ent.id)) errors.push(`duplicate words id (${day.file}): ${ent.id}`);
-      seenIds.add(ent.id);
-      if (!ent.quote) errors.push(`empty words quote (${day.file}): ${ent.id}`);
-    }
-  }
-
   const intent = loadIntent(root, cfg);
-  for (const e of intent.parseErrors) errors.push(`intent parse (${e.file}): ${e.error}`);
-  const missingWordsIntent = [];
-  for (const d of intent.items) {
-    if (!d.title) errors.push(`intent missing title: ${d.file}`);
-    if (!cfg.areaSet.has(d.area)) errors.push(`intent invalid area "${d.area}": ${d.file}`);
-    if (d.area !== d.expectedArea) errors.push(`intent area "${d.area}" mismatches directory "${d.expectedArea}": ${d.file}`);
-    if (d.id !== d.expectedId) errors.push(`intent id "${d.id}" mismatches path "${d.expectedId}": ${d.file}`);
-    if (!INTENT_KINDS.has(d.kind)) errors.push(`intent invalid kind "${d.kind}": ${d.file}`);
-    if (!INTENT_STATUSES.has(d.status)) errors.push(`intent invalid status "${d.status}": ${d.file}`);
-    if (d.since) {
-      if (!isValidYmd(d.since)) errors.push(`intent invalid since "${d.since}": ${d.file}`);
-      else if (d.since > now.dateStr) errors.push(`intent future since "${d.since}": ${d.file}`);
-    }
-    if (d.updated) {
-      const p = parseTimestamp(d.updated, now.offsetMs);
-      if (!p) errors.push(`intent invalid updated "${d.updated}": ${d.file}`);
-      else if (p.dateStr > now.dateStr) errors.push(`intent future updated "${d.updated}": ${d.file}`);
-    }
-    for (const cite of d.words) if (!words.byCite.has(cite)) errors.push(`intent broken words citation "${cite}": ${d.file}`);
-    for (const sup of d.supersedes) if (!intent.byId.has(sup)) errors.push(`intent broken supersedes "${sup}": ${d.file}`);
-    if (d.superseded_by && !intent.byId.has(d.superseded_by)) errors.push(`intent broken superseded_by "${d.superseded_by}": ${d.file}`);
-    if (d.status_inferred) inferredCount++;
-    if (d.status === 'live' && d.kind === 'intent' && d.owner_decision !== 'false' && d.words.length === 0) {
-      missingWordsIntent.push(d.id);
-    }
-  }
-  if (missingWordsIntent.length) {
-    warnings.push(`${missingWordsIntent.length} live intent entry(s) have no words citation (first 10: ${missingWordsIntent.slice(0, 10).join(', ')})`);
-  }
-
   const work = loadWork(root, cfg);
-  for (const e of work.parseErrors) errors.push(`work parse (${e.file}): ${e.error}`);
-  const silentRunning = [];
-  const noHolderQueued = [];
-  const silentMs = 24 * 3600 * 1000;
-  const todayStartLocalUtc = Date.UTC(now.year, now.month - 1, now.day, 0, 0, 0) - now.offsetMs;
-  const silentDateCutoffMs = todayStartLocalUtc - silentMs;
-
-  for (const w of work.items) {
-    if (!w.title) errors.push(`work missing title: ${w.file}`);
-    if (!cfg.areaSet.has(w.area)) errors.push(`work invalid area "${w.area}": ${w.file}`);
-    if (w.id !== w.expectedId) errors.push(`work id "${w.id}" mismatches filename "${w.expectedId}": ${w.file}`);
-    if (!cfg.statusSet.has(w.status)) errors.push(`work invalid status "${w.status}": ${w.file}`);
-    if (w.status_inferred) inferredCount++;
-
-    const live = isLiveWork(w, cfg);
-    const noHolder = !w.holder || /^(none|unassigned|tbd)$/i.test(w.holder);
-    if (live && noHolder) {
-      if (w.status === 'running' || w.status === 'blocked' || w.status === 'waiting on the owner') {
-        errors.push(`active work item (${w.status}) has no holder: ${w.file}`);
-      } else if (w.status === 'queued') {
-        noHolderQueued.push(w.id);
-      }
-    }
-
-    if (w.updated) {
-      const p = parseTimestamp(w.updated, now.offsetMs);
-      if (!p) errors.push(`work invalid updated "${w.updated}": ${w.file}`);
-      else if (p.dateStr > now.dateStr) errors.push(`work future updated "${w.updated}": ${w.file}`);
-      else if (live && w.status === 'running') {
-        const silent = p.hasTime ? (now.epochMs - p.epochMs > silentMs) : (p.epochMs < silentDateCutoffMs);
-        if (silent) silentRunning.push(`${w.id} (${w.updated})`);
-      }
-    } else if (live && w.status === 'running') {
-      silentRunning.push(`${w.id} (no updated date)`);
-    }
-  }
-  if (noHolderQueued.length) {
-    warnings.push(`${noHolderQueued.length} queued item(s) have no holder (first 10: ${noHolderQueued.slice(0, 10).join(', ')})`);
-  }
-  if (silentRunning.length) {
-    warnings.push(`${silentRunning.length} running item(s) silent for over 24h (first 10: ${silentRunning.slice(0, 10).join(', ')})`);
-  }
-
   const procedures = loadProcedures(root, cfg);
-  for (const e of procedures.parseErrors) errors.push(`procedure parse (${e.file}): ${e.error}`);
-  const missingRefProcs = [];
-  for (const p of procedures.items) {
-    if (!p.title) errors.push(`procedure missing title: ${p.file}`);
-    if (!p.when) errors.push(`procedure missing when: ${p.file}`);
-    if (p.id !== p.expectedId) errors.push(`procedure id "${p.id}" mismatches filename "${p.expectedId}": ${p.file}`);
-    if (p.updated) {
-      const parsedTs = parseTimestamp(p.updated, now.offsetMs);
-      if (!parsedTs) errors.push(`procedure invalid updated "${p.updated}": ${p.file}`);
-      else if (parsedTs.dateStr > now.dateStr) errors.push(`procedure future updated "${p.updated}": ${p.file}`);
+  const warnings = words.parseErrors.map(({file, error}) => `${file}: ${error}`);
+  for (const records of [intent, work, procedures]) warnings.push(...recordProblems(records));
+  const cutOff = now.epochMs + CLOCK_GRACE_MS;
+  const checkTime = (stamp, subject) => {
+    if (!stamp) return null;
+    const time = parseTimestamp(stamp, now.offsetMs, cfg.timezone);
+    if (!time) warnings.push(`invalid timestamp "${stamp}": ${subject}`);
+    else if ((time.hasTime ? time.epochMs : time.epochMs - 86399000) > cutOff) {
+      warnings.push(`future timestamp "${stamp}": ${subject}`);
     }
-    for (const cite of p.words) if (!words.byCite.has(cite)) errors.push(`procedure broken words citation "${cite}": ${p.file}`);
-
-    const missingRefs = extractProcedureRefs(p.body).filter(refPath => !existsSync(join(root, refPath)));
-    if (missingRefs.length) missingRefProcs.push({id: p.id, missingRefs});
-  }
-  if (missingRefProcs.length > 0 && missingRefProcs.length <= 10) {
-    for (const mp of missingRefProcs) {
-      warnings.push(`procedure ${mp.id} names missing file/tool: ${mp.missingRefs.join(', ')}`);
+    return time;
+  };
+  const checkCites = (record) => {
+    for (const cite of record.words) {
+      if (!words.byCite.has(cite)) warnings.push(`broken words citation "${cite}": ${record.file}`);
     }
-  } else if (missingRefProcs.length > 10) {
-    const sample = missingRefProcs.slice(0, 10).map(mp => `${mp.id} (${mp.missingRefs[0]})`).join(', ');
-    warnings.push(`${missingRefProcs.length} procedure(s) name file(s)/tool(s) not present on disk (first 10: ${sample})`);
+  };
+  const checkSequence = (times, file, allowApproximate = false) => {
+    let previous;
+    for (const stamp of times) {
+      const approximate = allowApproximate && /^(\d{4}-\d{2}-\d{2}) (?:~\d{2}:\d{2}|~?\d{2}:\dx)(?: [A-Za-z0-9/_+-]+)?$/.exec(stamp);
+      const time = checkTime(approximate ? approximate[1] : stamp, file);
+      if (!time?.hasTime) continue;
+      if (previous && previous.epochMs - time.epochMs > CLOCK_GRACE_MS) {
+        warnings.push(`timestamps out of order at "${stamp}": ${file}`);
+      }
+      previous = time;
+    }
+  };
+  for (const day of words.byDay.values()) {
+    checkTime(day.date, day.file);
+    const ids = new Set();
+    const quotes = new Map();
+    for (const item of day.entries) {
+      if (ids.has(item.id)) warnings.push(`duplicate words id: ${item.cite}`);
+      ids.add(item.id);
+      if (!item.quote) warnings.push(`empty quote: ${item.cite}`);
+      const key = quoteKey(item.quote, item.context);
+      if (quotes.has(key)) warnings.push(`duplicate quote: ${item.cite} also at ${quotes.get(key)}`);
+      else quotes.set(key, item.cite);
+    }
+    checkSequence(day.entries.map(item => item.time), day.file, true);
   }
 
-  if (hooks?.extraCheck) {
-    const extra = hooks.extraCheck(root, cfg, {words, intent, work, procedures, flags, now});
-    if (extra?.errors) errors.push(...extra.errors);
-    if (extra?.warnings) warnings.push(...extra.warnings);
+  for (const record of [...intent.items, ...work.items, ...procedures.items]) {
+    if (!record.title) warnings.push(`missing title: ${record.file}`);
+    if (record.id !== record.expectedId) warnings.push(`id "${record.id}" mismatches path "${record.expectedId}": ${record.file}`);
+    checkTime(record.updated, record.file);
+    if (record.words) checkCites(record);
   }
+  const claims = new Map();
+  const missingCites = [];
+  for (const record of intent.items) {
+    checkTime(record.since, record.file);
+    if (record.owner_decision === 'true' && isLiveIntent(record) && !record.words.length) {
+      missingCites.push(record.id);
+    }
+    for (const target of record.supersedes) {
+      const old = intent.byId.get(target);
+      if (!old) warnings.push(`broken supersedes "${target}": ${record.file}`);
+      else if (old.superseded_by !== record.id) warnings.push(`supersession disagrees with "${target}": ${record.file}`);
+      if (claims.has(target)) warnings.push(`multiple successors for ${target}: ${claims.get(target)}, ${record.id}`);
+      claims.set(target, record.id);
+    }
+    const seen = new Set();
+    let cursor = record;
+    while (cursor?.superseded_by) {
+      if (seen.has(cursor.id)) { warnings.push(`supersession cycle: ${record.id}`); break; }
+      seen.add(cursor.id);
+      const successor = intent.byId.get(cursor.superseded_by);
+      if (!successor) warnings.push(`broken superseded_by "${cursor.superseded_by}": ${cursor.file}`);
+      cursor = successor;
+    }
+  }
+  if (missingCites.length) warnings.push(`${missingCites.length} live owner intent entries have no citation (first 10: ${missingCites.slice(0, 10).join(', ')})`);
+  const silent = [];
+  for (const item of work.items) {
+    const log = item.body.split(/^## Log\b/m)[1] || '';
+    checkSequence([...log.matchAll(/^- (\d{4}-\d{2}-\d{2}[^\n]*?): /gm)].map(match => match[1]), item.file);
+    if (item.status !== 'running' || !isLiveWork(item, cfg)) continue;
+    const time = parseTimestamp(item.updated, now.offsetMs, cfg.timezone);
+    if (!item.updated || (time && now.epochMs - time.epochMs > 86400000)) silent.push(item.id);
+  }
+  if (silent.length) warnings.push(`${silent.length} running item(s) silent for over 24h (first 10: ${silent.slice(0, 10).join(', ')})`);
+  const extra = hooks?.extraCheck?.(root, cfg, {words, intent, work, procedures, flags, now});
+  warnings.push(...(extra?.errors || []), ...(extra?.warnings || []));
 
-  const elapsedMs = Date.now() - t0;
-  console.log(`recollector check: ${words.allEntries.length} words (${words.byDay.size} days), ${intent.items.length} intent, ${work.items.length} work items, ${procedures.items.length} procedures — ${errors.length} error(s), ${warnings.length} warning(s) (${elapsedMs} ms)`);
-  if (inferredCount) console.log(`  INFO: ${inferredCount} migrated record(s) marked status_inferred: true awaiting confirmation`);
-  for (const err of errors) console.log(`  ERROR: ${err}`);
-  for (const warn of warnings) console.log(`  WARN:  ${warn}`);
-
-  if (errors.length > 0 || (strict && warnings.length > 0)) process.exit(1);
+  console.log(`recollector check: ${words.allEntries.length} words, ${intent.items.length} intent, ${work.items.length} work items, ${procedures.items.length} procedures — ${warnings.length} warning(s) (${Date.now() - started} ms)`);
+  for (const warning of warnings) console.log(`  WARN: ${warning}`);
 }
 
 // ── Command: render ──────────────────────────────────────────────────────────
@@ -1657,7 +1497,7 @@ function renderIntentEntry(d) {
 
 function renderIntentView(intentItems, viewCfg) {
   const canonicalSections = viewCfg.sections || [];
-  const live = intentItems.filter(d => d.status === 'live' && d.view === viewCfg.id);
+  const live = intentItems.filter(d => isLiveIntent(d) && d.view === viewCfg.id);
   const bySection = new Map();
   for (const d of live) {
     const sec = d.section || canonicalSections[0] || d.area || 'General';
@@ -1792,14 +1632,16 @@ function renderWorkView(workItems, viewCfg, hooks) {
 }
 
 export function renderAllViews(root, cfg, hooks) {
-  const {items: intent} = loadIntent(root, cfg);
-  const {items: work} = loadWork(root, cfg);
-  const {items: procedures} = loadProcedures(root, cfg);
+  const intent = loadIntent(root, cfg);
+  const work = loadWork(root, cfg);
+  const procedures = loadProcedures(root, cfg);
+  const problems = [intent, work, procedures].flatMap(recordProblems);
+  if (problems.length) fail(`Cannot render until record problems are resolved. ${problems[0]}`);
   const out = {};
   for (const viewCfg of cfg.views) {
-    if (viewCfg.type === 'intent') out[viewCfg.path] = renderIntentView(intent, viewCfg);
-    else if (viewCfg.type === 'work') out[viewCfg.path] = renderWorkView(work, viewCfg, hooks);
-    else if (viewCfg.type === 'procedures') out[viewCfg.path] = renderProceduresView(procedures, viewCfg);
+    if (viewCfg.type === 'intent') out[viewCfg.path] = renderIntentView(intent.items, viewCfg);
+    else if (viewCfg.type === 'work') out[viewCfg.path] = renderWorkView(work.items, viewCfg, hooks);
+    else if (viewCfg.type === 'procedures') out[viewCfg.path] = renderProceduresView(procedures.items, viewCfg);
   }
   return out;
 }
@@ -1810,80 +1652,166 @@ function cmdRender(root, cfg, flags, hooks) {
   let stale = 0;
   for (const [rel, content] of Object.entries(views)) {
     const abs = join(root, rel);
-    const prev = existsSync(abs) ? readFileSync(abs, 'utf8') : '';
+    const prev = existsSync(abs) ? readFileSync(abs, 'utf8').replace(/\r\n/g, '\n') : '';
     if (checkOnly) {
       if (prev !== content) { console.error(`STALE: ${rel} differs from rendered records`); stale++; }
       else console.log(`ok: ${rel} (${Buffer.byteLength(content)} B)`);
     } else {
-      mkdirSync(dirname(abs), {recursive: true});
-      writeFileSync(abs, content);
+      if (prev !== content) writeFileAtomic(abs, content);
       console.log(`rendered ${rel} (${Buffer.byteLength(content)} B)`);
     }
   }
-  if (checkOnly && stale > 0) process.exit(1);
+  if (checkOnly && stale > 0) process.exitCode = 1;
+  return Object.keys(views);
+}
+
+function cmdSync(root, cfg, flags, hooks) {
+  const git = (...args) => execFileSync('git', ['-C', root, ...args], {
+    encoding: 'utf8', stdio: ['ignore', 'pipe', 'pipe'], maxBuffer: 32 * 1024 * 1024,
+  });
+  const probe = (status, ...args) => {
+    try { return git(...args).trim(); }
+    catch (err) { if (err.status === status) return null; throw err; }
+  };
+  const branch = probe(1, 'symbolic-ref', '--quiet', '--short', 'HEAD');
+  if (!branch) fail('Check out a Git branch before syncing.');
+  if (probe(1, 'rev-parse', '--verify', '--quiet', 'MERGE_HEAD')) fail('Finish the Git merge before syncing.');
+  const remote = optionText(flags.remote) || probe(1, 'config', '--get', `branch.${branch}.remote`) || 'origin';
+  const target = optionText(flags.branch) || probe(1, 'config', '--get', `branch.${branch}.merge`) || branch;
+  const ref = target.startsWith('refs/heads/') ? target : `refs/heads/${target}`;
+  git('check-ref-format', ref);
+  const prefix = git('rev-parse', '--show-prefix').trimEnd();
+  const withoutLock = ':(exclude,glob)**/.recollector-lock/**';
+  const literal = path => `:(literal)${path}`;
+
+  function fetchTip() {
+    if (!git('ls-remote', '--heads', '--', remote, ref).trim()) return null;
+    git('fetch', '--no-tags', '--no-recurse-submodules', '--', remote, ref);
+    return git('rev-parse', 'FETCH_HEAD').trim();
+  }
+
+  let tip = fetchTip();
+  const views = cmdRender(root, cfg, {}, hooks);
+  const paths = [cfg.recordsDir, 'records/config.json', ...views].filter(path =>
+    existsSync(join(root, path)) || git('ls-files', '--', literal(path)).trim()).map(literal);
+  if (paths.length) {
+    git('add', '-A', '--', ...paths, withoutLock);
+    if (probe(1, 'diff', '--cached', '--quiet', '--', ...paths, withoutLock) === null) {
+      git('commit', '--only', '-m', 'Update Recollector records', '--', ...paths, withoutLock);
+    }
+  }
+
+  for (let attempt = 0; attempt < 8; attempt++) {
+    if (tip && probe(1, 'merge-base', '--is-ancestor', tip, 'HEAD') === null) {
+      const localViews = new Set(cfg.views.map(view => prefix + view.path));
+      try { git('merge', '--no-ff', '--no-commit', '--no-edit', tip); }
+      catch (err) {
+        if (!probe(1, 'rev-parse', '--verify', '--quiet', 'MERGE_HEAD')) throw err;
+      }
+      const conflicts = git('diff', '--name-only', '--diff-filter=U', '-z').split('\0').filter(Boolean);
+      const viewConflicts = conflicts.filter(path => localViews.has(path));
+      if (viewConflicts.length) {
+        git('restore', '--source=HEAD', '--staged', '--worktree', '--', ...viewConflicts.map(path => `:(top,literal)${path}`));
+      }
+      const sourceConflicts = conflicts.filter(path => !localViews.has(path));
+      if (sourceConflicts.length) fail(`Resolve Git conflicts at ${sourceConflicts.join(', ')} and finish the merge. Then run sync again.`);
+
+      try {
+        cfg = loadConfig(root);
+        const mergedViews = cmdRender(root, cfg, {}, hooks);
+        if (mergedViews.length) git('add', '-A', '--', ...mergedViews.map(literal));
+        git('commit', '-m', 'Merge Recollector records');
+      } catch (err) {
+        git('merge', '--abort');
+        throw err;
+      }
+    }
+    try {
+      git('push', '--', remote, `HEAD:${ref}`);
+      console.log(`synced ${remote}/${ref.slice('refs/heads/'.length)}`);
+      return;
+    } catch (err) {
+      const latest = fetchTip();
+      if (latest === tip) throw err;
+      tip = latest;
+    }
+  }
+  fail('The remote kept changing. Run sync again to push the local commits.');
 }
 
 // ── Usage and entrypoint ─────────────────────────────────────────────────────
 
-function usage(cfg) {
-  console.log(`recollector — minimal intent, open-work, and procedures record tool for any agent (Node 22, zero dependencies)
+function usage(command) {
+  const word = 'word [--tags a,b] [--context TEXT] <quote>';
+  if (command === 'word') {
+    console.log(`recollector ${word}\n\nKeep the exact words you need and use ... where you cut text. Use -- before a quote that starts with a flag.`);
+    return;
+  }
+  console.log(`recollector — plain Markdown records in Git
 
-Usage:
-  recollector init [--mail]
-  recollector brief [--all] [--limit N] [--full] <words...>
-  recollector now [--days N] [--full]
-  recollector word [--tags a,b] [--context "..."] <verbatim text...>
-  recollector intent --area <area> --title "..." [--name slug] [--words cite,...] [--supersedes id,...] [--kind intent|declined|principle] [--tags a,b] [--body "..."]
-  recollector intent --expire <area/name> [--reason "..."]
-  recollector item open --title "..." --area <area> --holder "..." [--status ...] [--where "..."] [--next "..."] [--done-when "..."]
-  recollector item move|update|done|close|decline <id> [--status ...] [--holder "..."] [--where "..."] [--next "..."] [--done-when "..."] [--note "..."] [--outcome "..."]
-  recollector procedure --title "..." --when "..." [--name slug] [--words cite,...] [--tags a,b] [--body "..."] [--update]
-  recollector procedure update <id> [--title "..."] [--when "..."] [--words cite,...] [--tags a,b] [--body "..."] [--note "..."]
-  recollector check [--strict]
-  recollector render [--check]
-  recollector mail <send|list|read|done|clean|check|restore> ...    (optional add-on; enable with recollector init --mail)
+  init [--config] [--mail]
+  ${word}
+  intent --title TEXT [--words CITES] [--supersedes IDS] [--body TEXT]
+  intent --expire <id> [--reason TEXT]
+  item open <title> [--status TEXT] [--holder TEXT]
+  item update|done|decline <id> [--note TEXT] [--outcome TEXT]
+  procedure --title TEXT --body TEXT [--when TEXT]
+  procedure update <id> [--title TEXT] [--body TEXT]
+  brief [--all] [--limit N] [--full] <words...>
+  now [--days N] [--full]
+  check
+  render [--check]
+  sync [--remote NAME] [--branch NAME]
+  mail <send|list|read|done|clean|check|restore>
 
-Config: ${cfg.configPath || '(built-in defaults)'}
-Areas: ${cfg.areas.join(', ')}
-Statuses: ${cfg.statuses.join(', ')}`);
+Use --root PATH to select the project directory. Use --body - to read Markdown from stdin.`);
 }
 
 export async function main(argv = process.argv.slice(2), opts = {}) {
   const {flags, pos} = parseCli(argv);
-  const defaultRoot = opts.root || process.cwd();
-  const root = flags.root
-    ? resolve(String(flags.root))
-    : (process.env.RECOLLECTOR_ROOT ? resolve(process.env.RECOLLECTOR_ROOT) : resolve(defaultRoot));
+  const root = resolve(posix(flags.root || process.env.RECOLLECTOR_ROOT || opts.root || process.cwd()));
   const hooks = opts.hooks || null;
-  const cmd = pos[0];
-  if (cmd === 'init') { cmdInit(root, flags); return; }
-
-  const cfg = loadConfig(root);
-  if (!cmd || cmd === 'help' || flags.help) { usage(cfg); return; }
-  const rest = pos.slice(1);
-
-  switch (cmd) {
-    case 'brief': return cmdBrief(root, cfg, flags, rest, hooks);
-    case 'now': return await cmdNow(root, cfg, flags);
-    case 'word': return cmdWord(root, cfg, flags, rest);
-    case 'intent': return cmdIntent(root, cfg, flags, hooks);
-    case 'item': return cmdItem(root, cfg, flags, rest);
-    case 'procedure': return cmdProcedure(root, cfg, flags, rest);
-    case 'check': return cmdCheck(root, cfg, flags, hooks);
-    case 'render': return cmdRender(root, cfg, flags, hooks);
-    case 'mail': {
-      if (!cfg.mail || cfg.mail.enabled !== true) {
-        fail('mail add-on is not enabled in records/config.json (enable with: recollector init --mail)');
+  const [command, ...rest] = pos;
+  if (!command || command === 'help' || flags.help) {
+    usage(command === 'help' ? rest[0] : command);
+    return;
+  }
+  try {
+    const config = () => loadConfig(root);
+    const locked = fn => withRecordsLock(root, () => fn(config()));
+    switch (command) {
+      case 'init': return locked(cfg => cmdInit(root, cfg, flags));
+      case 'brief': return cmdBrief(root, config(), flags, rest, hooks);
+      case 'now': return await cmdNow(root, config(), flags);
+      case 'word': return locked(cfg => cmdWord(root, cfg, flags, rest));
+      case 'intent': return locked(cfg => cmdIntent(root, cfg, flags, hooks));
+      case 'item': return locked(cfg => cmdItem(root, cfg, flags, rest));
+      case 'procedure': return locked(cfg => cmdProcedure(root, cfg, flags, rest));
+      case 'check': return cmdCheck(root, config(), flags, hooks);
+      case 'render': return flags.check ? cmdRender(root, config(), flags, hooks) : locked(cfg => cmdRender(root, cfg, flags, hooks));
+      case 'sync': return locked(cfg => cmdSync(root, cfg, flags, hooks));
+      case 'mail': {
+        const {mail} = config();
+        if (!mail?.enabled) fail('Enable mail with recollector init --mail.');
+        const {runMail} = await import('./mail.mjs');
+        return runMail(root, mail, argv.slice(argv.indexOf('mail') + 1));
       }
-      const mailIdx = argv.indexOf('mail');
-      const rawMailArgs = mailIdx >= 0 ? argv.slice(mailIdx + 1) : rest;
-      const {runMail} = await import('./mail.mjs');
-      return runMail(root, cfg.mail, rawMailArgs);
+      default: fail(`unknown command "${command}" (run with --help)`);
     }
-    default: fail(`unknown command "${cmd}" (run with --help)`);
+  } catch (err) {
+    const message = err.stderr?.trim() || err.message;
+    if (command === 'check') console.log(`  WARN: ${message}`);
+    else {
+      console.error(`recollector: ${message}`);
+      process.exitCode = 1;
+    }
   }
 }
 
-if (process.argv[1] && resolve(process.argv[1]) === fileURLToPath(import.meta.url)) {
-  await main();
+function isDirectEntry() {
+  if (!process.argv[1]) return false;
+  try { return realpathSync(process.argv[1]) === realpathSync(fileURLToPath(import.meta.url)); }
+  catch { return false; }
 }
+
+if (isDirectEntry()) await main();

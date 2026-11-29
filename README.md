@@ -1,104 +1,84 @@
-# recollector
+# Recollector
 
-A trio of big docs read in pieces, plus one short hand-off doc read whole at every start and after every compaction, and an optional team mail system — all plain Markdown files in Git, for any agent (not only coding):
+Keep project decisions, work, and how-tos in plain Markdown files in Git. Read the handoff when you start. Search the records before you act.
 
-1. **`docs/intent.md`** (`records/words/` + `records/intent/`) — The person's own words, only what is needed and abridged with … where cut, plus small agent notes on what each settles (including standing principles with `kind: principle`).
-2. **`docs/open-work.md`** (`records/work/`) — Live tasks, who holds each, where it stands, what is next, and when it closes.
-3. **`docs/procedures.md`** (`records/procedures/`) — How-to recipes followed before an action. Fix mistakes by updating the procedure, not by adding a separate lessons log.
-4. **`HANDOFF.md`** (outside the tool) — One short page (who is who, where things are, the three things that matter now, how to start) read whole at every start and after every compaction. The tool never parses, ranks, or renders it.
+## Get started
 
-Optional: team mail (`mail.mjs`) on its own orphan Git branch so different assistants can message each other with no working-tree conflicts, plus optional append-only logs configured in `records/config.json`.
+Use Node 22 or later. Run these commands from your project directory.
 
-Everything ships with sensible defaults and bends to your workflow in `records/config.json` (areas, statuses, view paths, append-only logs, mail folder, and wipe-alarm thresholds).
-
-## Two-minute start
-
-Tell your agent: "set up recollector here" — or run:
-
-```bash
+```sh
 npx recollector init
+npx recollector word "keep the free tier unlimited ... charge for team sync"
+npx recollector intent --title "Keep the free tier unlimited"
+npx recollector item open "Launch team sync"
+npx recollector procedure --title "Send the newsletter" --body - <<'STEPS'
+1. Check the links.
+2. Send the draft to the editor.
+STEPS
+npx recollector render
+npx recollector brief send newsletter
 ```
 
-That creates `records/` (`words/`, `intent/`, `work/`, `procedures/`), writes `records/config.json` with one `general` area and your system timezone, creates a short `HANDOFF.md` template if missing, and appends a `## Records` section to `AGENTS.md` telling every agent to read `HANDOFF.md` whole at every start and after every compaction (idempotent, never touching existing text). Pass `--mail` to enable team mail and add the optional wipe-guard workflow (`.github/workflows/recollector-mail-guard.yml`).
+Use `...` to mark omitted text in a quote. Keep the original wording and the reason for the decision. `word` prints a citation you can pass to `intent --words` or `procedure --words`. Use `word --` before a quote that begins with a flag.
 
-Then record words, intent, procedures, and work, render the three docs, and query:
+`init` creates the record folders, a `HANDOFF.md` template, and a Records section in `AGENTS.md`. Use `init --config` to write optional settings or `init --mail` to enable Git mail.
 
-```bash
-recollector word --tags pricing "keep the free tier unlimited, charge for team sync"
-recollector intent --area general --kind principle --title "Free tier stays unlimited" --words 2026-11-28#w-20261128-01 --tags pricing
-recollector procedure --title "Publish a newsletter" --when "publishing, sending a weekly issue" --body "1. Check links. 2. Send draft to owner."
-recollector item open --area general --title "Launch team sync" --holder "lead" --next "confirm pricing page" --done-when "live"
-recollector render
-recollector now
-recollector brief publish newsletter
-recollector check
+## Read and update the records
+
+| Command | What it does |
+| --- | --- |
+| `brief <words...>` | Searches every kind of live record, recorded quotes, and configured logs. Ranks text matches, then newest first. A procedure matching every search term comes first. The first matching procedure shows all its steps. Use `--all` for history or `--full` for every matching body. |
+| `now` | Shows principles, open work, recent quotes, and any enabled mail alerts. Use `--full` for more detail. |
+| `intent --title TEXT` | Records a decision. Add citations with `--words`, replace earlier intent with `--supersedes`, or edit an existing entry with `--update --name ID`. Use `--area` to select an area. |
+| `item open <title>` | Creates a work item with status `open`. Use any status, area, or holder. Add `--where`, `--next`, or `--done-when` as you need them. |
+| `item update <id>` | Changes the named fields and appends a log entry. `item done` and `item decline` can include `--outcome`. |
+| `procedure --title TEXT --body TEXT` | Records a how-to. Add `--when` for the words you use to find it. `procedure update <id>` changes the fields you give it. |
+| `check` | Prints warnings about record problems and missing references. |
+| `render` | Regenerates the views from the records. Use `--check` to see if a view needs updating. |
+| `sync` | Fetches the branch, merges records, regenerates views, and pushes. |
+
+The tool supplies IDs and timestamps. Pass `--tags` or `--context` where useful. Use `--body -` to read Markdown from standard input.
+
+## Work with another writer
+
+Make changes under `records/`, then run `npx recollector sync`. It uses your branch's upstream or `origin` and the current branch name. Set `--remote` or `--branch` to choose a target. Sync commits record files and their views. It regenerates the views from the merged records, including when Git reports a conflict in a view. If both writers change the same source and Git cannot merge it, resolve the source conflict in Git and run `sync` again.
+
+## Edit the files directly
+
+| File | What belongs there |
+| --- | --- |
+| `HANDOFF.md` | How to start, who is doing what, and the immediate priorities. |
+| `records/words/YYYY-MM-DD.md` | Daily quotes. Use `date` in the header. Each `## <id>` entry contains `time`, optional `tags` and `context`, and the text as a Markdown block quote. |
+| `records/intent/<area>/<name>.md` | A decision, principle, or decline. Use `title`, with optional `kind`, `status`, `words`, `supersedes`, `tags`, and Markdown notes. |
+| `records/work/<name>.md` | A work item. Use `title`, with optional `status`, `holder`, `where`, `next`, `done_when`, and a dated `## Log`. |
+| `records/procedures/<name>.md` | A `title` and Markdown steps. Add `when`, `words`, or `tags` as needed. |
+| `docs/intent.md`, `docs/open-work.md`, `docs/procedures.md` | Generated views. Edit their source records. |
+
+Put metadata in single-line `key: value` fields between `---` lines. Use commas in list fields. If you use the CLI, copy its citations and timestamps into any related records.
+
+## Optional settings
+
+Use `records/config.json` to set an IANA `timezone`, a display `tzLabel`, a different `recordsDir`, or a `handoff` file other than `HANDOFF.md`. `recollector now` prints the handoff first, so one command after a restart or a compaction gives the state and the live list. `areas` and `statuses` can list project terms. To change the displayed views, set `views` entries with `id`, `type` (`intent`, `work`, or `procedures`), `path`, `title`, and optional `intro` and `sections`.
+
+To include a log in `brief`, add an entry to `logs`. Use `path`, `label`, and `tag`. Set `format` to `numbered` for a numbered Markdown log, or omit it for tab-separated rows. `latestOnly` keeps the newest row for each first-column key. `archiveOnly` shows a log with `brief --all`.
+
+## Optional Git mail
+
+Run `git init` if the project is new, then run `npx recollector init --mail`. Mail lives on a separate branch named `mail` by default. In `records/config.json`, `mail` can set `branch`, `remote`, `folder`, `alarmFraction`, and `alarmMaxFiles`.
+
+```sh
+npx recollector mail send editor "Draft ready" --from writer --body "The draft is ready."
+npx recollector mail list editor
 ```
 
-Every timestamp comes from the system clock. Manual or future timestamps are refused.
+Copy the message path from the list into `mail read` or `mail done`. With file-only access, write messages under `mail/<recipient>/` and move read messages to that inbox's `done/` folder.
 
-## Plain-file protocol (no CLI required)
+`mail clean` records bulk cleanup in `mail/CLEANUPS.md`. A bulk deletion without a cleanup entry triggers `mail check` and the optional guard workflow. Use `mail restore <commit>` to restore the files from the named deletion.
 
-Assistants with only file access (such as a GitHub connector with no shell) use the exact same files directly. The CLI is a convenience over plain files, never required:
+## Test
 
-```
-HANDOFF.md                        # Short hand-off read whole at every start and after every compaction
-docs/intent.md                    # Generated from records/intent/
-docs/open-work.md                 # Generated from records/work/
-docs/procedures.md                # Generated from records/procedures/
-records/
-  config.json                     # Project settings (areas, statuses, views, logs, optional mail)
-  words/<YYYY-MM-DD>.md           # The person's quotes by date, abridged with … (append-only)
-  intent/<area>/<name>.md         # One intent entry, decline, or principle per file
-  work/<name>.md                  # One work item per file with a dated ## Log
-  procedures/<name>.md            # One action recipe per file
-```
-
-Every record uses single-line `key: value` front matter between `---` lines and comma-separated lists (no YAML parser needed):
-
-- **Words** (`records/words/<YYYY-MM-DD>.md`): front matter `date`, then `## <id>`, `time:`, `tags:`, and `> quote`.
-- **Intent** (`records/intent/<area>/<name>.md`): `title`, `kind` (`intent`, `declined`, or `principle`), `status` (`live`, `superseded`, or `expired`), `since`, `words`, `supersedes`, `superseded_by`, `tags` (`id`, `area`, `kind`, and `status` default from the file path when omitted).
-- **Work** (`records/work/<name>.md`): `title`, `status` (`running`, `waiting on the owner`, `blocked`, `queued`, `done`, `declined`, `parked`), `holder`, `where`, `next`, `done_when`, `updated`, `tags`, plus a `## Log` section.
-- **Procedures** (`records/procedures/<name>.md`): `title`, `when`, `updated`, `words`, `tags`, followed by the steps in Markdown.
-
-### Plain-file mail protocol (`mail` branch)
-
-- Messages live on an orphan Git branch (`mail` by default), separated from work branches.
-- One inbox folder per agent: `mail/<recipient>/<YYYYMMDDTHHMMSSZ>-<from>-<topic>.md` (any plain `.md` file in `mail/<recipient>/` is read).
-- To mark a message done, move it to `mail/<recipient>/done/<filename>`.
-- To clean up old mail intentionally, delete the files and append one line to `mail/CLEANUPS.md` in the same commit (`- <UTC> | who: <name> | removed: <N> | why: <reason>`).
-- If an unrecorded bulk deletion happens without a `CLEANUPS.md` line, the alarm flags it and the optional guard workflow writes `mail/<recipient>/ALERT.md` into every inbox so every agent sees it on its next read.
-
-## Commands
-
-- **`recollector init [--mail]`** — Creates `records/`, `records/config.json`, `HANDOFF.md` (if missing), and the `## Records` section in `AGENTS.md`. With `--mail`, enables the mail add-on and writes `.github/workflows/recollector-mail-guard.yml`.
-- **`recollector brief [--all] [--limit N] [--full] <words...>`** — Ranked lookup across procedures, live intent (including principles and declines), open work, the person's words, and any configured append-only logs. Action queries rank matching procedures first, then intent, then open work. Caps at 25 lines by default (`--all` includes history).
-- **`recollector now [--days N] [--full]`** — One-screen restart view showing any active mail wipe alert first, then standing principles, items waiting on the owner, blocked items, running items grouped by holder, and the last two days of owner words.
-- **`recollector word` / `intent` / `item` / `procedure`** — Record the person's words, abridged to what is needed (`word`), create, supersede, or expire intent and principles (`intent`), open, move, or close tasks (`item`), and add or update procedures (`procedure`).
-- **`recollector check [--strict]`** — Validates front matter, dates, citations, and links, rejects active work items without a holder, warns on running items silent over 24 hours, warns on live intent lacking words, and flags procedures naming a file or tool that no longer exists.
-- **`recollector render [--check]`** — Generates `docs/intent.md`, `docs/open-work.md`, and `docs/procedures.md` from `records/`, each with a top banner stating it is generated.
-
-## Optional mail add-on (`mail.mjs`)
-
-Core never loads `mail.mjs` unless `records/config.json` enables `mail.enabled: true`. All CLI mail commands use Git plumbing with a temporary index, touching no working tree:
-
-```bash
-recollector mail send reviewer notes.md "draft review"
-recollector mail list reviewer --since 20261128T000000Z
-recollector mail read mail/reviewer/20261128T061500Z-lead-draft-review.md
-recollector mail done mail/reviewer/20261128T061500Z-lead-draft-review.md
-recollector mail clean --done --older-than 14 --why "weekly archive cleanup"
-recollector mail check
-recollector mail restore <commit-sha>
-```
-
-Any commit removing more than the configured threshold of mail files (default: a quarter of the files or 20 files, whichever is smaller) without a `mail/CLEANUPS.md` line in the same commit raises an `ALERT` in `recollector now`, `recollector mail list`, and `recollector mail check` (exit code 2). Pass `--write-alerts` to `mail check` to drop `ALERT.md` into every inbox. `recollector mail restore <commit>` puts the exact files back in one commit, clears `ALERT.md`, and logs the restore in `mail/CLEANUPS.md`.
-
-## Testing
-
-```bash
+```sh
 node --test recollector.test.mjs
 ```
 
-## License
-
-MIT
+MIT license.

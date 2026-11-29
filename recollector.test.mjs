@@ -1,29 +1,26 @@
 import {describe, it, beforeEach, afterEach} from 'node:test';
 import assert from 'node:assert/strict';
-import {execFileSync} from 'node:child_process';
-import {existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync} from 'node:fs';
+import {execFile, execFileSync, spawnSync} from 'node:child_process';
+import {existsSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, rmSync, symlinkSync, writeFileSync} from 'node:fs';
 import {tmpdir} from 'node:os';
 import {dirname, join, resolve} from 'node:path';
 import {fileURLToPath} from 'node:url';
+import {promisify} from 'node:util';
+import {parseFrontMatter, parseTimestamp} from './recollector.mjs';
 
 const RECOLLECTOR = resolve(dirname(fileURLToPath(import.meta.url)), 'recollector.mjs');
 
-function runCmd(root, args, expectFail = false, extraEnv = {}) {
-  try {
-    const stdout = execFileSync(process.execPath, [RECOLLECTOR, '--root', root, ...args], {
-      encoding: 'utf8',
-      env: {...process.env, ...extraEnv},
-      stdio: ['pipe', 'pipe', 'pipe'],
-    });
-    if (expectFail) assert.fail(`Expected failure for: recollector ${args.join(' ')}\nstdout: ${stdout}`);
-    return {status: 0, stdout, stderr: ''};
-  } catch (err) {
-    if (!expectFail) {
-      assert.fail(`Unexpected failure (code ${err.status}) for: recollector ${args.join(' ')}\nstdout: ${err.stdout}\nstderr: ${err.stderr}`);
-    }
-    return {status: err.status, stdout: String(err.stdout || ''), stderr: String(err.stderr || '')};
-  }
+function runCmd(root, args, expectFail = false, extraEnv = {}, input = '') {
+  const result = spawnSync(process.execPath, [RECOLLECTOR, '--root', root, ...args], {
+    encoding: 'utf8', env: {...process.env, ...extraEnv}, input,
+  });
+  if (result.error) throw result.error;
+  assert.equal(result.status !== 0, expectFail, `${args.join(' ')}\n${result.stdout}${result.stderr}`);
+  return result;
 }
+
+const runAsync = promisify(execFile);
+const agent = (root, args) => runAsync(process.execPath, [RECOLLECTOR, '--root', root, ...args]);
 
 function git(cwd, args, opts = {}) {
   return execFileSync('git', args, {cwd, encoding: 'utf8', stdio: ['pipe', 'pipe', 'pipe'], ...opts});
@@ -40,12 +37,14 @@ describe('recollector standalone CLI', () => {
     rmSync(root, {recursive: true, force: true});
   });
 
-  it('initializes records/config.json, HANDOFF.md, optional guard workflow, and idempotent AGENTS.md', () => {
+  it('initializes a handoff and agent guide, with config and mail only on request', () => {
     writeFileSync(join(root, 'AGENTS.md'), '# Workspace rules\n\nKeep notes clear.\n');
 
     runCmd(root, ['init']);
+    assert.ok(!existsSync(join(root, 'records', 'config.json')));
+    assert.ok(!existsSync(join(root, '.github', 'workflows', 'recollector-mail-guard.yml')));
+    runCmd(root, ['init', '--config']);
     const cfg = JSON.parse(readFileSync(join(root, 'records', 'config.json'), 'utf8'));
-    assert.deepEqual(cfg.areas, ['general']);
     assert.ok(typeof cfg.timezone === 'string' && cfg.timezone.length > 0);
     assert.equal(cfg.mail, undefined);
     assert.ok(existsSync(join(root, 'records', 'intent', 'general')));
@@ -76,15 +75,12 @@ describe('recollector standalone CLI', () => {
     assert.match(runCmd(root, ['brief', 'xyzzy-handoff-only']).stdout, /0 live matches/);
 
     // Mail refuses until enabled
-    assert.match(runCmd(root, ['mail', 'list', 'lead'], true).stderr, /not enabled/);
+    assert.match(runCmd(root, ['mail', 'list', 'lead'], true).stderr, /Enable mail/);
 
     // Enabling --mail updates config, writes mail guard workflow, and updates AGENTS.md without disturbing other text
     runCmd(root, ['init', '--mail']);
     const cfgMail = JSON.parse(readFileSync(join(root, 'records', 'config.json'), 'utf8'));
     assert.equal(cfgMail.mail.enabled, true);
-    assert.equal(cfgMail.mail.branch, 'mail');
-    assert.equal(cfgMail.mail.alarmFraction, 0.25);
-    assert.equal(cfgMail.mail.alarmMaxFiles, 20);
     const wfPath = join(root, '.github', 'workflows', 'recollector-mail-guard.yml');
     assert.ok(existsSync(wfPath));
     assert.match(readFileSync(wfPath, 'utf8'), /mail check --write-alerts/);
@@ -115,6 +111,19 @@ describe('recollector standalone CLI', () => {
     }
   });
 
+  it('keeps abridged quotes and flag text verbatim and warns about an identical quote', () => {
+    assert.match(runCmd(root, ['word', '--help']).stdout, /use \.\.\. where you cut/);
+    const quoted = ['word', '--context', 'editorial guide', 'keep', '--verbose', 'out', '... end with --quiet'];
+    const first = runCmd(root, quoted).stdout.match(/recorded (\S+)/)[1];
+    assert.match(runCmd(root, quoted).stderr, /quote already recorded/);
+    runCmd(root, ['word', '--', '--date is an example']);
+    const [day] = first.split('#');
+    const words = readFileSync(join(root, 'records', 'words', `${day}.md`), 'utf8');
+    assert.equal(words.match(/> keep --verbose out \.\.\. end with --quiet/g).length, 2);
+    assert.match(words, /> --date is an example/);
+    assert.match(runCmd(root, ['check']).stdout, /duplicate quote/);
+  });
+
   it('creates, supersedes, and expires intent entries while validating citations and dates', () => {
     mkdirSync(join(root, 'records'), {recursive: true});
     writeFileSync(join(root, 'records', 'config.json'), JSON.stringify({areas: ['general', 'policy'], timezone: 'UTC'}));
@@ -124,9 +133,11 @@ describe('recollector standalone CLI', () => {
     const w2 = runCmd(root, ['word', '--tags', 'schedule', 'publish twice weekly on Tuesdays and Fridays']);
     const cite2 = /recorded (\S+)/.exec(w2.stdout)[1];
 
-    assert.match(runCmd(root, ['intent', '--area', 'policy', '--title', 'Bad', '--words', '2026-01-01#w-20260101-99'], true).stderr, /does not exist/);
+    assert.match(runCmd(root, ['intent', '--area', 'policy', '--title', 'New rule', '--words', '2026-01-01#w-20260101-99', '--supersedes', 'policy/missing']).stderr, /cited words entry does not exist[\s\S]*supersedes target does not exist/);
+    assert.match(runCmd(root, ['check', '--strict']).stdout, /broken words citation[\s\S]*broken supersedes/);
     assert.match(runCmd(root, ['intent', '--area', 'policy', '--title', 'Future', '--since', '2099-01-01'], true).stderr, /ahead of the clock/);
-    assert.match(runCmd(root, ['intent', '--area', 'nonexistent', '--title', 'Oops'], true).stderr, /--area must be one of/);
+    runCmd(root, ['intent', '--area', 'Editorial Policy', '--title', 'Leave space between headings']);
+    assert.match(readFileSync(join(root, 'records', 'intent', 'editorial-policy', 'leave-space-between-headings.md'), 'utf8'), /area: Editorial Policy/);
 
     runCmd(root, ['intent', '--area', 'policy', '--name', 'cadence-v1', '--title', 'Weekly Friday schedule', '--words', cite1, '--tags', 'schedule']);
     const v1Path = join(root, 'records', 'intent', 'policy', 'cadence-v1.md');
@@ -150,26 +161,29 @@ describe('recollector standalone CLI', () => {
 
   it('opens, moves, and closes work items with holder, status, and log checks', () => {
     runCmd(root, ['init']);
-    assert.match(runCmd(root, ['item', 'open', '--area', 'general', '--title', 'Prepare budget'], true).stderr, /requires a --holder/);
-    assert.match(runCmd(root, ['item', 'open', '--area', 'general', '--title', 'Prepare budget', '--holder', 'lead', '--status', 'bogus'], true).stderr, /--status must be one of/);
+    runCmd(root, ['item', 'open', 'Prepare budget']);
+    assert.match(readFileSync(join(root, 'records', 'work', 'prepare-budget.md'), 'utf8'), /status: open/);
+    runCmd(root, ['item', 'update', 'prepare-budget', '--status', 'In copyedit']);
+    assert.match(runCmd(root, ['now']).stdout, /In copyedit .*Prepare budget/);
+    runCmd(root, ['item', 'decline', 'prepare-budget']);
+    assert.match(readFileSync(join(root, 'records', 'work', 'prepare-budget.md'), 'utf8'), /status: declined/);
 
     runCmd(root, [
-      'item', 'open', '--area', 'general', '--name', 'prepare-budget',
+      'item', 'open', '--area', 'general', '--name', 'prepare-quarterly-budget', '--status', 'running',
       '--title', 'Prepare quarterly budget', '--holder', 'alice',
       '--where', 'sheet Q4', '--next', 'collect vendor quotes', '--done-when', 'owner signs off',
     ]);
-    const itemPath = join(root, 'records', 'work', 'prepare-budget.md');
+    const itemPath = join(root, 'records', 'work', 'prepare-quarterly-budget.md');
     assert.ok(existsSync(itemPath));
     assert.match(readFileSync(itemPath, 'utf8'), /status: running/);
 
-    runCmd(root, ['item', 'move', 'prepare-budget', '--status', 'waiting-owner', '--next', 'owner approves budget', '--note', 'quotes collected']);
+    runCmd(root, ['item', 'move', 'prepare-quarterly-budget', '--status', 'waiting-owner', '--next', 'owner approves budget', '--note', 'quotes collected']);
     let body = readFileSync(itemPath, 'utf8');
     assert.match(body, /status: waiting on the owner/);
     assert.match(body, /quotes collected/);
 
-    assert.match(runCmd(root, ['item', 'done', 'prepare-budget'], true).stderr, /requires --outcome/);
-
-    runCmd(root, ['item', 'done', 'prepare-budget', '--outcome', 'approved and filed']);
+    runCmd(root, ['item', 'done', 'prepare-quarterly-budget']);
+    runCmd(root, ['item', 'done', 'prepare-quarterly-budget', '--outcome', 'approved and filed']);
     assert.ok(existsSync(itemPath));
     body = readFileSync(itemPath, 'utf8');
     assert.match(body, /status: done/);
@@ -248,6 +262,7 @@ describe('recollector standalone CLI', () => {
     runCmd(root, ['item', 'done', 'd1', '--outcome', 'completed']);
 
     const nowRes = runCmd(root, ['now']);
+    assert.match(nowRes.stdout, /HANDOFF \(HANDOFF\.md, read whole\):/, 'now prints the handoff first');
     assert.ok(nowRes.stdout.trim().split('\n').length <= 40);
     const iWait = nowRes.stdout.indexOf('WAITING ON THE OWNER');
     const iBlock = nowRes.stdout.indexOf('BLOCKED');
@@ -256,7 +271,7 @@ describe('recollector standalone CLI', () => {
     assert.ok(iWait > 0 && iWait < iBlock && iBlock < iRun && iRun < iWords);
     assert.ok(nowRes.stdout.includes('publish only after final review'));
 
-    assert.match(runCmd(root, ['check']).stdout, /0 error\(s\)/);
+    assert.match(runCmd(root, ['check']).stdout, /0 warning\(s\)/);
 
     runCmd(root, ['render']);
     const intentView = readFileSync(join(root, 'docs', 'intent.md'), 'utf8');
@@ -275,11 +290,11 @@ describe('recollector standalone CLI', () => {
     writeFileSync(join(root, 'docs', 'intent.md'), intentView + '\nhand edit\n');
     runCmd(root, ['render', '--check'], true);
 
-    writeFileSync(join(root, 'records', 'work', 'broken.md'), '---\nid: broken\ntitle: No holder\narea: general\nstatus: running\n---\nbody\n');
-    assert.match(runCmd(root, ['check'], true).stdout, /active work item \(running\) has no holder/);
+    writeFileSync(join(root, 'records', 'work', 'broken.md'), '---\nid: broken\ntitle missing a colon\n---\nbody\n');
+    assert.match(runCmd(root, ['check', '--strict']).stdout, /WARN:.*malformed front matter/);
   });
 
-  it('manages procedures, ranks them first on action queries, checks missing files, and shows principles first in now', () => {
+  it('prints the whole first matching procedure, skips path warnings, and shows principles first in now', () => {
     runCmd(root, ['init']);
     mkdirSync(join(root, 'scripts'), {recursive: true});
     writeFileSync(join(root, 'scripts', 'publish.sh'), '#!/bin/sh\necho ok\n');
@@ -297,7 +312,7 @@ describe('recollector standalone CLI', () => {
     ]);
     runCmd(root, [
       'item', 'open', '--area', 'general', '--name', 'publish-v1',
-      '--title', 'Publish package v1', '--holder', 'lead', '--tags', 'publish, package, release',
+      '--title', 'Publish package v1', '--status', 'running', '--holder', 'lead', '--tags', 'publish, package, release',
       '--next', 'run publish script', '--done-when', 'live',
     ]);
     runCmd(root, [
@@ -309,7 +324,8 @@ describe('recollector standalone CLI', () => {
     ]);
 
     assert.match(runCmd(root, ['procedure', '--title', 'Bad', '--when', 'testing', '--updated', '2026-01-01'], true).stderr, /Refused/);
-    assert.match(runCmd(root, ['procedure', '--title', 'Bad', '--when', 'testing', '--words', '2026-01-01#w-20260101-99'], true).stderr, /does not exist/);
+    assert.match(runCmd(root, ['procedure', '--title', 'Check a draft', '--body', '1. Read the draft.', '--words', '2026-01-01#w-20260101-99']).stderr, /does not exist/);
+    assert.match(runCmd(root, ['procedure', '--title', 'Missing steps'], true).stderr, /--body is required/);
 
     // Action query ranks PROCEDURE first, then INTENT, then WORK
     const actionBrief = runCmd(root, ['brief', 'publish', 'package']);
@@ -319,6 +335,7 @@ describe('recollector standalone CLI', () => {
     const iWork = aLines.findIndex(l => l.startsWith('[WORK running]') && l.includes('publish-v1'));
     assert.equal(iProc, 1, `expected PROCEDURE #1 on action query:\n${actionBrief.stdout}`);
     assert.ok(iIntent > iProc && iWork > iIntent, `expected procedure -> intent -> work order:\n${actionBrief.stdout}`);
+    assert.match(actionBrief.stdout, /1\. Run .*publish\.sh[^\n]*\n  2\. Run .*missing-helper\.mjs/);
 
     const howBrief = runCmd(root, ['brief', 'how', 'to', 'publish', 'a', 'package']);
     assert.ok(howBrief.stdout.trim().split('\n')[1].startsWith('[PROCEDURE]'));
@@ -331,15 +348,231 @@ describe('recollector standalone CLI', () => {
     assert.ok(iPrin > 0 && iPrin < iWait, `expected PRINCIPLES before WAITING ON THE OWNER:\n${nowRes.stdout}`);
     assert.ok(nowRes.stdout.includes('Keep the system minimal'));
 
-    // check flags missing file/tool in procedure (and not the existing scripts/publish.sh)
-    const chkWarn = runCmd(root, ['check']);
-    assert.match(chkWarn.stdout, /procedure publish-package names missing file\/tool: scripts\/missing-helper\.mjs/);
-    assert.ok(!chkWarn.stdout.includes('scripts/publish.sh'));
-    runCmd(root, ['check', '--strict'], true);
-
-    // Fix the mistake by updating the procedure itself -> strict check passes
+    assert.doesNotMatch(runCmd(root, ['check', '--strict']).stdout, /missing-helper\.mjs|scripts\/publish\.sh/);
     runCmd(root, ['procedure', 'update', 'publish-package', '--body', '1. Run `bash scripts/publish.sh`.']);
-    assert.match(runCmd(root, ['check', '--strict']).stdout, /0 error\(s\), 0 warning\(s\)/);
+    assert.doesNotMatch(runCmd(root, ['brief', 'publish', 'package']).stdout, /missing-helper/);
+
+    runCmd(root, ['procedure', '--title', 'Start a job', '--when', 'start a job', '--body', '1. Send the job brief.']);
+    runCmd(root, ['procedure', '--title', 'Start of a session', '--when', 'start, session start', '--body', '1. Read the handoff.']);
+    const start = runCmd(root, ['brief', 'start']).stdout;
+    assert.match(start.split('\n')[1], /\[PROCEDURE\] start-of-a-session/);
+    assert.match(start, /1\. Read the handoff/);
+    assert.doesNotMatch(start, /1\. Send the job brief/);
+  });
+
+  it('preserves intent and procedure fields and body unless an edit replaces them', () => {
+    runCmd(root, ['init']);
+    const cite = runCmd(root, ['word', 'Keep the original draft.']).stdout.match(/recorded (\S+)/)[1];
+    runCmd(root, ['intent', '--title', 'Draft rules', '--words', cite, '--tags', 'drafting', '--body', '- Original draft.']);
+    runCmd(root, ['procedure', '--title', 'Read a draft', '--when', 'read draft', '--body', '-', '--words', cite], false, {}, '1. Read.\n2. Reply.\n');
+    const records = [
+      ['intent', 'draft-rules', 'intent/general', '- Original draft.', ['--tags', 'editorial']],
+      ['procedure', 'read-a-draft', 'procedures', '1. Read.\n2. Reply.', ['--when', 'review draft']],
+    ];
+    for (const [command, id, folder, body, flags] of records) {
+      const file = join(root, 'records', folder, `${id}.md`);
+      const original = readFileSync(file, 'utf8');
+      writeFileSync(file, original.replace('\n---\n', '\ncustom: keep this\n---\n'));
+      const before = parseFrontMatter(readFileSync(file, 'utf8'));
+      runCmd(root, [command, '--update', '--name', id, ...flags]);
+      const updated = parseFrontMatter(readFileSync(file, 'utf8'));
+      assert.equal(updated.meta.custom, 'keep this');
+      assert.equal(updated.meta.words, cite);
+      assert.equal(updated.meta.since, before.meta.since);
+      assert.equal(updated.body.trim(), body);
+    }
+    runCmd(root, ['intent', '--update', '--name', 'general/draft-rules', '--body', '-'], false, {}, '- Replaced draft.\n');
+    assert.match(readFileSync(join(root, 'records', 'intent', 'general', 'draft-rules.md'), 'utf8'), /Replaced draft/);
+  });
+
+  it('keeps the active successor when another intent names an already replaced record', () => {
+    runCmd(root, ['intent', '--title', 'First rule']);
+    runCmd(root, ['intent', '--title', 'Second rule', '--supersedes', 'general/first-rule']);
+    const result = runCmd(root, ['intent', '--title', 'Another rule', '--supersedes', 'general/first-rule']);
+    assert.match(result.stderr, /superseded by general\/second-rule/);
+    const folder = join(root, 'records', 'intent', 'general');
+    assert.match(readFileSync(join(folder, 'first-rule.md'), 'utf8'), /superseded_by: general\/second-rule/);
+    assert.doesNotMatch(readFileSync(join(folder, 'another-rule.md'), 'utf8'), /supersedes: /);
+    writeFileSync(join(folder, 'cycle.md'), '---\ntitle: Cycle\nstatus: superseded\nsuperseded_by: general/cycle\n---\n');
+    assert.match(runCmd(root, ['check']).stdout, /supersession cycle: general\/cycle/);
+  });
+
+  it('reads BOM, empty headers, and CRLF and leaves views intact if a source cannot be read', () => {
+    assert.equal(parseFrontMatter('---\n---\nBody\n').body, 'Body\n');
+    assert.equal(parseFrontMatter('\uFEFF---\r\ntitle: Draft\r\n---  \r\n').meta.title, 'Draft');
+    writeFileSync(join(root, 'AGENTS.md'), '# Workspace\r\n\r\nKeep these words.\r\n');
+    runCmd(root, ['init']);
+    assert.match(readFileSync(join(root, 'AGENTS.md'), 'utf8'), /Keep these words\.\r\n\r\n<!-- recollector:start -->\r\n/);
+    runCmd(root, ['item', 'open', 'Review draft']);
+    runCmd(root, ['render']);
+    const viewPath = join(root, 'docs', 'open-work.md');
+    const previous = readFileSync(viewPath, 'utf8').replace(/\n/g, '\r\n');
+    writeFileSync(viewPath, previous);
+    runCmd(root, ['render', '--check']);
+    writeFileSync(join(root, 'records', 'work', 'broken.md'), '---\nnot a field\n---\nKeep this.\n');
+    assert.match(runCmd(root, ['render'], true).stderr, /Cannot render.*broken\.md/);
+    assert.equal(readFileSync(viewPath, 'utf8'), previous);
+    mkdirSync(join(root, 'records', 'work', 'copy'));
+    writeFileSync(join(root, 'records', 'work', 'copy', 'review-draft.md'), '---\ntitle: Duplicate draft\norder: high\n---\n');
+    writeFileSync(join(root, 'records', 'words', '2020-01-01.md'), '---\ndate: 2020-01-01\n---\n> orphaned text\n');
+    const warnings = runCmd(root, ['check']).stdout;
+    assert.match(warnings, /duplicate record id review-draft/);
+    assert.match(warnings, /invalid order "high"/);
+    assert.match(warnings, /words outside an entry/);
+    runCmd(root, ['init', '--config']);
+    const config = join(root, 'records', 'config.json');
+    writeFileSync(config, '{"timezone":"unknown"}');
+    assert.match(runCmd(root, ['check', '--strict']).stdout, /WARN:.*invalid IANA timezone/);
+  });
+
+  it('warns about future timestamps and preserves earlier clock readings', () => {
+    runCmd(root, ['init', '--config']);
+    writeFileSync(join(root, 'records', 'config.json'), '{"timezone":"UTC"}');
+    assert.equal(parseTimestamp('2020-01-01 12:30 +08:00').epochMs, Date.UTC(2020, 0, 1, 4, 30));
+    const time = minutes => new Date(Date.now() + minutes * 60000).toISOString().slice(0, 16).replace('T', ' ') + ' UTC';
+    const near = time(2);
+    const ahead = time(180);
+    const record = join(root, 'records', 'work', 'clock.md');
+    writeFileSync(record, `---\ntitle: Clock\nupdated: ${near}\n---\n`);
+    assert.doesNotMatch(runCmd(root, ['check']).stdout, /future timestamp/);
+    writeFileSync(record, `---\ntitle: Clock\nupdated: ${ahead}\n---\n## Log\n\n- ${ahead}: Original clock\n`);
+    assert.match(runCmd(root, ['check']).stdout, /future timestamp/);
+    assert.match(runCmd(root, ['item', 'update', 'clock', '--note', 'New reading']).stderr, /clock is behind/);
+    assert.match(runCmd(root, ['check']).stdout, /timestamps out of order/);
+    assert.match(readFileSync(record, 'utf8'), /Original clock[\s\S]*New reading/);
+  });
+
+  it('finds Unicode names and free text without relying on tags', () => {
+    runCmd(root, ['item', 'open', '記事を送信']);
+    runCmd(root, ['item', 'open', 'Отправить документ']);
+    runCmd(root, ['intent', '--title', 'Éditer le fichier']);
+    runCmd(root, ['word', 'Use punctuation in the title.']);
+    assert.match(runCmd(root, ['brief', '送信']).stdout, /記事を送信/);
+    assert.match(runCmd(root, ['brief', 'документ']).stdout, /Отправить документ/);
+    assert.match(runCmd(root, ['brief', 'E\u0301diter']).stdout, /Éditer le fichier/);
+    assert.match(runCmd(root, ['brief', 'the', 'punctuation.']).stdout, /\[WORDS\]/);
+    assert.doesNotMatch(runCmd(root, ['brief', 'it']).stdout, /Éditer/);
+  });
+
+  it('reads configured records, logs, and views with Windows-style paths', () => {
+    runCmd(root, ['init', '--config']);
+    writeFileSync(join(root, 'records', 'config.json'), JSON.stringify({
+      recordsDir: 'notes\\records',
+      views: [{id: 'intent', type: 'intent', path: 'notes\\decisions.md', title: 'Decisions'}],
+      logs: [{path: 'notes\\events.tsv', label: 'Editorial log'}],
+    }));
+    runCmd(root, ['intent', '--title', 'Leave space for the index']);
+    writeFileSync(join(root, 'notes', 'events.tsv'), 'brief-index\tindexed\tRebuilt the news index\r\n');
+    runCmd(root, ['render']);
+    assert.match(readFileSync(join(root, 'notes', 'decisions.md'), 'utf8'), /Leave space for the index/);
+    const brief = runCmd(root, ['brief', '--full', 'Rebuilt the news index']).stdout;
+    assert.match(brief, /\[Editorial log\] brief-index.*notes\/events\.tsv/);
+    assert.doesNotMatch(brief, /\r/);
+  });
+
+  it('starts from a symlinked package bin', {skip: process.platform === 'win32'}, () => {
+    const bin = join(root, 'recollector');
+    symlinkSync(RECOLLECTOR, bin);
+    const output = execFileSync(process.execPath, [bin, '--root', root, 'init'], {encoding: 'utf8'});
+    assert.match(output, /initialized recollector/);
+    assert.ok(existsSync(join(root, 'HANDOFF.md')));
+  });
+
+  it('preserves concurrent quotes, item logs, and local mail', async () => {
+    git(root, ['init', '--initial-branch=main']);
+    runCmd(root, ['init', '--mail']);
+    runCmd(root, ['item', 'open', 'Shared draft']);
+    const ids = Array.from({length: 6}, (_, index) => index + 1);
+    await Promise.all(ids.flatMap(id => [
+      agent(root, ['word', `Quote ${id}`]),
+      agent(root, ['item', 'update', 'shared-draft', '--note', `Draft note ${id}`]),
+      agent(root, ['mail', 'send', '校閲', '--from', 'writer', '--body', `Mail text ${id}`]),
+    ]));
+    const [day] = readdirSync(join(root, 'records', 'words'));
+    const quotes = readFileSync(join(root, 'records', 'words', day), 'utf8');
+    const log = readFileSync(join(root, 'records', 'work', 'shared-draft.md'), 'utf8');
+    assert.equal(new Set([...quotes.matchAll(/^## (.*)$/gm)].map(match => match[1])).size, ids.length);
+    for (const id of ids) assert.match(log, new RegExp(`Draft note ${id}`));
+    const inbox = git(root, ['-c', 'core.quotepath=false', 'ls-tree', '-r', '--name-only', 'mail']).trim().split('\n');
+    assert.equal(inbox.length, ids.length);
+    const bodies = inbox.map(path => git(root, ['show', `mail:${path}`]).trim());
+    assert.deepEqual(bodies.sort(), ids.map(id => `Mail text ${id}`));
+  });
+
+  it('reports missing mail files or repositories and can send without Git author settings', () => {
+    runCmd(root, ['init', '--mail']);
+    assert.match(runCmd(root, ['mail', 'send', 'editor', '--body', 'A note'], true).stderr, /not a Git repository/);
+    git(root, ['init', '--initial-branch=main']);
+    assert.match(runCmd(root, ['mail', 'send', 'editor', join(root, 'missing.md')], true).stderr, /message file not found/);
+    const config = join(root, 'empty-gitconfig');
+    writeFileSync(config, '');
+    runCmd(root, ['mail', 'send', 'editor', 'Draft update', '--body', 'A note', '--from', 'writer'], false, {
+      GIT_CONFIG_GLOBAL: config,
+      GIT_CONFIG_NOSYSTEM: '1',
+      GIT_AUTHOR_NAME: '',
+      GIT_AUTHOR_EMAIL: '',
+      GIT_COMMITTER_NAME: '',
+      GIT_COMMITTER_EMAIL: '',
+    });
+    assert.equal(git(root, ['log', '-1', '--format=%an <%ae>', 'mail']).trim(), 'writer <writer@recollector.local>');
+  });
+
+  it('syncs concurrent writers and regenerates their shared view from both records', async () => {
+    const remote = join(root, 'remote.git');
+    const alpha = join(root, 'alpha');
+    const beta = join(root, 'beta');
+    const readback = join(root, 'readback');
+    git(root, ['init', '--bare', '--initial-branch=main', remote]);
+    git(root, ['clone', remote, alpha]);
+    git(alpha, ['config', 'user.name', 'Writer A']);
+    git(alpha, ['config', 'user.email', 'a@example.test']);
+    runCmd(alpha, ['item', 'open', 'Shared draft']);
+    runCmd(alpha, ['sync']);
+    git(root, ['clone', remote, beta]);
+    git(beta, ['config', 'user.name', 'Writer B']);
+    git(beta, ['config', 'user.email', 'b@example.test']);
+    runCmd(alpha, ['item', 'open', 'Check the links']);
+    runCmd(beta, ['item', 'open', 'Correct the captions']);
+    await Promise.all([agent(alpha, ['sync']), agent(beta, ['sync'])]);
+
+    git(root, ['clone', remote, readback]);
+    runCmd(readback, ['render', '--check']);
+    const view = readFileSync(join(readback, 'docs', 'open-work.md'), 'utf8');
+    assert.match(view, /Check the links/);
+    assert.match(view, /Correct the captions/);
+    assert.match(git(readback, ['log', '--merges', '--format=%s']), /Merge Recollector records/);
+
+    git(readback, ['config', 'user.name', 'Writer C']);
+    git(readback, ['config', 'user.email', 'c@example.test']);
+    writeFileSync(join(readback, 'other.txt'), 'A staged change outside the records.\n');
+    git(readback, ['add', 'other.txt']);
+    runCmd(readback, ['item', 'open', 'Share the draft']);
+    runCmd(readback, ['sync']);
+    assert.equal(git(readback, ['diff', '--cached', '--name-only']).trim(), 'other.txt');
+    assert.doesNotMatch(git(readback, ['ls-tree', '--name-only', 'HEAD']), /other\.txt/);
+  });
+
+  it('leaves edits to the same source for Git to resolve and clears the generated view conflict', () => {
+    const remote = join(root, 'remote.git');
+    const alpha = join(root, 'alpha');
+    const beta = join(root, 'beta');
+    git(root, ['init', '--bare', '--initial-branch=main', remote]);
+    git(root, ['clone', remote, alpha]);
+    git(alpha, ['config', 'user.name', 'Writer A']);
+    git(alpha, ['config', 'user.email', 'a@example.test']);
+    runCmd(alpha, ['item', 'open', 'Shared draft']);
+    runCmd(alpha, ['sync']);
+    git(root, ['clone', remote, beta]);
+    git(beta, ['config', 'user.name', 'Writer B']);
+    git(beta, ['config', 'user.email', 'b@example.test']);
+    runCmd(alpha, ['item', 'update', 'shared-draft', '--title', 'Review the draft']);
+    runCmd(beta, ['item', 'update', 'shared-draft', '--title', 'Publish the draft']);
+    runCmd(alpha, ['sync']);
+    assert.match(runCmd(beta, ['sync'], true).stderr, /Resolve Git conflicts at records\/work\/shared-draft\.md/);
+    assert.equal(git(beta, ['diff', '--name-only', '--diff-filter=U']).trim(), 'records/work/shared-draft.md');
+    assert.match(git(beta, ['show', 'HEAD:records/work/shared-draft.md']), /Publish the draft/);
+    assert.match(git(beta, ['show', 'MERGE_HEAD:records/work/shared-draft.md']), /Review the draft/);
+    assert.doesNotMatch(readFileSync(join(beta, 'docs', 'open-work.md'), 'utf8'), /<<<<<<<|>>>>>>>/);
   });
 
   it('reads plain-file records and mail written directly without the CLI (connector-only agents)', () => {
@@ -428,7 +661,7 @@ describe('recollector standalone CLI', () => {
     git(mailClone, ['push', 'origin', 'mail']);
 
     // CLI reads, checks, renders, and acts on all plain-file records and mail seamlessly
-    assert.match(runCmd(workspace, ['check']).stdout, /0 error\(s\)/);
+    assert.match(runCmd(workspace, ['check']).stdout, /running item\(s\) silent.*draft-friday-brief/);
     const briefAction = runCmd(workspace, ['brief', 'compile', 'weekly', 'brief']).stdout;
     assert.match(briefAction.trim().split('\n')[1], /\[PROCEDURE\].*compile-weekly-brief/);
     const briefTopic = runCmd(workspace, ['brief', 'weekly', 'brief']).stdout;
