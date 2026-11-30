@@ -23,6 +23,9 @@ The tool speaks at the three moments an agent could act without looking.
 Two lookups cover what the tool cannot see. `brief <task>` before a task prints its procedure first. `ask <question>` before
 asking the person prints the nearest things they already said.
 
+What the person settled stays settled. `settled` prints those facts to head every packet you send another agent, and
+`settled --check <draft>` flags each line of your message that touches one, so a worker's doubt never reaches them.
+
 When something goes wrong, fix the procedure it came from. When an agent stops, `move <it> <another>` hands over all it held.
 
 ## Why
@@ -50,6 +53,7 @@ init [--config] [--mail]
 now [--full]                        the hand-off and what to do now
 brief <words...>                    the procedure and records for a task
 ask <words...>                      what the person already said about it
+settled [--check FILE|-]            the facts they settled, and a draft checked against them
 word [--context TEXT] <quote>       keep the person's exact words, prints a cite
 intent --title TEXT --words CITES   record what they decided
 item open|idea <title> [--holder X] [--words CITES]

@@ -2950,6 +2950,7 @@ function usage(command) {
   procedure update <id> [--title TEXT] [--body TEXT]
   brief [--all] [--limit N] [--full] <words...>
   ask [--limit N] <words...>   (the user's past words and live intent on it: run before asking the user anything)
+  settled [--check FILE|-]      (the facts the user settled: paste into every packet, and check a draft before it reaches them)
   now [--days N] [--full]
   check
   render [--check]
@@ -2957,6 +2958,39 @@ function usage(command) {
   mail <send|list|read|done|clean|check|restore>
 
 Use --root PATH to select the project directory. Use --body - to read Markdown from stdin.`);
+}
+
+// Settled facts are live intent of kind principle. `settled` prints them for any packet sent to another agent or lab, and
+// `settled --check FILE` (or stdin) flags each line of a draft that touches one, before the text reaches the person. A worker's
+// doubt about a settled fact is never relayed: a packet carries the facts, and the lead's own message is checked.
+const SETTLED_STOP = new Set('about after again also always being every from have into just more most never only other over same should since some than that their them then there these they this those very what when where which while will with would your'.split(' '));
+const settledKeys = text => [...new Set(String(text || '').toLowerCase().match(/[a-z][a-z0-9-]{3,}/g) || [])]
+  .filter(w => !SETTLED_STOP.has(w)).map(w => w.slice(0, 6));
+function cmdSettled(root, cfg, flags, rest = []) {
+  const {intentItems} = loadNowSnapshot(root, cfg);
+  const facts = intentItems.filter(d => isLiveIntent(d) && d.kind === 'principle')
+    .sort((a, b) => a.order - b.order || a.id.localeCompare(b.id));
+  const check = flags.check === true && rest[0] ? rest[0] : flags.check;
+  if (check === undefined) {
+    console.log('SETTLED (the person settled these: state them as facts, never doubt or re-check them):');
+    if (!facts.length) console.log('  (none: record one with intent --kind principle --title TEXT --words CITES)');
+    for (const f of facts) console.log(`- ${f.title}${f.words?.length ? ` (${[].concat(f.words).join(', ')})` : ''}`);
+    return;
+  }
+  const text = check === true || check === '-' ? readFileSync(0, 'utf8') : readFileSync(resolve(root, check), 'utf8');
+  const keyed = facts.map(f => ({f, keys: settledKeys(f.title)}));
+  let hits = 0;
+  text.split('\n').forEach((line, i) => {
+    const have = new Set(settledKeys(line));
+    for (const {f, keys} of keyed) {
+      const shared = keys.filter(k => have.has(k));
+      if (shared.length >= Math.min(2, keys.length)) {
+        hits++;
+        console.log(`line ${i + 1} touches settled "${f.title}": ${clip(line.trim(), 140)}`);
+      }
+    }
+  });
+  console.log(hits ? `${hits} line(s) touch settled facts: state each as settled or drop it, never relay a doubt.` : 'no line touches a settled fact.');
 }
 
 export async function main(argv = process.argv.slice(2), opts = {}) {
@@ -2975,6 +3009,7 @@ export async function main(argv = process.argv.slice(2), opts = {}) {
       case 'init': return locked(cfg => cmdInit(root, cfg, flags));
       case 'brief': return cmdBrief(root, config(), flags, rest, hooks);
       case 'ask': return cmdAsk(root, config(), flags, rest);
+      case 'settled': return cmdSettled(root, config(), flags, rest);
       case 'now': return await cmdNow(root, config(), flags);
       case 'who': return cmdWho(root, config(), flags);
       case 'move': return locked(cfg => cmdMove(root, cfg, flags, rest));

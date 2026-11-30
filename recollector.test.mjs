@@ -383,6 +383,22 @@ describe('recollector standalone CLI', () => {
     assert.match(runCmd(root, ['check', '--strict']).stdout, /WARN:.*malformed front matter/);
   });
 
+  it('settled prints the facts the person settled and flags a draft line that doubts one', () => {
+    runCmd(root, ['init']);
+    const w = runCmd(root, ['word', 'all major browsers support JXL, never rehash this again']);
+    const cite = /recorded (\S+)/.exec(w.stdout)[1];
+    runCmd(root, ['intent', '--area', 'general', '--kind', 'principle', '--name', 'browsers',
+      '--title', 'Every major browser supports JPEG XL', '--words', cite]);
+    const listed = runCmd(root, ['settled']);
+    assert.match(listed.stdout, /Every major browser supports JPEG XL/);
+    writeFileSync(join(root, 'draft.md'), 'The gate passed.\nWe could not confirm browser support for JPEG XL.\n');
+    const checked = runCmd(root, ['settled', '--check', 'draft.md']);
+    assert.match(checked.stdout, /line 2 touches settled/);
+    assert.doesNotMatch(checked.stdout, /line 1 /);
+    const piped = runCmd(root, ['settled', '--check', '-'], false, {}, 'Every browser supports JPEG XL already.\n');
+    assert.match(piped.stdout, /line 1 touches settled/);
+  });
+
   it('prints the whole first matching procedure, skips path warnings, and shows principles first in now', () => {
     runCmd(root, ['init']);
     mkdirSync(join(root, 'scripts'), {recursive: true});
