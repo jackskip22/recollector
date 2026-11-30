@@ -77,7 +77,6 @@ describe('recollector standalone CLI', () => {
     const cfg = JSON.parse(readFileSync(join(root, 'records', 'config.json'), 'utf8'));
     assert.ok(typeof cfg.timezone === 'string' && cfg.timezone.length > 0);
     assert.equal(cfg.mail, undefined);
-    assert.ok(existsSync(join(root, 'records', 'intent', 'general')));
     assert.ok(existsSync(join(root, 'records', 'procedures')));
 
     const handoff1 = readFileSync(join(root, 'HANDOFF.md'), 'utf8');
@@ -93,7 +92,7 @@ describe('recollector standalone CLI', () => {
     assert.equal(readFileSync(join(root, 'CLAUDE.md'), 'utf8'), '@AGENTS.md\n', 'init writes a CLAUDE.md that imports AGENTS.md');
     assert.match(agents1, /recollector brief <the task>/);
     assert.match(agents1, /recollector ask <your question>/);
-    for (const cmd of ['`word`', '`intent`', '`item`', '`procedure`']) assert.ok(agents1.includes(cmd), `agent guide names ${cmd}`);
+    for (const cmd of ['`word`', '`note`', '`item`', '`procedure`']) assert.ok(agents1.includes(cmd), `agent guide names ${cmd}`);
     assert.match(agents1, /Only the user's own recorded words count as their approval/);
     assert.match(agents1, /loose ends/);
 
@@ -123,7 +122,7 @@ describe('recollector standalone CLI', () => {
   it('records verbatim owner words using the clock and refuses invented times', () => {
     runCmd(root, ['init']);
     const res = runCmd(root, ['word', '--tags', 'pricing, billing', 'keep free tier unlimited']);
-    const citeMatch = /recorded (\d{4}-\d{2}-\d{2}#w-\d{8}-01)/.exec(res.stdout);
+    const citeMatch = /recorded (\d{4}-\d{2}-\d{2}#w-\d{8}-\d{6}[0-9a-f]{2})/.exec(res.stdout);
     assert.ok(citeMatch, `expected citation in stdout: ${res.stdout}`);
     const date = citeMatch[1].split('#')[0];
     const wordsFile = readFileSync(join(root, 'records', 'words', `${date}.md`), 'utf8');
@@ -132,7 +131,7 @@ describe('recollector standalone CLI', () => {
     assert.match(wordsFile, /tags: pricing, billing/);
 
     const res2 = runCmd(root, ['word', 'charge for sync only']);
-    assert.match(res2.stdout, /#w-\d{8}-02/);
+    assert.match(res2.stdout, /#w-\d{8}-\d{6}[0-9a-f]{2}/);
     const updated = readFileSync(join(root, 'records', 'words', `${date}.md`), 'utf8');
     assert.match(updated, /> keep free tier unlimited/);
     assert.match(updated, /> charge for sync only/);
@@ -153,41 +152,6 @@ describe('recollector standalone CLI', () => {
     assert.equal(words.match(/> keep --verbose out \.\.\. end with --quiet/g).length, 2);
     assert.match(words, /> --date is an example/);
     assert.match(runCmd(root, ['check']).stdout, /duplicate quote/);
-  });
-
-  it('creates, supersedes, and expires intent entries while validating citations and dates', () => {
-    mkdirSync(join(root, 'records'), {recursive: true});
-    writeFileSync(join(root, 'records', 'config.json'), JSON.stringify({areas: ['general', 'policy'], timezone: 'UTC'}));
-
-    const w1 = runCmd(root, ['word', '--tags', 'schedule', 'publish weekly on Fridays']);
-    const cite1 = /recorded (\S+)/.exec(w1.stdout)[1];
-    const w2 = runCmd(root, ['word', '--tags', 'schedule', 'publish twice weekly on Tuesdays and Fridays']);
-    const cite2 = /recorded (\S+)/.exec(w2.stdout)[1];
-
-    assert.match(runCmd(root, ['intent', '--area', 'policy', '--title', 'New rule', '--words', '2026-01-01#w-20260101-99', '--supersedes', 'policy/missing']).stderr, /cited words entry does not exist[\s\S]*supersedes target does not exist/);
-    assert.match(runCmd(root, ['check', '--strict']).stdout, /broken words citation[\s\S]*broken supersedes/);
-    assert.match(runCmd(root, ['intent', '--area', 'policy', '--title', 'Future', '--since', '2099-01-01'], true).stderr, /ahead of the clock/);
-    runCmd(root, ['intent', '--area', 'Editorial Policy', '--title', 'Leave space between headings']);
-    assert.match(readFileSync(join(root, 'records', 'intent', 'editorial-policy', 'leave-space-between-headings.md'), 'utf8'), /area: Editorial Policy/);
-
-    runCmd(root, ['intent', '--area', 'policy', '--name', 'cadence-v1', '--title', 'Weekly Friday schedule', '--words', cite1, '--tags', 'schedule']);
-    const v1Path = join(root, 'records', 'intent', 'policy', 'cadence-v1.md');
-    assert.match(readFileSync(v1Path, 'utf8'), /status: live/);
-    assert.match(readFileSync(v1Path, 'utf8'), /kind: intent/);
-
-    runCmd(root, [
-      'intent', '--area', 'policy', '--name', 'cadence-v2',
-      '--title', 'Twice weekly schedule', '--words', cite2,
-      '--supersedes', 'policy/cadence-v1', '--tags', 'schedule',
-    ]);
-    const v1After = readFileSync(v1Path, 'utf8');
-    assert.match(v1After, /status: superseded/);
-    assert.match(v1After, /superseded_by: policy\/cadence-v2/);
-
-    runCmd(root, ['intent', '--expire', 'policy/cadence-v2', '--reason', 'Schedule retired']);
-    const v2After = readFileSync(join(root, 'records', 'intent', 'policy', 'cadence-v2.md'), 'utf8');
-    assert.match(v2After, /status: expired/);
-    assert.match(v2After, /Schedule retired/);
   });
 
   it('opens, moves, and closes work items with holder, status, and log checks', () => {
@@ -219,62 +183,6 @@ describe('recollector standalone CLI', () => {
     body = readFileSync(itemPath, 'utf8');
     assert.match(body, /status: done/);
     assert.match(body, /approved and filed/);
-  });
-
-  it('ranks brief matches (title/tag over body, recent over old), searches configured append-only logs, and caps at 25 lines', () => {
-    mkdirSync(join(root, 'records'), {recursive: true});
-    mkdirSync(join(root, 'docs'), {recursive: true});
-    writeFileSync(join(root, 'docs', 'decisions-log.tsv'), 'vendor-alpha\t2026-11-28\tapproved\tWidgets supplier selected\n');
-    writeFileSync(join(root, 'records', 'config.json'), JSON.stringify({
-      areas: ['product', 'ops'],
-      timezone: 'UTC',
-      logs: [{path: 'docs/decisions-log.tsv', format: 'tsv', label: 'LOG vendor', tag: 'vendor'}],
-    }));
-
-    const w = runCmd(root, ['word', '--tags', 'widgets', 'widgets must stay lightweight']);
-    const cite = /recorded (\S+)/.exec(w.stdout)[1];
-
-    runCmd(root, [
-      'intent', '--area', 'ops', '--name', 'old-body', '--title', 'General defaults',
-      '--since', '2026-10-01', '--words', cite, '--body', 'General notes mentioning widgets in passing.',
-    ]);
-    runCmd(root, [
-      'intent', '--area', 'product', '--name', 'older-live-widgets', '--title', 'Widgets layout legacy',
-      '--since', '2026-10-05', '--words', cite, '--tags', 'widgets',
-    ]);
-    runCmd(root, [
-      'intent', '--area', 'product', '--name', 'old-title', '--title', 'Widgets layout v1',
-      '--since', '2026-10-06', '--words', cite, '--tags', 'widgets',
-    ]);
-    runCmd(root, [
-      'intent', '--area', 'product', '--name', 'new-title', '--title', 'Widgets layout v2',
-      '--words', cite, '--tags', 'widgets', '--supersedes', 'product/old-title',
-    ]);
-    runCmd(root, [
-      'intent', '--area', 'product', '--name', 'no-widget-popups', '--kind', 'declined',
-      '--title', 'Widgets popups declined', '--tags', 'widgets', '--body', 'Popups distract readers.',
-    ]);
-
-    const briefRes = runCmd(root, ['brief', 'widgets']);
-    const lines = briefRes.stdout.trim().split('\n');
-    assert.ok(lines.length <= 25, `expected <= 25 lines, got ${lines.length}`);
-    const newIdx = lines.findIndex(l => l.includes('product/new-title'));
-    const olderLiveIdx = lines.findIndex(l => l.includes('product/older-live-widgets'));
-    const bodyIdx = lines.findIndex(l => l.includes('ops/old-body'));
-    const declIdx = lines.findIndex(l => l.includes('DECLINED') && l.includes('no-widget-popups'));
-    assert.ok(newIdx > 0 && olderLiveIdx > 0 && newIdx < olderLiveIdx, `recent match should beat older:\n${briefRes.stdout}`);
-    assert.ok(olderLiveIdx < bodyIdx, `title/tag match should beat body:\n${briefRes.stdout}`);
-    assert.ok(declIdx > 0, `expected declined entry:\n${briefRes.stdout}`);
-    assert.ok(briefRes.stdout.includes('[LOG vendor] vendor-alpha'), `expected configured log entry:\n${briefRes.stdout}`);
-    assert.ok(!briefRes.stdout.includes('product/old-title'), 'superseded intent should not appear without --all');
-
-    const briefAll = runCmd(root, ['brief', '--all', 'widgets']);
-    assert.ok(briefAll.stdout.includes('product/old-title'));
-
-    for (let i = 0; i < 30; i++) {
-      runCmd(root, ['item', 'open', '--area', 'ops', '--name', `flood-${i}`, '--title', `Flood item ${i}`, '--holder', 'bot', '--tags', 'flood']);
-    }
-    assert.equal(runCmd(root, ['brief', 'flood']).stdout.trim().split('\n').length, 25);
   });
 
   it('lists loose ends in now: untouched running work, unmerged branches and uncited words', () => {
@@ -339,9 +247,7 @@ describe('recollector standalone CLI', () => {
     runCmd(root, ['init']);
     const w = runCmd(root, ['word', '--tags', 'launch', 'publish only after final review']);
     const cite = /recorded (\S+)/.exec(w.stdout)[1];
-    runCmd(root, ['intent', '--area', 'general', '--name', 'review-first', '--title', 'Publish only after review', '--words', cite]);
-    runCmd(root, ['intent', '--area', 'general', '--name', 'old-rule', '--title', 'Old schedule rule', '--words', cite]);
-    runCmd(root, ['intent', '--expire', 'general/old-rule']);
+    runCmd(root, ['note', cite, 'Publish only after review']);
     runCmd(root, ['procedure', '--name', 'send-newsletter', '--title', 'Send newsletter', '--when', 'sending the weekly issue', '--body', '1. Proofread.\n2. Publish.']);
 
     runCmd(root, ['item', 'open', '--area', 'general', '--name', 'w1', '--title', 'Approve announcement', '--status', 'waiting-owner', '--holder', 'owner', '--next', 'approve draft']);
@@ -363,20 +269,16 @@ describe('recollector standalone CLI', () => {
     assert.match(runCmd(root, ['check']).stdout, /0 warning\(s\)/);
 
     runCmd(root, ['render']);
-    const intentView = readFileSync(join(root, 'docs', 'intent.md'), 'utf8');
     const workView = readFileSync(join(root, 'docs', 'open-work.md'), 'utf8');
     const procView = readFileSync(join(root, 'docs', 'procedures.md'), 'utf8');
-    assert.ok(intentView.startsWith('<!-- Generated by recollector render'));
     assert.ok(workView.startsWith('<!-- Generated by recollector render'));
     assert.ok(procView.startsWith('<!-- Generated by recollector render'));
-    assert.ok(intentView.includes('Publish only after review'));
-    assert.ok(!intentView.includes('Old schedule rule'));
     assert.ok(workView.includes('Draft Q4 roadmap'));
     assert.ok(!workView.includes('Old task'));
     assert.ok(procView.includes('Send newsletter') && procView.includes('sending the weekly issue'));
 
     runCmd(root, ['render', '--check']);
-    writeFileSync(join(root, 'docs', 'intent.md'), intentView + '\nhand edit\n');
+    writeFileSync(join(root, 'docs', 'open-work.md'), workView + '\nhand edit\n');
     runCmd(root, ['render', '--check'], true);
 
     writeFileSync(join(root, 'records', 'work', 'broken.md'), '---\nid: broken\ntitle missing a colon\n---\nbody\n');
@@ -387,8 +289,7 @@ describe('recollector standalone CLI', () => {
     runCmd(root, ['init']);
     const w = runCmd(root, ['word', 'all major browsers support JXL, never rehash this again']);
     const cite = /recorded (\S+)/.exec(w.stdout)[1];
-    runCmd(root, ['intent', '--area', 'general', '--kind', 'principle', '--name', 'browsers',
-      '--title', 'Every major browser supports JPEG XL', '--words', cite]);
+    runCmd(root, ['note', cite, 'Every major browser supports JPEG XL', '--standing']);
     const listed = runCmd(root, ['settled']);
     assert.match(listed.stdout, /Every major browser supports JPEG XL/);
     writeFileSync(join(root, 'draft.md'), 'The gate passed.\nWe could not confirm browser support for JPEG XL.\n');
@@ -407,14 +308,7 @@ describe('recollector standalone CLI', () => {
     const w = runCmd(root, ['word', '--tags', 'release', 'always run the publish script before shipping']);
     const cite = /recorded (\S+)/.exec(w.stdout)[1];
 
-    runCmd(root, [
-      'intent', '--area', 'general', '--kind', 'principle', '--name', 'minimal-core',
-      '--title', 'Keep the system minimal and plain', '--words', cite, '--tags', 'core',
-    ]);
-    runCmd(root, [
-      'intent', '--area', 'general', '--name', 'publish-policy',
-      '--title', 'Publish package only from main', '--words', cite, '--tags', 'publish, package, release',
-    ]);
+    runCmd(root, ['note', cite, 'Keep the system minimal and plain', '--standing']);
     runCmd(root, [
       'item', 'open', '--area', 'general', '--name', 'publish-v1',
       '--title', 'Publish package v1', '--status', 'running', '--holder', 'lead', '--tags', 'publish, package, release',
@@ -436,10 +330,9 @@ describe('recollector standalone CLI', () => {
     const actionBrief = runCmd(root, ['brief', 'publish', 'package']);
     const aLines = actionBrief.stdout.trim().split('\n');
     const iProc = aLines.findIndex(l => l.startsWith('[PROCEDURE]') && l.includes('publish-package'));
-    const iIntent = aLines.findIndex(l => l.startsWith('[INTENT live]') && l.includes('publish-policy'));
     const iWork = aLines.findIndex(l => l.startsWith('[WORK running]') && l.includes('publish-v1'));
     assert.equal(iProc, 1, `expected PROCEDURE #1 on action query:\n${actionBrief.stdout}`);
-    assert.ok(iIntent > iProc && iWork > iIntent, `expected procedure -> intent -> work order:\n${actionBrief.stdout}`);
+    assert.ok(iWork > iProc, `expected procedure before work:\n${actionBrief.stdout}`);
     assert.match(actionBrief.stdout, /1\. Run .*publish\.sh[^\n]*\n  2\. Run .*missing-helper\.mjs/);
 
     const howBrief = runCmd(root, ['brief', 'how', 'to', 'publish', 'a', 'package']);
@@ -448,7 +341,7 @@ describe('recollector standalone CLI', () => {
     // now shows PRINCIPLES first, before WAITING ON THE OWNER
     const nowRes = runCmd(root, ['now']);
     assert.ok(nowRes.stdout.trim().split('\n').length <= 40);
-    const iPrin = nowRes.stdout.indexOf('PRINCIPLES (1):');
+    const iPrin = nowRes.stdout.indexOf('STANDING (');
     const iWait = nowRes.stdout.indexOf('WAITING ON THE OWNER');
     assert.ok(iPrin > 0 && iPrin < iWait, `expected PRINCIPLES before WAITING ON THE OWNER:\n${nowRes.stdout}`);
     assert.ok(nowRes.stdout.includes('Keep the system minimal'));
@@ -463,43 +356,6 @@ describe('recollector standalone CLI', () => {
     assert.match(start.split('\n')[1], /\[PROCEDURE\] start-of-a-session/);
     assert.match(start, /1\. Read the handoff/);
     assert.doesNotMatch(start, /1\. Send the job brief/);
-  });
-
-  it('preserves intent and procedure fields and body unless an edit replaces them', () => {
-    runCmd(root, ['init']);
-    const cite = runCmd(root, ['word', 'Keep the original draft.']).stdout.match(/recorded (\S+)/)[1];
-    runCmd(root, ['intent', '--title', 'Draft rules', '--words', cite, '--tags', 'drafting', '--body', '- Original draft.']);
-    runCmd(root, ['procedure', '--title', 'Read a draft', '--when', 'read draft', '--body', '-', '--words', cite], false, {}, '1. Read.\n2. Reply.\n');
-    const records = [
-      ['intent', 'draft-rules', 'intent/general', '- Original draft.', ['--tags', 'editorial']],
-      ['procedure', 'read-a-draft', 'procedures', '1. Read.\n2. Reply.', ['--when', 'review draft']],
-    ];
-    for (const [command, id, folder, body, flags] of records) {
-      const file = join(root, 'records', folder, `${id}.md`);
-      const original = readFileSync(file, 'utf8');
-      writeFileSync(file, original.replace('\n---\n', '\ncustom: keep this\n---\n'));
-      const before = parseFrontMatter(readFileSync(file, 'utf8'));
-      runCmd(root, [command, '--update', '--name', id, ...flags]);
-      const updated = parseFrontMatter(readFileSync(file, 'utf8'));
-      assert.equal(updated.meta.custom, 'keep this');
-      assert.equal(updated.meta.words, cite);
-      assert.equal(updated.meta.since, before.meta.since);
-      assert.equal(updated.body.trim(), body);
-    }
-    runCmd(root, ['intent', '--update', '--name', 'general/draft-rules', '--body', '-'], false, {}, '- Replaced draft.\n');
-    assert.match(readFileSync(join(root, 'records', 'intent', 'general', 'draft-rules.md'), 'utf8'), /Replaced draft/);
-  });
-
-  it('keeps the active successor when another intent names an already replaced record', () => {
-    runCmd(root, ['intent', '--title', 'First rule']);
-    runCmd(root, ['intent', '--title', 'Second rule', '--supersedes', 'general/first-rule']);
-    const result = runCmd(root, ['intent', '--title', 'Another rule', '--supersedes', 'general/first-rule']);
-    assert.match(result.stderr, /superseded by general\/second-rule/);
-    const folder = join(root, 'records', 'intent', 'general');
-    assert.match(readFileSync(join(folder, 'first-rule.md'), 'utf8'), /superseded_by: general\/second-rule/);
-    assert.doesNotMatch(readFileSync(join(folder, 'another-rule.md'), 'utf8'), /supersedes: /);
-    writeFileSync(join(folder, 'cycle.md'), '---\ntitle: Cycle\nstatus: superseded\nsuperseded_by: general/cycle\n---\n');
-    assert.match(runCmd(root, ['check']).stdout, /supersession cycle: general\/cycle/);
   });
 
   it('reads BOM, empty headers, and CRLF and leaves views intact if a source cannot be read', () => {
@@ -550,7 +406,7 @@ describe('recollector standalone CLI', () => {
   it('finds Unicode names and free text without relying on tags', () => {
     runCmd(root, ['item', 'open', '記事を送信']);
     runCmd(root, ['item', 'open', 'Отправить документ']);
-    runCmd(root, ['intent', '--title', 'Éditer le fichier']);
+    runCmd(root, ['item', 'open', 'Éditer le fichier']);
     runCmd(root, ['word', 'Use punctuation in the title.']);
     assert.match(runCmd(root, ['brief', '送信']).stdout, /記事を送信/);
     assert.match(runCmd(root, ['brief', 'документ']).stdout, /Отправить документ/);
@@ -563,13 +419,13 @@ describe('recollector standalone CLI', () => {
     runCmd(root, ['init', '--config']);
     writeFileSync(join(root, 'records', 'config.json'), JSON.stringify({
       recordsDir: 'notes\\records',
-      views: [{id: 'intent', type: 'intent', path: 'notes\\decisions.md', title: 'Decisions'}],
+      views: [{id: 'open-work', type: 'work', path: 'notes\\open.md', title: 'Open'}],
       logs: [{path: 'notes\\events.tsv', label: 'Editorial log'}],
     }));
-    runCmd(root, ['intent', '--title', 'Leave space for the index']);
+    runCmd(root, ['item', 'open', 'Leave space for the index']);
     writeFileSync(join(root, 'notes', 'events.tsv'), 'brief-index\tindexed\tRebuilt the news index\r\n');
     runCmd(root, ['render']);
-    assert.match(readFileSync(join(root, 'notes', 'decisions.md'), 'utf8'), /Leave space for the index/);
+    assert.match(readFileSync(join(root, 'notes', 'open.md'), 'utf8'), /Leave space for the index/);
     const brief = runCmd(root, ['brief', '--full', 'Rebuilt the news index']).stdout;
     assert.match(brief, /\[Editorial log\] brief-index.*notes\/events\.tsv/);
     assert.doesNotMatch(brief, /\r/);
@@ -707,6 +563,8 @@ describe('recollector standalone CLI', () => {
       '## w-20261128-01',
       'time: 2026-11-28 08:00 UTC',
       'tags: editorial',
+      'note: Weekly brief stays under one page',
+      'standing: true',
       '',
       '> keep every weekly brief under one page',
       '',
@@ -770,11 +628,10 @@ describe('recollector standalone CLI', () => {
     const briefAction = runCmd(workspace, ['brief', 'compile', 'weekly', 'brief']).stdout;
     assert.match(briefAction.trim().split('\n')[1], /\[PROCEDURE\].*compile-weekly-brief/);
     const briefTopic = runCmd(workspace, ['brief', 'weekly', 'brief']).stdout;
-    assert.match(briefTopic, /\[INTENT live\].*one-page-brief/);
-    assert.match(briefTopic, /\[WORDS\].*2026-11-28#w-20261128-01/);
+    assert.match(briefTopic, /\[WORDS standing\].*2026-11-28#w-20261128-01.*Weekly brief stays under one page/);
     assert.match(runCmd(workspace, ['now']).stdout, /editor-bot.*Draft Friday editorial brief/);
     runCmd(workspace, ['render']);
-    assert.match(readFileSync(join(workspace, 'docs', 'intent.md'), 'utf8'), /Weekly brief stays under one page/);
+    assert.match(runCmd(workspace, ['settled']).stdout, /Weekly brief stays under one page \(2026-11-28#w-20261128-01\)/);
     assert.match(readFileSync(join(workspace, 'docs', 'open-work.md'), 'utf8'), /Draft Friday editorial brief/);
     assert.match(readFileSync(join(workspace, 'docs', 'procedures.md'), 'utf8'), /Compile the weekly brief/);
 
@@ -1297,5 +1154,141 @@ describe('recollector standalone CLI', () => {
     runCmd(root, ['render']);
     const renderCheck = runCmd(root, ['render', '--check']).stdout;
     assert.match(renderCheck, /ok: docs\/open-work\.md/);
+  });
+
+  it('a word is the intent: noted, standing, superseded, and left to fade', () => {
+    runCmd(root, ['init']);
+    const a = /recorded (\S+)/.exec(runCmd(root, ['word', 'ship weekly']).stdout)[1];
+    const dayFile = join(root, 'records', 'words', `${a.split('#')[0]}.md`);
+    assert.match(runCmd(root, ['now']).stdout, /uncited word .*ship weekly.*recollector note /);
+    assert.match(runCmd(root, ['note', a, 'Releases ship weekly', '--standing']).stdout, /noted \S+ \(1 standing\)/);
+    assert.match(readFileSync(dayFile, 'utf8'), /\nnote: Releases ship weekly\nstanding: true\n\n> ship weekly\n/);
+    const now1 = runCmd(root, ['now']).stdout;
+    assert.doesNotMatch(now1, /uncited word .*ship weekly/);
+    assert.match(now1, /STANDING .*\(1\):\n- Releases ship weekly/);
+    const b = /recorded (\S+)/.exec(runCmd(root, ['word', '--standing', '--note', 'Releases ship daily', '--supersedes', a, 'no, ship daily']).stdout)[1];
+    const settled = runCmd(root, ['settled']).stdout;
+    assert.ok(settled.includes(`Releases ship daily (${b})`));
+    assert.doesNotMatch(settled, /Releases ship weekly/);
+    assert.ok(runCmd(root, ['ask', 'weekly']).stdout.includes(`superseded by ${b}`));
+    assert.match(readFileSync(dayFile, 'utf8'), /> ship weekly\n/);
+    runCmd(root, ['note', b, '--standing=false']);
+    assert.match(runCmd(root, ['settled']).stdout, /\(none/);
+    assert.match(runCmd(root, ['check']).stdout, /0 warning\(s\)/);
+    assert.match(runCmd(root, ['intent', '--title', 'x'], true).stderr, /unknown command "intent"/);
+  });
+
+  it('two clones record words on the same day without a shared id or a conflict', () => {
+    const remote = join(root, 'remote.git');
+    const alpha = join(root, 'alpha');
+    const beta = join(root, 'beta');
+    git(root, ['init', '--bare', '--initial-branch=main', remote]);
+    git(root, ['clone', remote, alpha]);
+    git(alpha, ['config', 'user.name', 'Writer A']);
+    git(alpha, ['config', 'user.email', 'a@example.test']);
+    runCmd(alpha, ['init']);
+    assert.match(readFileSync(join(alpha, '.gitattributes'), 'utf8'), /records\/words\/\*\.md merge=union\ndocs\/open-work\.md merge=union/);
+    runCmd(alpha, ['word', 'first of the day']);
+    git(alpha, ['add', '.']);
+    git(alpha, ['commit', '-q', '-m', 'base']);
+    git(alpha, ['push', '-q', 'origin', 'HEAD:main']);
+    git(root, ['clone', remote, beta]);
+    git(beta, ['config', 'user.name', 'Writer B']);
+    git(beta, ['config', 'user.email', 'b@example.test']);
+    runCmd(alpha, ['word', 'from the lead']);
+    runCmd(beta, ['word', 'from the worker']);
+    for (const clone of [alpha, beta]) {
+      git(clone, ['add', '.']);
+      git(clone, ['commit', '-q', '-m', 'word']);
+    }
+    git(alpha, ['push', '-q', 'origin', 'HEAD:main']);
+    git(beta, ['pull', '-q', '--no-rebase', '--no-edit', 'origin', 'main']);
+    const [day] = readdirSync(join(beta, 'records', 'words'));
+    const text = readFileSync(join(beta, 'records', 'words', day), 'utf8');
+    assert.doesNotMatch(text, /<<<<<<<|>>>>>>>/);
+    assert.match(text, /> from the lead/);
+    assert.match(text, /> from the worker/);
+    assert.equal(new Set(text.match(/^## .*$/gm)).size, 3);
+    assert.doesNotMatch(runCmd(beta, ['check']).stdout, /duplicate words id/);
+  });
+
+  it('hooks speak at the start, at each message from the person, and once after the last message', () => {
+    runCmd(root, ['init', '--stop']);
+    const settingsPath = join(root, '.claude', 'settings.json');
+    const settings = JSON.parse(readFileSync(settingsPath, 'utf8'));
+    assert.equal(settings.hooks.SessionStart[0].hooks[0].command, 'npx recollector hook start');
+    assert.equal(settings.hooks.UserPromptSubmit[0].hooks[0].command, 'npx recollector hook prompt');
+    assert.equal(settings.hooks.Stop[0].hooks[0].command, 'npx recollector hook stop');
+    runCmd(root, ['init', '--stop']);
+    assert.equal(JSON.parse(readFileSync(settingsPath, 'utf8')).hooks.Stop.length, 1);
+
+    runCmd(root, ['procedure', '--title', 'Apple release', '--when', 'ios, app store',
+      '--body', '1. The owner has no iPhone, iPad or Mac.\n2. Upload the build to TestFlight from the workflow.']);
+    const first = /recorded (\S+)/.exec(runCmd(root, ['word', 'every major browser supports JPEG XL, never rehash this']).stdout)[1];
+    runCmd(root, ['note', first, 'Every major browser supports JPEG XL', '--standing']);
+    const hook = (sub, input) => runCmd(root, ['hook', sub], false, {}, JSON.stringify(input)).stdout;
+
+    const start = hook('start', {hook_event_name: 'SessionStart', source: 'compact'});
+    assert.match(start, /HANDOFF \(HANDOFF\.md, read whole\):/);
+    assert.match(start, /STANDING .*\n- Every major browser supports JPEG XL/);
+
+    const prompt = hook('prompt', {prompt: 'set up the Opus TestFlight upload --dry-run'});
+    const cite = /recorded (\S+)/.exec(prompt)[1];
+    assert.match(prompt, /procedure apple-release \(named by: testflight/);
+    assert.match(prompt, /no iPhone, iPad or Mac/);
+    assert.ok(prompt.includes(`recollector note ${cite} `));
+    const words = readFileSync(join(root, 'records', 'words', `${cite.split('#')[0]}.md`), 'utf8');
+    assert.match(words, /source: prompt\n\n> set up the Opus TestFlight upload --dry-run\n/);
+    assert.match(hook('prompt', {prompt: 'does every browser really support it'}), /SAID[\s\S]*\(standing\): "every major browser supports JPEG XL/);
+    assert.equal(hook('prompt', {prompt: '/compact'}), '');
+
+    const transcript = join(root, 'transcript.jsonl');
+    const say = text => JSON.stringify({type: 'assistant', message: {content: [{type: 'text', text}]}}) + '\n';
+    writeFileSync(transcript, say('Build passed.') + say('The gate passed.\nWe could not confirm browser support for JPEG XL.'));
+    const stop = JSON.parse(hook('stop', {transcript_path: transcript}));
+    assert.equal(stop.decision, 'block');
+    assert.match(stop.reason, /could not confirm browser support[\s\S]*Every major browser supports JPEG XL/);
+    assert.equal(hook('stop', {transcript_path: transcript, stop_hook_active: true}), '');
+    writeFileSync(transcript, say('Every major browser supports JPEG XL, so the page ships as is.'));
+    assert.equal(hook('stop', {transcript_path: transcript}), '');
+  });
+
+  it('ranks brief matches, searches configured logs, hides superseded words, and caps at 25 lines', () => {
+    mkdirSync(join(root, 'records'), {recursive: true});
+    mkdirSync(join(root, 'docs'), {recursive: true});
+    writeFileSync(join(root, 'docs', 'decisions-log.tsv'), 'vendor-alpha\t2026-11-28\tapproved\tWidgets supplier selected\n');
+    writeFileSync(join(root, 'records', 'config.json'), JSON.stringify({
+      timezone: 'UTC',
+      logs: [{path: 'docs/decisions-log.tsv', format: 'tsv', label: 'LOG vendor', tag: 'vendor'}],
+    }));
+    const old = /recorded (\S+)/.exec(runCmd(root, ['word', '--note', 'Widgets layout v1', 'widgets go in the sidebar']).stdout)[1];
+    runCmd(root, ['word', '--note', 'Widgets layout v2', '--supersedes', old, 'widgets go in the footer']);
+    runCmd(root, ['item', 'open', '--name', 'body-only', '--title', 'General defaults', '--body', 'Notes mentioning widgets in passing.']);
+    const brief = runCmd(root, ['brief', 'widgets']).stdout;
+    const lines = brief.trim().split('\n');
+    const noted = lines.findIndex(l => l.includes('Widgets layout v2'));
+    const body = lines.findIndex(l => l.includes('body-only'));
+    assert.ok(noted > 0 && noted < body, `a noted word should beat a body match:\n${brief}`);
+    assert.ok(brief.includes('[LOG vendor] vendor-alpha'), `expected configured log entry:\n${brief}`);
+    assert.ok(!brief.includes('Widgets layout v1'), 'a superseded word should not appear without --all');
+    assert.ok(runCmd(root, ['brief', '--all', 'widgets']).stdout.includes('Widgets layout v1'));
+    for (let i = 0; i < 30; i++) {
+      runCmd(root, ['item', 'open', '--name', `flood-${i}`, '--title', `Flood item ${i}`, '--holder', 'bot', '--tags', 'flood']);
+    }
+    assert.equal(runCmd(root, ['brief', 'flood']).stdout.trim().split('\n').length, 25);
+  });
+
+  it('preserves procedure fields and body unless an edit replaces them', () => {
+    runCmd(root, ['init']);
+    const cite = runCmd(root, ['word', 'Keep the original draft.']).stdout.match(/recorded (\S+)/)[1];
+    runCmd(root, ['procedure', '--title', 'Read a draft', '--when', 'read draft', '--body', '-', '--words', cite], false, {}, '1. Read.\n2. Reply.\n');
+    const file = join(root, 'records', 'procedures', 'read-a-draft.md');
+    writeFileSync(file, readFileSync(file, 'utf8').replace('\n---\n', '\ncustom: keep this\n---\n'));
+    runCmd(root, ['procedure', '--update', '--name', 'read-a-draft', '--when', 'review draft']);
+    const updated = parseFrontMatter(readFileSync(file, 'utf8'));
+    assert.equal(updated.meta.custom, 'keep this');
+    assert.equal(updated.meta.words, cite);
+    assert.equal(updated.meta.when, 'review draft');
+    assert.equal(updated.body.trim(), '1. Read.\n2. Reply.');
   });
 });

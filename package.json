@@ -1,6 +1,6 @@
 {
   "name": "recollector",
-  "version": "0.3.0-alpha.6",
+  "version": "0.4.0",
   "description": "Shared memory for AI agents, in plain Markdown in Git: the person's words, who holds what, how tasks are done.",
   "keywords": [
     "agents",
@@ -28,6 +28,7 @@
   "files": [
     "recollector.mjs",
     "mail.mjs",
+    "migrate-0.4.mjs",
     "README.md",
     "LICENSE"
   ]

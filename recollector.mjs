@@ -1,6 +1,6 @@
 #!/usr/bin/env node
 // recollector.mjs: minimal zero-dependency record tool for agent leads (Node 22, MIT).
-// Three structured docs read in pieces (intent, open work, procedures), one short HANDOFF.md
+// Three records read in pieces (the person's words, open work, procedures), one short HANDOFF.md
 // read whole outside the tool, plus an optional Git-plumbing team mail add-on.
 //
 import {execFileSync} from 'node:child_process';
@@ -20,7 +20,6 @@ export const DEFAULT_STATUSES = [
   'parked',
 ];
 const CLOSED_STATUSES = new Set(['done', 'declined', 'superseded']);
-const INACTIVE_INTENT = new Set(['superseded', 'expired']);
 const CLOCK_GRACE_MS = 5 * 60 * 1000;
 
 const STATUS_ALIASES = new Map([
@@ -32,12 +31,6 @@ const STATUS_ALIASES = new Map([
   ['closed', 'done'],
   ['ideas', 'idea'],
 ]);
-
-export const INTENT_KEY_ORDER = [
-  'id', 'title', 'area', 'kind', 'status', 'since', 'updated',
-  'owner_decision', 'status_inferred', 'words', 'supersedes', 'superseded_by',
-  'tags', 'view', 'section', 'order',
-];
 
 export const WORK_KEY_ORDER = [
   'id', 'title', 'area', 'status', 'holder', 'where', 'next', 'due', 'done_when',
@@ -226,7 +219,6 @@ export function loadConfig(root) {
   const areas = Array.isArray(raw.areas) && raw.areas.length ? raw.areas : ['general'];
   const statuses = Array.isArray(raw.statuses) && raw.statuses.length ? raw.statuses : DEFAULT_STATUSES;
   const views = Array.isArray(raw.views) ? raw.views : [
-    {id: 'intent', type: 'intent', path: 'docs/intent.md', title: 'Intent', intro: 'Standing intent: verbatim quotes with minimal notes.', sections: []},
     {id: 'open-work', type: 'work', path: 'docs/open-work.md', title: 'Open work', intro: 'Live work items.', sections: []},
     {id: 'procedures', type: 'procedures', path: 'docs/procedures.md', title: 'Procedures', intro: 'Step-by-step recipes followed before an action.', sections: []},
   ];
@@ -518,7 +510,7 @@ export function loadWords(root, cfg, onlyDate) {
       const line = lines[i];
       if (line.startsWith('## ')) {
         flush();
-        cur = {id: line.slice(3).trim(), date, time: '', tags: [], source: '', context: '', quoteLines: [], quote: '', file: rel, line: i + 1};
+        cur = {id: line.slice(3).trim(), date, time: '', tags: [], source: '', context: '', note: '', standing: false, supersedes: [], quoteLines: [], quote: '', file: rel, line: i + 1};
         continue;
       }
       if (!cur) {
@@ -530,6 +522,9 @@ export function loadWords(root, cfg, onlyDate) {
         if (line.startsWith('tags:')) { cur.tags = parseList(line.slice(5)); continue; }
         if (line.startsWith('source:')) { cur.source = line.slice(7).trim(); continue; }
         if (line.startsWith('context:')) { cur.context = line.slice(8).trim(); continue; }
+        if (line.startsWith('note:')) { cur.note = line.slice(5).trim(); continue; }
+        if (line.startsWith('standing:')) { cur.standing = line.slice(9).trim() === 'true'; continue; }
+        if (line.startsWith('supersedes:')) { cur.supersedes = parseList(line.slice(11)); continue; }
         if (!line.trim()) continue;
       }
       if (line.startsWith('>')) cur.quoteLines.push(line.replace(/^> ?/, ''));
@@ -538,56 +533,14 @@ export function loadWords(root, cfg, onlyDate) {
     flush();
     byDay.set(date, {date, file: rel, meta, entries});
   }
+  for (const w of allEntries) for (const old of w.supersedes) { const o = byCite.get(old); if (o) o.supersededBy = w.cite; }
   return {byDay, byCite, allEntries, parseErrors};
 }
 
-export function loadIntent(root, cfg) {
-  const dir = join(root, cfg.recordsDir, 'intent');
-  const items = [];
-  const byId = new Map();
-  const parseErrors = [];
-  const prefixParts = cfg.recordsDir.split('/').filter(Boolean).length + 1;
-  const defView = defaultIntentViewId(cfg);
-
-  for (const file of listMarkdownFiles(dir)) {
-    const rel = posix(relative(root, file));
-    const parts = rel.split('/');
-    const expectedArea = parts.length > prefixParts + 1 ? parts[prefixParts] : 'general';
-    const expectedSlug = (parts.slice(prefixParts + 1).join('/') || basename(file)).replace(/\.md$/, '');
-    const expectedId = `${expectedArea}/${expectedSlug}`;
-    const rawText = readFileSync(file, 'utf8');
-    const {meta, body, error} = parseFrontMatter(rawText);
-    if (error) { parseErrors.push({file: rel, error}); continue; }
-    const entry = {
-      file: rel,
-      absPath: file,
-      rawText,
-      expectedArea,
-      expectedId,
-      id: meta.id || expectedId,
-      title: meta.title || '',
-      area: meta.area || expectedArea,
-      kind: meta.kind || 'intent',
-      status: meta.status || 'live',
-      since: meta.since || '',
-      updated: meta.updated || '',
-      owner_decision: meta.owner_decision || '',
-      status_inferred: meta.status_inferred === 'true',
-      words: parseList(meta.words),
-      supersedes: parseList(meta.supersedes),
-      superseded_by: meta.superseded_by || '',
-      tags: parseList(meta.tags),
-      view: meta.view || defView,
-      section: meta.section || '',
-      order: meta.order !== undefined ? Number(meta.order) : 999999,
-      evidence: meta.evidence === 'true',
-      meta,
-      body,
-    };
-    items.push(entry);
-    byId.set(entry.id, entry);
-  }
-  return {items, byId, parseErrors};
+// A standing word is one the person settled: its note is the fact. It stands until a newer word supersedes it.
+export function standingWords(root, cfg) {
+  return loadWords(root, cfg).allEntries.filter(w => w.standing && !w.supersededBy)
+    .map(w => ({cite: w.cite, title: w.note || clip(w.quote, 140), words: [w.cite]}));
 }
 
 export function loadWork(root, cfg) {
@@ -668,23 +621,6 @@ export function loadProcedures(root, cfg) {
 }
 
 
-function listMarkdownWithRel(dir, relPrefix) {
-  if (!existsSync(dir)) return [];
-  const out = [];
-  const walk = (absDir, relDir) => {
-    const entries = readdirSync(absDir, {withFileTypes: true});
-    entries.sort((a, b) => (a.name < b.name ? -1 : a.name > b.name ? 1 : 0));
-    for (const entry of entries) {
-      const full = join(absDir, entry.name);
-      const rel = `${relDir}/${entry.name}`;
-      if (entry.isDirectory()) walk(full, rel);
-      else if (entry.isFile() && entry.name.endsWith('.md')) out.push({abs: full, rel, name: entry.name});
-    }
-  };
-  walk(dir, relPrefix);
-  return out;
-}
-
 function loadRecentWords(root, cfg, days) {
   const dir = join(root, cfg.recordsDir, 'words');
   if (!existsSync(dir)) return {recentDates: [], recentWords: []};
@@ -711,96 +647,6 @@ function loadRecentWords(root, cfg, days) {
     }
   }
   return {recentDates, recentWords};
-}
-
-function loadNowSnapshot(root, cfg) {
-  const recRel = posix(cfg.recordsDir).replace(/^\/+|\/+$/g, '');
-  const prefixParts = recRel.split('/').filter(Boolean).length + 1;
-  const defIntentView = defaultIntentViewId(cfg);
-  const defWorkView = defaultWorkViewId(cfg);
-
-  const intentItems = [];
-  for (const {abs, rel, name} of listMarkdownWithRel(join(root, cfg.recordsDir, 'intent'), `${recRel}/intent`)) {
-    const rawText = readFileSync(abs, 'utf8');
-    const parts = rel.split('/');
-    const expectedArea = parts.length > prefixParts + 1 ? parts[prefixParts] : 'general';
-    const expectedSlug = (parts.slice(prefixParts + 1).join('/') || name).replace(/\.md$/, '');
-    const expectedId = `${expectedArea}/${expectedSlug}`;
-    if (!rawText.includes('kind: principle') && !rawText.includes('Findings')) {
-      intentItems.push({
-        file: rel, absPath: abs, rawText, id: expectedId,
-        title: '', area: expectedArea, kind: 'intent', status: 'live',
-        view: defIntentView, order: 999999, meta: {}, body: '',
-      });
-      continue;
-    }
-    const {meta, body, error} = parseFrontMatter(rawText);
-    if (error) continue;
-    intentItems.push({
-      file: rel, absPath: abs, rawText,
-      id: meta.id || expectedId,
-      title: meta.title || '',
-      area: meta.area || expectedArea,
-      kind: meta.kind || 'intent',
-      status: meta.status || 'live',
-      view: meta.view || defIntentView,
-      order: meta.order !== undefined ? Number(meta.order) : 999999,
-      meta, body,
-    });
-  }
-
-  const workItems = [];
-  for (const {abs, rel, name} of listMarkdownWithRel(join(root, cfg.recordsDir, 'work'), `${recRel}/work`)) {
-    const rawText = readFileSync(abs, 'utf8');
-    const {meta, body, error} = parseFrontMatter(rawText);
-    if (error) continue;
-    const expectedId = name.slice(0, -3);
-    workItems.push({
-      file: rel,
-      absPath: abs,
-      rawText,
-      expectedId,
-      id: meta.id || expectedId,
-      title: meta.title || '',
-      area: meta.area || cfg.areas[0] || 'general',
-      status: meta.status || 'running',
-      holder: meta.holder || '',
-      where: meta.where || '',
-      next: meta.next || '',
-      due: meta.due || '',
-      done_when: meta.done_when || '',
-      updated: meta.updated || '',
-      status_inferred: meta.status_inferred === 'true',
-      words: meta.words ? parseList(meta.words) : [],
-      tags: meta.tags ? parseList(meta.tags) : [],
-      view: meta.view || defWorkView,
-      section: meta.section || '',
-      order: meta.order !== undefined ? Number(meta.order) : 999999,
-      evidence: meta.evidence === 'true',
-      meta,
-      body,
-    });
-  }
-
-  const procedureItems = [];
-  for (const {abs, rel, name} of listMarkdownWithRel(join(root, cfg.recordsDir, 'procedures'), `${recRel}/procedures`)) {
-    const rawText = readFileSync(abs, 'utf8');
-    procedureItems.push({
-      file: rel,
-      absPath: abs,
-      rawText,
-      id: name.slice(0, -3),
-      meta: {},
-      body: '',
-    });
-  }
-
-  return {intentItems, workItems, procedureItems};
-}
-
-function defaultIntentViewId(cfg) {
-  const v = cfg.views.find(x => x.type === 'intent');
-  return v ? v.id : 'intent';
 }
 
 function defaultWorkViewId(cfg) {
@@ -846,9 +692,9 @@ export function extractLatestDateFromText(text, fallbackYear = new Date().getUTC
 // ── CLI option parsing ───────────────────────────────────────────────────────
 
 const TIME_FLAGS = new Set(['time', 'date', 'updated', 'timestamp', 'at']);
-const WORD_FLAGS = new Set(['tags', 'context', 'source', 'help', 'root', ...TIME_FLAGS]);
+const WORD_FLAGS = new Set(['tags', 'context', 'source', 'note', 'standing', 'supersedes', 'help', 'root', ...TIME_FLAGS]);
 const BRIEF_FLAGS = new Set(['all', 'limit', 'full', 'help', 'root']);
-const BOOL_FLAGS = new Set(['all', 'full', 'strict', 'check', 'update', 'help', 'mail', 'config', 'evidence']);
+const BOOL_FLAGS = new Set(['all', 'full', 'strict', 'check', 'update', 'help', 'mail', 'config', 'evidence', 'standing', 'stop']);
 
 function parseCli(argv) {
   const flags = Object.create(null);
@@ -909,8 +755,8 @@ Keep this file short (about one page) and read it whole at every start and after
 ## Where things are
 
 - Workspace branch: \`<branch>\`
-- Records: \`records/\` (\`words/\`, \`intent/\`, \`work/\`, \`procedures/\`)
-- Rendered docs: \`docs/intent.md\`, \`docs/open-work.md\`, \`docs/procedures.md\`
+- Records: \`records/\` (\`words/\`, \`work/\`, \`procedures/\`)
+- Rendered docs: \`docs/open-work.md\`, \`docs/procedures.md\`
 - Key files and tools: <paths>
 
 ## Three things that matter now
@@ -963,7 +809,7 @@ function buildAgentsSection(withMail) {
     "Your memory for this project is plain Markdown in this repository: `HANDOFF.md` and `records/`. Read and write it with the `recollector` command or as ordinary files.",
     "- When you start, and after any reset of your context, run `recollector now` and read it whole.",
     "- Before a task, run `recollector brief <the task>` and follow what it prints. Before you ask the user anything, run `recollector ask <your question>`, and if they already answered, use that answer.",
-    "- When the user says something that matters, record their exact words (`word`), what it decides (`intent`) and anything to do (`item`, with who does it and when it is done). Treat ideas and findings from anywhere, other agents and reports included, the same way: work, a note, or a recorded decision not to, with the reason.",
+    "- The user's messages are recorded as they arrive where the hooks are installed. Otherwise record their exact words yourself (`word`). Say in one line what a word decides (`note`), and open anything to do (`item`, with who does it and when it is done). Treat ideas and findings from anywhere, other agents and reports included, the same way: work, a note, or a recorded decision not to, with the reason.",
     "- When something goes wrong, fix the how-to it came from (`procedure`) so it does not happen again.",
     "- Before you stop, act on the loose ends `now` lists and update `HANDOFF.md` to how things stand.",
     "- Only the user's own recorded words count as their approval. Keep the records short and true, and close what is done.",
@@ -979,9 +825,15 @@ function cmdInit(root, cfg, flags) {
   const withMail = Boolean(flags.mail);
   const recDir = join(root, cfg.recordsDir);
   mkdirSync(join(recDir, 'words'), {recursive: true});
-  mkdirSync(join(recDir, 'intent', 'general'), {recursive: true});
   mkdirSync(join(recDir, 'work'), {recursive: true});
   mkdirSync(join(recDir, 'procedures'), {recursive: true});
+  // Two clones append to the same day of words and regenerate the same views. A union merge never conflicts, and
+  // the next render rewrites a view whole.
+  const attrPath = join(root, '.gitattributes');
+  const attrs = existsSync(attrPath) ? readFileSync(attrPath, 'utf8') : '';
+  const wanted = [`${cfg.recordsDir}/words/*.md`, ...cfg.views.map(view => view.path)]
+    .map(path => `${path} merge=union`).filter(line => !attrs.includes(line));
+  if (wanted.length) writeFileSync(attrPath, attrs + (attrs && !attrs.endsWith('\n') ? '\n' : '') + wanted.join('\n') + '\n');
 
   const cfgData = cfg.configPath ? cfg.raw : {timezone: cfg.timezone};
   if (withMail && !cfgData.mail?.enabled) {
@@ -1049,6 +901,7 @@ function cmdInit(root, cfg, flags) {
   const claudePath = join(root, 'CLAUDE.md');
   if (!existsSync(claudePath)) { writeFileSync(claudePath, '@AGENTS.md\n'); console.log('  CLAUDE.md: created (imports AGENTS.md)'); }
   else console.log('  CLAUDE.md: kept existing');
+  console.log(`  .claude/settings.json: ${writeClaudeHooks(root, Boolean(flags.stop))}`);
 }
 
 // ── Command: brief ───────────────────────────────────────────────────────────
@@ -1171,10 +1024,6 @@ function loadConfiguredLogs(root, cfg, {includeAll, now}) {
   return out;
 }
 
-function isLiveIntent(record) {
-  return !INACTIVE_INTENT.has(record.status);
-}
-
 function cmdBrief(root, cfg, flags, pos, hooks) {
   const query = pos.join(' ').trim();
   const phrase = searchText(query);
@@ -1190,18 +1039,6 @@ function cmdBrief(root, cfg, flags, pos, hooks) {
   for (const p of loadProcedures(root, cfg).items) {
     candidates.push({...p, kind: 'procedure', label: 'PROCEDURE', date: p.updated.slice(0, 10)});
   }
-  for (const d of loadIntent(root, cfg).items) {
-    const live = isLiveIntent(d);
-    if (!includeAll && !live) continue;
-    const kind = d.kind === 'principle' ? 'PRINCIPLE' : d.kind === 'declined' ? 'DECLINED' : 'INTENT';
-    candidates.push({
-      ...d,
-      kind: 'intent',
-      label: kind === 'DECLINED' && live ? kind : `${kind} ${d.status}`,
-      tags: [...d.tags, d.area, d.kind],
-      date: d.since || d.updated.slice(0, 10),
-    });
-  }
   for (const w of loadWork(root, cfg).items) {
     if (!includeAll && !isLiveWork(w, cfg)) continue;
     candidates.push({
@@ -1214,7 +1051,8 @@ function cmdBrief(root, cfg, flags, pos, hooks) {
     });
   }
   for (const w of loadWords(root, cfg).allEntries) {
-    candidates.push({...w, id: w.cite, kind: 'words', label: 'WORDS', body: [w.context, w.quote].join('\n')});
+    if (w.supersededBy && !includeAll) continue;
+    candidates.push({...w, id: w.cite, kind: 'words', title: w.note, label: w.standing ? 'WORDS standing' : 'WORDS', body: [w.context, w.quote].join('\n')});
   }
   candidates.push(...loadConfiguredLogs(root, cfg, {includeAll, now}));
   candidates.push(...(hooks?.extraBrief?.(root, cfg, {includeAll, now}) || []));
@@ -1245,7 +1083,7 @@ function cmdBrief(root, cfg, flags, pos, hooks) {
     const {kind, label, id, date, title, when, file, body, quote, holder, next} = candidate;
     const heading = `[${label}] ${id}${date ? ` (${date})` : ''}`;
     let summary = candidate.summary || title;
-    if (kind === 'words') summary = `"${clip(quote, 95)}"`;
+    if (kind === 'words') summary = `${title ? `${title} — ` : ''}"${clip(quote, title ? 60 : 95)}"`;
     if (kind === 'procedure' && when) summary += ` — when: ${clip(when, 65)}`;
     if (kind === 'work') summary += `${holder ? ` [${holder}]` : ''}${next ? ` — next: ${clip(next, 55)}` : ''}`;
 
@@ -1674,7 +1512,6 @@ export function looseEnds(root, cfg, now, items, words, preloaded = null) {
     }
   }
 
-  const intentItems = preloaded?.intentItems || loadIntent(root, cfg).items;
   const procedureItems = preloaded?.procedureItems || loadProcedures(root, cfg).items;
   const workById = new Map(items.map(w => [w.id, w]));
   const lastDay = words.length ? words[0].date : '';
@@ -1691,13 +1528,12 @@ export function looseEnds(root, cfg, now, items, words, preloaded = null) {
       }
     };
     for (const w of items) collectRecord(w, 'work');
-    for (const d of intentItems) collectRecord(d, 'intent');
     for (const p of procedureItems) collectRecord(p, 'procedure');
   }
 
   const uncited = words
     .map((w, idx) => ({w, idx}))
-    .filter(({w}) => !cited.has(w.cite))
+    .filter(({w}) => !w.note && !cited.has(w.cite))
     .map(({w, idx}) => {
       const ts = parseTimestamp(w.time || w.date, now.offsetMs, cfg.timezone);
       return {
@@ -1705,7 +1541,7 @@ export function looseEnds(root, cfg, now, items, words, preloaded = null) {
         epochMs: ts ? ts.epochMs : now.epochMs,
         seq: -idx,
         cite: w.cite,
-        text: `uncited word ${w.time || w.date}: "${clip(w.quote, 76)}": recollector intent --words ${w.cite} --title "<decision>"`,
+        text: `uncited word ${w.time || w.date}: "${clip(w.quote, 76)}": recollector note ${w.cite} "<what it decides>"`,
       };
     })
     .sort((a, b) => a.epochMs - b.epochMs || a.seq - b.seq || a.cite.localeCompare(b.cite));
@@ -1802,7 +1638,7 @@ export function looseEnds(root, cfg, now, items, words, preloaded = null) {
         const m = /(20\d{6})(?!.*20\d{6})/.exec(name);
         if (!m || today - dayNumber(m[1]) > days) continue;
         const epochMs = dayNumber(m[1]) * 86400000;
-        const citing = allRecordTexts.filter(r => (r.kind === 'work' || r.kind === 'intent') && r.fullText.includes(name));
+        const citing = allRecordTexts.filter(r => r.kind === 'work' && r.fullText.includes(name));
         if (!citing.length) {
           arrivalEnds.push({
             kind: 'unassessed',
@@ -1818,9 +1654,7 @@ export function looseEnds(root, cfg, now, items, words, preloaded = null) {
           if (incomplete && !withFindings.some(c => c.findings.openCount === 0 && c.findings.total > 0)) {
             const f = incomplete.findings;
             const detail = f.total === 0 ? 'empty Findings list' : `${f.openCount}/${f.total} finding(s) unticked`;
-            const clearCmd = incomplete.kind === 'intent'
-              ? `recollector intent --update --name ${incomplete.record.id} --body -`
-              : `recollector item update ${incomplete.record.id} --body -`;
+            const clearCmd = `recollector item update ${incomplete.record.id} --body -`;
             arrivalEnds.push({
               kind: 'unassessed',
               epochMs,
@@ -1851,22 +1685,20 @@ export function looseEnds(root, cfg, now, items, words, preloaded = null) {
 }
 
 // ask: before asking the user anything, print what they already said about it. Every word that holds all the terms,
-// newest first, then the live intent that names them. If this prints the answer, use it and don't ask.
+// newest first, each with its note. If this prints the answer, use it and don't ask.
 function cmdAsk(root, cfg, flags, rest) {
   const terms = rest.join(' ').toLowerCase().split(/\s+/).filter(Boolean);
   if (!terms.length) fail('ask needs words: recollector ask <what you would ask the user>');
   const {allEntries} = loadWords(root, cfg);
   const hit = s => { const l = String(s || '').toLowerCase(); return terms.every(t => l.includes(t)); };
-  const words = allEntries.filter(w => hit(`${w.quote}\n${w.context}`)).sort((a, b) => `${b.date} ${b.time}`.localeCompare(`${a.date} ${a.time}`));
+  const words = allEntries.filter(w => hit(`${w.quote}\n${w.context}\n${w.note}`)).sort((a, b) => `${b.date} ${b.time}`.localeCompare(`${a.date} ${a.time}`));
   const limit = Number(flags.limit) || 12;
   console.log(`THE USER'S WORDS holding "${terms.join(' ')}" (${words.length}):`);
   if (!words.length && !printSaid(root, cfg, rest.join(' '))) console.log('  (none: the user has not said it, so asking is fine)');
-  for (const w of words.slice(0, limit)) console.log(`- ${w.cite} ${w.time || w.date}: "${clip(w.quote.replace(/\s+/g, ' '), 220)}"`);
-  const dir = join(root, cfg.recordsDir, 'intent');
-  const intents = [];
-  if (existsSync(dir)) for (const f of listMarkdownFiles(dir)) { const s = readFileSync(f, 'utf8'); if (/^status: live$/m.test(s) && hit(s)) intents.push(posix(relative(root, f))); }
-  console.log(`LIVE INTENT naming it (${intents.length}):`);
-  for (const f of intents.slice(0, limit)) console.log(`- ${f}`);
+  for (const w of words.slice(0, limit)) {
+    const mark = w.supersededBy ? ` (superseded by ${w.supersededBy})` : w.standing ? ' (standing)' : '';
+    console.log(`- ${w.cite} ${w.time || w.date}${mark}: "${clip(w.quote.replace(/\s+/g, ' '), 220)}"${w.note ? ` — ${w.note}` : ''}`);
+  }
 }
 
 async function cmdNow(root, cfg, flags) {
@@ -1891,9 +1723,9 @@ async function cmdNow(root, cfg, flags) {
     }
   }
 
-  const {intentItems, workItems, procedureItems} = loadNowSnapshot(root, cfg);
-  const principles = intentItems.filter(d => isLiveIntent(d) && d.kind === 'principle')
-    .sort((a, b) => a.order - b.order || a.id.localeCompare(b.id));
+  const workItems = loadWork(root, cfg).items;
+  const procedureItems = loadProcedures(root, cfg).items;
+  const standing = standingWords(root, cfg);
   const byStatus = Map.groupBy(workItems.filter(w => isLiveWork(w, cfg)), w => w.status);
   const waiting = byStatus.get('waiting on the owner') || [];
   const blocked = byStatus.get('blocked') || [];
@@ -1919,7 +1751,7 @@ async function cmdNow(root, cfg, flags) {
     for (const line of lines.slice(0, 150)) console.log(`  ${line}`);
     if (lines.length > 150) console.log(`  ... (${lines.length - 150} more lines in ${cfg.handoff})`);
   }
-  if (principles.length) printList('PRINCIPLES', principles, 12, p => `- ${p.id}: ${p.title}`);
+  if (standing.length) printList('STANDING (the person settled these: state them as facts, never doubt or re-ask them)', standing, 20, s => `- ${s.title} (${s.cite})`);
 
   if (full) {
     printList('WAITING ON THE OWNER', waiting, waiting.length, w => `- ${w.id}: ${task(w)}`);
@@ -1929,17 +1761,18 @@ async function cmdNow(root, cfg, flags) {
     console.log(`BLOCKED (${blocked.length}): ${blocked.length ? 'recollector now --full' : 'none'}`);
   }
 
-  const ends = looseEnds(root, cfg, now, workItems, recentWords, {intentItems, procedureItems, gitState});
+  const ends = looseEnds(root, cfg, now, workItems, recentWords, {procedureItems, gitState});
   if (ends.length) {
     console.log(`LOOSE ENDS (${ends.length}):`);
     if (full) {
       for (const e of ends) console.log(`- ${e.text}`);
     } else {
-      const uncitedEnds = ends.filter(e => e.kind === 'uncited');
+      const allUncited = ends.filter(e => e.kind === 'uncited');
+      const uncitedEnds = allUncited.slice(-6);
       const restEnds = ends.filter(e => e.kind !== 'uncited');
       const budget = Math.max(0, 12 - uncitedEnds.length);
       const shown = [...uncitedEnds, ...restEnds.slice(0, budget)];
-      const hidden = restEnds.slice(budget);
+      const hidden = [...allUncited.slice(0, -6), ...restEnds.slice(budget)];
       for (const e of shown) console.log(`- ${e.text}`);
       if (hidden.length) {
         const labelOf = k => k === 'unassessed' ? 'arrivals' : k === 'untouched' ? 'overdue' : k;
@@ -2096,10 +1929,11 @@ function cmdWord(root, cfg, flags, pos) {
     ? readFileSync(file, 'utf8').replace(/\r\n/g, '\n')
     : `---\ndate: ${now.dateStr}\n---\n\n# Owner words, ${now.dateStr}\n`;
 
-  const idRe = new RegExp(`^## w-${now.compactDate}-(\\d+)`, 'gm');
-  let maxSeq = 0, m;
-  while ((m = idRe.exec(existing))) maxSeq = Math.max(maxSeq, Number(m[1]));
-  const id = `w-${now.compactDate}-${String(maxSeq + 1).padStart(2, '0')}`;
+  // The id is the clock time plus two random characters, so two clones never write the same id on one day.
+  const clock = getClockParts(new Date(now.epochMs), cfg.timezone);
+  let id;
+  do id = `w-${now.compactDate}-${clock.hour}${clock.minute}${clock.second}${randomUUID().slice(0, 2)}`;
+  while (existing.includes(`\n## ${id}\n`));
   const cite = `${now.dateStr}#${id}`;
 
   const context = String(flags.context || '').replace(/[\r\n]+/g, ' ').trim();
@@ -2113,6 +1947,9 @@ function cmdWord(root, cfg, flags, pos) {
   if (tags) blockLines.push(`tags: ${tags}`);
   if (context) blockLines.push(`context: ${context}`);
   if (flags.source) blockLines.push(`source: ${String(flags.source).replace(/[\r\n]+/g, ' ').trim()}`);
+  if (optionText(flags.note)) blockLines.push(`note: ${optionText(flags.note).replace(/\s+/g, ' ')}`);
+  if (flags.standing === true) blockLines.push('standing: true');
+  if (optionText(flags.supersedes)) blockLines.push(`supersedes: ${formatList(parseList(flags.supersedes))}`);
   blockLines.push('');
   for (const line of text.replace(/\r\n/g, '\n').split('\n')) blockLines.push(line ? `> ${line}` : '>');
   blockLines.push('');
@@ -2121,6 +1958,46 @@ function cmdWord(root, cfg, flags, pos) {
   console.log(`recorded ${cite} in ${cfg.recordsDir}/words/${now.dateStr}.md (${now.stamp})`);
   printKnown(root, cfg, text);
   printSaid(root, cfg, text, {skip: [cite]});
+  return cite;
+}
+
+// ── Command: note ────────────────────────────────────────────────────────────
+
+// A word is noted in one line: what it decides. --standing settles it, and --supersedes retires an older word
+// without touching it. Header lines sit above the quote, and the quote is never edited.
+function cmdNote(root, cfg, flags, pos) {
+  rejectInventedTimeFlags(flags);
+  const help = 'usage: recollector note <cite> <what it decides> [--standing] [--supersedes CITE]';
+  const cite = pos[0] || '';
+  const [day, id] = cite.split('#');
+  if (!id || !isValidYmd(day)) fail(help);
+  const file = join(root, cfg.recordsDir, 'words', `${day}.md`);
+  const lines = existsSync(file) ? readFileSync(file, 'utf8').replace(/\r\n/g, '\n').split('\n') : [];
+  const at = lines.indexOf(`## ${id}`);
+  if (at < 0) fail(`word not found: ${cite}`);
+  let end = at + 1;
+  while (end < lines.length && lines[end].trim() && !lines[end].startsWith('>') && !lines[end].startsWith('## ')) end++;
+  const set = (key, value) => {
+    let i = -1;
+    for (let n = at + 1; n < end; n++) if (lines[n].startsWith(`${key}:`)) i = n;
+    if (i >= 0 && value) lines[i] = `${key}: ${value}`;
+    else if (i >= 0) { lines.splice(i, 1); end--; }
+    else if (value) lines.splice(end++, 0, `${key}: ${value}`);
+  };
+  const note = pos.slice(1).join(' ').replace(/\s+/g, ' ').trim();
+  if (!note && flags.standing === undefined && flags.supersedes === undefined) fail(help);
+  if (note) set('note', note);
+  if (flags.standing !== undefined) set('standing', flags.standing === true || flags.standing === 'true' ? 'true' : '');
+  if (flags.supersedes !== undefined) {
+    const old = parseList(optionText(flags.supersedes));
+    citedWords(root, cfg, old);
+    set('supersedes', formatList(old));
+  }
+  writeFileAtomic(file, lines.join('\n'));
+  const count = standingWords(root, cfg).length;
+  console.log(`noted ${cite} (${count} standing)`);
+  if (note.length > 90) console.warn('Warning: now clips a note over 90 characters. Say it in fewer words.');
+  if (count > 20) console.warn(`Warning: ${count} standing words and now prints 20. Retire one: recollector note <cite> --standing=false`);
 }
 
 // The names in what the user just said (a tool, a person, a lane, a product) are looked up across every record before the
@@ -2137,8 +2014,7 @@ const COMMON = new Set(('about above after again against also always another any
 export function knownNames(root, cfg, text) {
   const docs = [];
   for (const p of loadProcedures(root, cfg).items) docs.push({kind: 'procedure', id: p.id, label: p.title, raw: `${p.title}\n${p.when}\n${p.body}`, rank: 0, when: parseList(p.when)});
-  for (const d of loadIntent(root, cfg).items) if (isLiveIntent(d)) docs.push({kind: 'intent', id: d.id, label: d.title, raw: `${d.title}\n${d.body || ''}`, rank: 1});
-  for (const w of loadWork(root, cfg).items) docs.push({kind: 'work', id: w.id, label: w.title, raw: `${w.title}\n${w.holder}\n${w.where}\n${w.next}`, rank: 2, updated: w.updated, status: w.status, holder: w.holder});
+  for (const w of loadWork(root, cfg).items) docs.push({kind: 'work', id: w.id, label: w.title, raw: `${w.title}\n${w.holder}\n${w.where}\n${w.next}\n${w.body}`, rank: 2, updated: w.updated, status: w.status, holder: w.holder});
   const handoffPath = join(root, cfg.handoff);
   const handoff = existsSync(handoffPath) ? readFileSync(handoffPath, 'utf8').split('\n') : [];
   // A name is what the records write as one: a capitalized word in mid-sentence three times or more, a holder, or a
@@ -2157,7 +2033,7 @@ export function knownNames(root, cfg, text) {
     if (!hits.length && !lines.length) continue;
     const proc = hits.filter(d => d.kind === 'procedure').sort((a, b) => Number(has(b.label + ' ' + (b.when || []).join(' '), w)) - Number(has(a.label + ' ' + (a.when || []).join(' '), w)))[0];
     const work = hits.filter(d => d.kind === 'work').sort((a, b) => String(b.updated || '').localeCompare(String(a.updated || '')))[0];
-    names.push({name: w, weight: vocab.get(w), count: hits.length, procedure: proc, intent: hits.find(d => d.kind === 'intent'), work, handoff: lines[0]?.trim()});
+    names.push({name: w, weight: vocab.get(w), count: hits.length, procedure: proc, work, handoff: lines[0]?.trim()});
   }
   return names.sort((a, b) => b.weight - a.weight).slice(0, 5);
 }
@@ -2171,13 +2047,12 @@ function printKnown(root, cfg, text) {
     console.log(`- ${n.name}:`);
     if (n.procedure) console.log(`    procedure ${n.procedure.id}: ${clip(n.procedure.label, 120)}  (recollector brief ${n.name})`);
     if (n.handoff) console.log(`    hand-off: ${clip(n.handoff, 200)}`);
-    if (n.intent) console.log(`    intent ${n.intent.id}: ${clip(n.intent.label, 140)}`);
     if (n.work) console.log(`    newest work ${n.work.id} [${n.work.status}]: ${clip(n.work.label, 140)}`);
   }
   for (const {p, hits} of acts) {
-    console.log(`- procedure ${p.id} (its when-words: ${hits.join(', ')}):`);
+    console.log(`- procedure ${p.id} (named by: ${hits.join(', ')}; whole: recollector brief ${p.id}):`);
     const lines = p.body.split('\n').filter(l => l.trim());
-    const shown = lines.length <= 14 ? lines : lines.filter(l => hits.some(h => l.toLowerCase().includes(h))).slice(0, 8);
+    const shown = lines.length <= 14 ? lines : lines.filter((l, i) => i < 3 || hits.some(h => l.toLowerCase().includes(h))).slice(0, 10);
     for (const l of shown) console.log(`    ${clip(l.trim(), 240)}`);
   }
 }
@@ -2187,16 +2062,24 @@ function printKnown(root, cfg, text) {
 // guess. Short procedures print whole; long ones print the steps that name what matched.
 export function procedureMatches(root, cfg, text) {
   const said = ` ${String(text).toLowerCase().replace(/[^\p{L}\p{N}.-]+/gu, ' ')} `;
+  const procedures = loadProcedures(root, cfg).items.map(p => ({p, terms: new Set(searchText(`${p.title}\n${p.when}\n${p.body}`).match(/[\p{L}\p{N}]{4,}/gu) || [])}));
+  // A task said in other words still names its procedure by a term few procedures hold. Each shared term counts 1
+  // over the number of procedures that hold it, and a procedure prints from a score of 1.
+  const rare = [...new Set(said.match(/[\p{L}\p{N}]{4,}/gu) || [])].filter(term => !COMMON.has(term))
+    .map(term => ({term, holders: procedures.filter(entry => entry.terms.has(term))})).filter(({holders}) => holders.length);
   const found = [];
-  for (const p of loadProcedures(root, cfg).items) {
-    const hits = parseList(p.when).map(w => w.toLowerCase().trim()).filter(w => w.length > 2 && said.includes(` ${w} `));
-    if (hits.length) found.push({p, hits});
+  for (const entry of procedures) {
+    const {p} = entry;
+    const when = parseList(p.when).map(w => w.toLowerCase().trim()).filter(w => w.length > 2 && said.includes(` ${w} `));
+    const shared = rare.filter(({holders}) => holders.includes(entry));
+    const score = shared.reduce((sum, {holders}) => sum + 1 / holders.length, 0);
+    if (when.length || score >= 1) found.push({p, hits: when.length ? when : shared.map(({term}) => term), exact: when.length, score});
   }
-  return found.sort((a, b) => b.hits.length - a.hits.length);
+  return found.sort((a, b) => b.exact - a.exact || b.score - a.score);
 }
 
 // One recall for every command that writes or asks. A record's cited words print whole. Then the person's other words and
-// the live intent that share its rarest terms. Each shared term counts 1 over the number of records that hold it, so common
+// that share its rarest terms, standing words first. Each shared term counts 1 over the number of records that hold it, so common
 // words fall away in any language without a word list.
 export function saidAbout(root, cfg, text, {cites = [], skip = [], limit = 3} = {}) {
   const {allEntries, byCite} = loadWords(root, cfg);
@@ -2204,21 +2087,20 @@ export function saidAbout(root, cfg, text, {cites = [], skip = [], limit = 3} = 
   const hidden = new Set([...cites, ...skip]);
   const docs = [];
   for (const w of allEntries) {
-    if (!hidden.has(w.cite)) docs.push({kind: 'words', id: w.cite, at: w.time || w.date, show: w.quote, text: searchText(`${w.quote}\n${w.context}`)});
-  }
-  for (const d of loadIntent(root, cfg).items) {
-    if (isLiveIntent(d) && !hidden.has(d.id)) docs.push({kind: 'intent', id: d.id, at: d.since || d.updated, show: d.title, text: searchText(`${d.title}\n${d.body}`)});
+    if (!hidden.has(w.cite) && !w.supersededBy) docs.push({kind: 'words', id: w.cite, at: w.time || w.date, show: w.quote, note: w.note, standing: w.standing, text: searchText(`${w.quote}\n${w.context}\n${w.note}`)});
   }
   const scores = new Map();
   for (const match of searchTerms(searchText(text))) {
     const hits = docs.filter(doc => match(doc.text));
     for (const doc of hits) scores.set(doc, (scores.get(doc) || 0) + 1 / hits.length);
   }
-  const related = [...scores]
-    .filter(([, score]) => score >= 0.25)
+  const have = new Set(settledKeys(text));
+  const touched = docs.filter(doc => doc.standing && touches(settledKeys(doc.note), have));
+  const related = [...touched, ...[...scores]
+    .filter(([doc, score]) => score >= 0.25 && !touched.includes(doc))
     .sort((a, b) => b[1] - a[1] || String(b[0].at).localeCompare(String(a[0].at)))
     .slice(0, limit)
-    .map(([doc]) => doc);
+    .map(([doc]) => doc)];
   return {cited, related};
 }
 
@@ -2228,7 +2110,7 @@ function printSaid(root, cfg, text, opts) {
   console.log("SAID (the person's own words on this. Act and ask from these, never from memory):");
   for (const w of cited) console.log(`- cited ${w.cite} ${w.time || w.date}: "${clip(w.quote, 220)}"`);
   for (const doc of related) {
-    console.log(doc.kind === 'words' ? `- ${doc.id} ${doc.at}: "${clip(doc.show, 220)}"` : `- intent ${doc.id}: ${clip(doc.show, 220)}`);
+    console.log(`- ${doc.id} ${doc.at}${doc.standing ? ' (standing)' : ''}: "${clip(doc.show, 220)}"${doc.note ? ` — ${doc.note}` : ''}`);
   }
   return true;
 }
@@ -2268,105 +2150,6 @@ function citedWords(root, cfg, ids) {
     if (!byCite.has(id)) console.warn(`Warning: cited words entry does not exist: ${id}`);
   }
   return byCite;
-}
-
-function cmdIntent(root, cfg, flags, hooks) {
-  rejectInventedTimeFlags(flags);
-  const now = nowInZone(cfg);
-
-  if (flags.expire) {
-    const targetId = String(flags.expire).trim();
-    const entry = loadIntent(root, cfg).byId.get(targetId);
-    if (!entry) fail(`intent entry not found: ${targetId}`);
-    noteClock(now, cfg, entry.updated, targetId);
-    entry.meta.status = 'expired';
-    entry.meta.updated = now.stamp;
-    delete entry.meta.status_inferred;
-    let body = entry.body;
-    if (flags.reason) body = `${body.trim()}\n\nExpired (${now.stamp}): ${flags.reason}\n`;
-    writeFileAtomic(entry.absPath, serializeFrontMatter(entry.meta, body, INTENT_KEY_ORDER));
-    console.log(`expired intent ${targetId} (${now.stamp})`);
-    return;
-  }
-
-  const requestedName = optionText(flags.name);
-  const fullId = flags.update && requestedName.includes('/') ? requestedName : '';
-  const existing = fullId ? loadIntent(root, cfg).byId.get(fullId) : null;
-  if (fullId && !existing) fail(`intent entry not found: ${fullId}`);
-  const area = optionText(flags.area) || existing?.area || cfg.areas[0] || 'general';
-  const areaPath = slugify(area);
-  const dir = join(root, cfg.recordsDir, 'intent', areaPath);
-  const requestedTitle = optionText(flags.title);
-  if (!requestedTitle && !(flags.update && requestedName)) fail('--title is required');
-  const slug = recordSlug(dir, requestedName, requestedTitle, flags.update);
-  const id = existing?.id || `${areaPath}/${slug}`;
-  const filePath = existing?.absPath || join(dir, `${slug}.md`);
-  let entry = existing;
-  if (!entry && existsSync(filePath)) {
-    if (!flags.update) fail(`intent entry already exists: ${id} (use --update to edit it)`);
-    entry = parseFrontMatter(readFileSync(filePath, 'utf8'));
-    if (entry.error) fail(`${id}: ${entry.error}`);
-  }
-  const title = requestedTitle || entry?.meta.title;
-  if (!title) fail('--title is required');
-  const kind = optionText(flags.kind) || entry?.meta.kind || 'intent';
-  const status = optionText(flags.status) || entry?.meta.status || 'live';
-  const since = optionText(flags.since) || (entry ? entry.meta.since || '' : now.dateStr);
-  if (flags.since !== undefined && (!isValidYmd(since) || since > now.dateStr)) {
-    fail(`Refused: --since is invalid or ahead of the clock (${now.dateStr})`);
-  }
-  const wordCites = parseList(flags.words);
-  const byCite = citedWords(root, cfg, wordCites);
-  const supersedes = parseList(flags.supersedes);
-  const oldEntries = supersedes.length ? loadIntent(root, cfg).byId : new Map();
-  const oldIds = parseList(entry?.meta.supersedes);
-  const replacements = [];
-  for (const oldId of supersedes) {
-    const old = oldEntries.get(oldId);
-    if (oldId === id || INACTIVE_INTENT.has(status) || (old && (INACTIVE_INTENT.has(old.status) || old.superseded_by))) {
-      if (!oldIds.includes(oldId)) console.warn(`Warning: cannot supersede ${oldId}${old?.superseded_by ? ` (superseded by ${old.superseded_by})` : ''}`);
-      continue;
-    }
-    oldIds.push(oldId);
-    if (old) replacements.push(old);
-    else console.warn(`Warning: --supersedes target does not exist: ${oldId}`);
-  }
-  const defaultPlacement = hooks?.intentPlacement?.(area, kind, cfg) || {
-    view: defaultIntentViewId(cfg),
-    section: area,
-  };
-  noteClock(now, cfg, entry?.meta.updated, id);
-  const meta = {
-    ...entry?.meta,
-    id,
-    title,
-    area: optionText(flags.area) || entry?.meta.area || area,
-    kind,
-    status,
-    since,
-    updated: now.stamp,
-    owner_decision: flags['owner-decision'] ?? entry?.meta.owner_decision ?? (wordCites.length ? 'true' : ''),
-    words: formatList([...parseList(entry?.meta.words), ...wordCites]),
-    supersedes: formatList(oldIds),
-    tags: formatList([...parseList(entry?.meta.tags), ...parseList(flags.tags)]),
-    view: flags.view ?? entry?.meta.view ?? defaultPlacement.view,
-    section: flags.section ?? entry?.meta.section ?? defaultPlacement.section,
-  };
-  let body = flags.body !== undefined ? optionBody(flags.body) : (entry?.body ?? `- **${title}** (${since}).`);
-  if (!entry && flags.body === undefined) {
-    for (const c of wordCites) {
-      if (byCite.has(c)) body += `\n\n> "${byCite.get(c).quote}" (${c})`;
-    }
-  }
-  writeFileAtomic(filePath, serializeFrontMatter(meta, body, INTENT_KEY_ORDER));
-  for (const oldEntry of replacements) {
-    oldEntry.meta.status = 'superseded';
-    oldEntry.meta.superseded_by = id;
-    oldEntry.meta.updated = now.stamp;
-    delete oldEntry.meta.status_inferred;
-    writeFileAtomic(oldEntry.absPath, serializeFrontMatter(oldEntry.meta, oldEntry.body, INTENT_KEY_ORDER));
-  }
-  console.log(`${entry ? 'updated' : 'recorded'} intent ${id} (${kind}, status: ${status}, ${now.stamp})`);
 }
 
 // ── Command: item ────────────────────────────────────────────────────────────
@@ -2571,11 +2354,10 @@ function cmdCheck(root, cfg, flags, hooks) {
   const started = Date.now();
   const now = nowInZone(cfg);
   const words = loadWords(root, cfg);
-  const intent = loadIntent(root, cfg);
   const work = loadWork(root, cfg);
   const procedures = loadProcedures(root, cfg);
   const warnings = words.parseErrors.map(({file, error}) => `${file}: ${error}`);
-  for (const records of [intent, work, procedures]) warnings.push(...recordProblems(records));
+  for (const records of [work, procedures]) warnings.push(...recordProblems(records));
   const cutOff = now.epochMs + CLOCK_GRACE_MS;
   const checkTime = (stamp, subject) => {
     if (!stamp) return null;
@@ -2614,11 +2396,12 @@ function cmdCheck(root, cfg, flags, hooks) {
       const key = quoteKey(item.quote, item.context);
       if (quotes.has(key)) warnings.push(`duplicate quote: ${item.cite} also at ${quotes.get(key)}`);
       else quotes.set(key, item.cite);
+      for (const old of item.supersedes) if (!words.byCite.has(old)) warnings.push(`broken supersedes "${old}": ${item.cite}`);
     }
     checkSequence(day.entries.map(item => item.time), day.file, true);
   }
 
-  for (const record of [...intent.items, ...work.items, ...procedures.items]) {
+  for (const record of [...work.items, ...procedures.items]) {
     if (!record.title) warnings.push(`missing title: ${record.file}`);
     if (record.id !== record.expectedId) warnings.push(`id "${record.id}" mismatches path "${record.expectedId}": ${record.file}`);
     checkTime(record.updated, record.file);
@@ -2633,31 +2416,6 @@ function cmdCheck(root, cfg, flags, hooks) {
       }
     }
   }
-  const claims = new Map();
-  const missingCites = [];
-  for (const record of intent.items) {
-    checkTime(record.since, record.file);
-    if (record.owner_decision === 'true' && isLiveIntent(record) && !record.words.length) {
-      missingCites.push(record.id);
-    }
-    for (const target of record.supersedes) {
-      const old = intent.byId.get(target);
-      if (!old) warnings.push(`broken supersedes "${target}": ${record.file}`);
-      else if (old.superseded_by !== record.id) warnings.push(`supersession disagrees with "${target}": ${record.file}`);
-      if (claims.has(target)) warnings.push(`multiple successors for ${target}: ${claims.get(target)}, ${record.id}`);
-      claims.set(target, record.id);
-    }
-    const seen = new Set();
-    let cursor = record;
-    while (cursor?.superseded_by) {
-      if (seen.has(cursor.id)) { warnings.push(`supersession cycle: ${record.id}`); break; }
-      seen.add(cursor.id);
-      const successor = intent.byId.get(cursor.superseded_by);
-      if (!successor) warnings.push(`broken superseded_by "${cursor.superseded_by}": ${cursor.file}`);
-      cursor = successor;
-    }
-  }
-  if (missingCites.length) warnings.push(`${missingCites.length} live owner intent entries have no citation (first 10: ${missingCites.slice(0, 10).join(', ')})`);
   const silent = [];
   for (const item of work.items) {
     const log = item.body.split(/^## Log\b/m)[1] || '';
@@ -2667,61 +2425,16 @@ function cmdCheck(root, cfg, flags, hooks) {
     if (!item.updated || (time && now.epochMs - time.epochMs > 86400000)) silent.push(item.id);
   }
   if (silent.length) warnings.push(`${silent.length} running item(s) silent for over 24h (first 10: ${silent.slice(0, 10).join(', ')})`);
-  const extra = hooks?.extraCheck?.(root, cfg, {words, intent, work, procedures, flags, now});
+  const extra = hooks?.extraCheck?.(root, cfg, {words, work, procedures, flags, now});
   warnings.push(...(extra?.errors || []), ...(extra?.warnings || []));
 
-  console.log(`recollector check: ${words.allEntries.length} words, ${intent.items.length} intent, ${work.items.length} work items, ${procedures.items.length} procedures — ${warnings.length} warning(s) (${Date.now() - started} ms)`);
+  console.log(`recollector check: ${words.allEntries.length} words, ${work.items.length} work items, ${procedures.items.length} procedures — ${warnings.length} warning(s) (${Date.now() - started} ms)`);
   for (const warning of warnings) console.log(`  WARN: ${warning}`);
 }
 
 // ── Command: render ──────────────────────────────────────────────────────────
 
-const GENERATED_COMMENT = '<!-- Generated by recollector render — do not edit by hand; edit records via recollector (word, intent, item, procedure) and re-run recollector render. -->';
-
-function renderIntentEntry(d) {
-  const body = d.body.trim();
-  if (body.startsWith('- ')) return body;
-  return `- **${d.title}**${d.since ? ` (${d.since})` : ''}: ${body}`;
-}
-
-function renderIntentView(intentItems, viewCfg) {
-  const canonicalSections = viewCfg.sections || [];
-  const live = intentItems.filter(d => isLiveIntent(d) && d.view === viewCfg.id);
-  const bySection = new Map();
-  for (const d of live) {
-    const sec = d.section || canonicalSections[0] || d.area || 'General';
-    if (!bySection.has(sec)) bySection.set(sec, []);
-    bySection.get(sec).push(d);
-  }
-  for (const list of bySection.values()) list.sort((a, b) => a.order - b.order || a.id.localeCompare(b.id));
-
-  const lines = [
-    GENERATED_COMMENT,
-    `# ${viewCfg.title}`,
-    '',
-    `> Generated view of live intent records (${live.length} live entries). Do not edit by hand: edit under \`records/intent/\` (or via \`recollector intent\`) and run \`recollector render\`.`,
-    '',
-  ];
-  if (viewCfg.intro) lines.push(viewCfg.intro, '');
-
-  const topKey = canonicalSections[0] === viewCfg.title ? viewCfg.title : null;
-  if (topKey && bySection.has(topKey)) {
-    for (const d of bySection.get(topKey)) lines.push(renderIntentEntry(d));
-    lines.push('');
-    bySection.delete(topKey);
-  }
-
-  const orderedSections = [
-    ...canonicalSections.filter(s => s !== topKey && bySection.has(s)),
-    ...[...bySection.keys()].filter(s => !canonicalSections.includes(s)).sort(),
-  ];
-  for (const sec of orderedSections) {
-    lines.push(`## ${sec}`, '');
-    for (const d of bySection.get(sec)) lines.push(renderIntentEntry(d));
-    lines.push('');
-  }
-  return lines.join('\n').replace(/\n+$/, '\n');
-}
+const GENERATED_COMMENT = '<!-- Generated by recollector render — do not edit by hand; edit records via recollector (word, note, item, procedure) and re-run recollector render. -->';
 
 function renderProceduresView(procedures, viewCfg) {
   const canonicalSections = viewCfg.sections || [];
@@ -2821,15 +2534,13 @@ function renderWorkView(workItems, viewCfg, hooks) {
 }
 
 export function renderAllViews(root, cfg, hooks) {
-  const intent = loadIntent(root, cfg);
   const work = loadWork(root, cfg);
   const procedures = loadProcedures(root, cfg);
-  const problems = [intent, work, procedures].flatMap(recordProblems);
+  const problems = [work, procedures].flatMap(recordProblems);
   if (problems.length) fail(`Cannot render until record problems are resolved. ${problems[0]}`);
   const out = {};
   for (const viewCfg of cfg.views) {
-    if (viewCfg.type === 'intent') out[viewCfg.path] = renderIntentView(intent.items, viewCfg);
-    else if (viewCfg.type === 'work') out[viewCfg.path] = renderWorkView(work.items, viewCfg, hooks);
+    if (viewCfg.type === 'work') out[viewCfg.path] = renderWorkView(work.items, viewCfg, hooks);
     else if (viewCfg.type === 'procedures') out[viewCfg.path] = renderProceduresView(procedures.items, viewCfg);
   }
   return out;
@@ -2940,8 +2651,7 @@ function usage(command) {
 
   init [--config] [--mail]
   ${word}
-  intent --title TEXT [--words CITES] [--supersedes IDS] [--body TEXT]
-  intent --expire <id> [--reason TEXT]
+  note <cite> <what it decides> [--standing] [--supersedes CITE]
   item open|idea <title> [--status TEXT] [--holder TEXT] [--words CITES] [--evidence]
   item update|done|decline <id> [--next TEXT] [--due WHEN] [--note TEXT] [--outcome TEXT]
   move <from> <to> [--note TEXT]
@@ -2949,31 +2659,33 @@ function usage(command) {
   procedure --title TEXT --body TEXT [--when TEXT]
   procedure update <id> [--title TEXT] [--body TEXT]
   brief [--all] [--limit N] [--full] <words...>
-  ask [--limit N] <words...>   (the user's past words and live intent on it: run before asking the user anything)
+  ask [--limit N] <words...>   (the user's past words on it: run before asking the user anything)
   settled [--check FILE|-]      (the facts the user settled: paste into every packet, and check a draft before it reaches them)
   now [--days N] [--full]
   check
   render [--check]
   sync [--remote NAME] [--branch NAME]
+  hook start|prompt|stop        (called by the harness at each start, each message from the person, and the last message)
   mail <send|list|read|done|clean|check|restore>
 
 Use --root PATH to select the project directory. Use --body - to read Markdown from stdin.`);
 }
 
-// Settled facts are live intent of kind principle. `settled` prints them for any packet sent to another agent or lab, and
+// Settled facts are the notes of the standing words. `settled` prints them for any packet sent to another agent or lab, and
 // `settled --check FILE` (or stdin) flags each line of a draft that touches one, before the text reaches the person. A worker's
 // doubt about a settled fact is never relayed: a packet carries the facts, and the lead's own message is checked.
 const SETTLED_STOP = new Set('about after again also always being every from have into just more most never only other over same should since some than that their them then there these they this those very what when where which while will with would your'.split(' '));
 const settledKeys = text => [...new Set(String(text || '').toLowerCase().match(/[a-z][a-z0-9-]{3,}/g) || [])]
   .filter(w => !SETTLED_STOP.has(w)).map(w => w.slice(0, 6));
+// Two shared stems, or one distinctive one (a word of six letters or more, kept as a six-letter stem): "iPhone" alone must
+// reach a standing word about having no iPhone.
+const touches = (keys, have) => { const shared = keys.filter(k => have.has(k)); return keys.length > 0 && (shared.length >= Math.min(2, keys.length) || shared.some(k => k.length >= 6)); };
 function cmdSettled(root, cfg, flags, rest = []) {
-  const {intentItems} = loadNowSnapshot(root, cfg);
-  const facts = intentItems.filter(d => isLiveIntent(d) && d.kind === 'principle')
-    .sort((a, b) => a.order - b.order || a.id.localeCompare(b.id));
+  const facts = standingWords(root, cfg);
   const check = flags.check === true && rest[0] ? rest[0] : flags.check;
   if (check === undefined) {
     console.log('SETTLED (the person settled these: state them as facts, never doubt or re-check them):');
-    if (!facts.length) console.log('  (none: record one with intent --kind principle --title TEXT --words CITES)');
+    if (!facts.length) console.log('  (none: settle one with note <cite> <the fact> --standing)');
     for (const f of facts) console.log(`- ${f.title}${f.words?.length ? ` (${[].concat(f.words).join(', ')})` : ''}`);
     return;
   }
@@ -2983,8 +2695,7 @@ function cmdSettled(root, cfg, flags, rest = []) {
   text.split('\n').forEach((line, i) => {
     const have = new Set(settledKeys(line));
     for (const {f, keys} of keyed) {
-      const shared = keys.filter(k => have.has(k));
-      if (shared.length >= Math.min(2, keys.length)) {
+      if (touches(keys, have)) {
         hits++;
         console.log(`line ${i + 1} touches settled "${f.title}": ${clip(line.trim(), 140)}`);
       }
@@ -3014,12 +2725,13 @@ export async function main(argv = process.argv.slice(2), opts = {}) {
       case 'who': return cmdWho(root, config(), flags);
       case 'move': return locked(cfg => cmdMove(root, cfg, flags, rest));
       case 'word': return locked(cfg => cmdWord(root, cfg, flags, rest));
-      case 'intent': return locked(cfg => cmdIntent(root, cfg, flags, hooks));
+      case 'note': return locked(cfg => cmdNote(root, cfg, flags, rest));
       case 'item': return locked(cfg => cmdItem(root, cfg, flags, rest));
       case 'procedure': return locked(cfg => cmdProcedure(root, cfg, flags, rest));
       case 'check': return cmdCheck(root, config(), flags, hooks);
       case 'render': return flags.check ? cmdRender(root, config(), flags, hooks) : locked(cfg => cmdRender(root, cfg, flags, hooks));
       case 'sync': return locked(cfg => cmdSync(root, cfg, flags, hooks));
+      case 'hook': return await cmdHook(root, config(), rest[0]);
       case 'mail': {
         const {mail} = config();
         if (!mail?.enabled) fail('Enable mail with recollector init --mail.');
@@ -3045,3 +2757,69 @@ function isDirectEntry() {
 }
 
 if (isDirectEntry()) await main();
+
+// ── Command: hook ────────────────────────────────────────────────────────────
+
+// The harness calls these at the moments an agent acts without looking, so nothing depends on the agent remembering.
+// start: every session start and every compaction. prompt: every message from the person. stop: once, after the
+// agent's last message. Each prints plain text for the context. None refuses, and none exits 2.
+async function cmdHook(root, cfg, sub) {
+  if (sub === 'start') return cmdNow(root, cfg, {});
+  let input = {};
+  if (!process.stdin.isTTY) {
+    const raw = readFileSync(0, 'utf8');
+    try { input = JSON.parse(raw); } catch { input = {prompt: raw}; }
+    if (!input || typeof input !== 'object') input = {prompt: raw};
+  }
+  if (sub === 'prompt') {
+    const text = String(input.prompt ?? '').trim();
+    const skipped = [].concat(cfg.raw.hookSkip || []).some(pattern => new RegExp(pattern, 'i').test(text));
+    if (!text || text.startsWith('/') || skipped) return;
+    const cite = withRecordsLock(root, () => cmdWord(root, cfg, {source: 'prompt'}, [text]));
+    console.log(`If these words decide something, say what in one line: recollector note ${cite} "<what it decides>" [--standing]`);
+    return;
+  }
+  if (sub !== 'stop') fail('usage: recollector hook start|prompt|stop');
+  if (input.stop_hook_active || !input.transcript_path || !existsSync(input.transcript_path)) return;
+  let last = '';
+  for (const row of readFileSync(input.transcript_path, 'utf8').split('\n')) {
+    if (!row.includes('"assistant"')) continue;
+    try {
+      const entry = JSON.parse(row);
+      const parts = entry.type === 'assistant' && Array.isArray(entry.message?.content) ? entry.message.content : [];
+      const text = parts.filter(part => part.type === 'text').map(part => part.text).join('\n');
+      if (text.trim()) last = text;
+    } catch { /* a line still being written */ }
+  }
+  const facts = standingWords(root, cfg).map(fact => ({fact, keys: settledKeys(fact.title)}));
+  const doubt = /\?|n't\b|\b(?:not|unsure|unclear|whether|confirm|verify|doubt|may|might|if)\b/i;
+  const hits = [];
+  for (const line of last.split('\n')) {
+    if (!doubt.test(line)) continue;
+    const have = new Set(settledKeys(line));
+    for (const {fact, keys} of facts) {
+      if (touches(keys, have)) hits.push(`"${clip(line, 140)}" touches what the person settled: ${fact.title} (${fact.cite})`);
+    }
+  }
+  if (!hits.length) return;
+  console.log(JSON.stringify({decision: 'block', reason: `If your last message doubts or re-asks what the person settled, correct it in one sentence. If it does not, end the turn.\n${hits.slice(0, 5).join('\n')}`}));
+}
+
+function writeClaudeHooks(root, withStop) {
+  const path = join(root, '.claude', 'settings.json');
+  let settings = {};
+  try { if (existsSync(path)) settings = JSON.parse(readFileSync(path, 'utf8')); }
+  catch { return 'kept existing (not JSON)'; }
+  let added = 0;
+  const add = (event, sub) => {
+    const list = ((settings.hooks ??= {})[event] ??= []);
+    if (JSON.stringify(list).includes(`recollector hook ${sub}`)) return;
+    list.push({hooks: [{type: 'command', command: `npx recollector hook ${sub}`}]});
+    added++;
+  };
+  add('SessionStart', 'start');
+  add('UserPromptSubmit', 'prompt');
+  if (withStop) add('Stop', 'stop');
+  if (added) writeFileAtomic(path, JSON.stringify(settings, null, 2) + '\n');
+  return added ? `${added} hook(s) written` : 'kept existing';
+}

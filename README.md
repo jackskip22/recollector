@@ -1,101 +1,93 @@
 # Recollector
 
-Shared memory for AI agents, in plain Markdown in Git. One command tells any agent, any model, what to do next.
-
-The person they work for never reads the records. The agents keep them.
+Shared memory for AI agents, in plain Markdown in Git. It speaks at the three moments an agent acts without looking.
 
 ```sh
 npx recollector init     # once per project, Node 22 or later
 npx recollector now      # at every start and after every context reset
 ```
 
-## The turn
+The person never reads the records. The agents keep them.
 
-The tool speaks at the three moments an agent could act without looking.
+## What it keeps
 
-1. **You start.** `now` prints the clock, the hand-off, the person's standing principles and what to act on.
-2. **The person speaks.** `word "<their exact words>"` keeps them and answers with what the records already hold on them: the
-   procedure, the hand-off line, the newest work and their earlier words. Act from that answer, never from memory. Then
-   `intent` or `item` citing the word, the same turn.
-3. **You change work.** `item open|update|done|decline` writes the change and answers with the person's words on that item.
-   Parking it without their word says so.
-
-Two lookups cover what the tool cannot see. `brief <task>` before a task prints its procedure first. `ask <question>` before
-asking the person prints the nearest things they already said.
-
-What the person settled stays settled. `settled` prints those facts to head every packet you send another agent, and
-`settled --check <draft>` flags each line of your message that touches one, so a worker's doubt never reaches them.
-
-When something goes wrong, fix the procedure it came from. When an agent stops, `move <it> <another>` hands over all it held.
-
-## Why
-
-Agents lose things between sessions: what the person said, who holds what, what a report found, how a task is done. Recollector
-keeps four kinds of record and does the noticing:
-
-- **Words.** The person's exact words, timestamped. Only these count as their approval.
-- **Intent.** What their words decide, citing them.
+- **Words.** The person's exact words, timestamped. Their words are the intent. An agent adds one line saying what a word decides.
 - **Work.** Every open thing has a holder and a clock.
-- **Procedures.** How to do a recurring task. A lesson becomes a step.
+- **Procedures.** How a recurring task is done. A lesson becomes a step.
+- **Hand-off.** `HANDOFF.md`, short, read whole.
 
-`now` prints the clock, the hand-off and the standing principles, then at most 12 lines to act on, each ending with the command that clears it:
+## The three moments
 
-- the person's words that no record cites yet
-- holders silent past their cadence, and how many items they hold
-- mail and reports that arrived and nobody has acted on, including reports with unticked findings
-- work past its due time
-- parked work the person never asked to park
+`init` writes Claude Code hooks into `.claude/settings.json`. Any other harness can call the same commands.
+
+1. **Start, and every context reset:** `hook start` prints the clock, the hand-off, the standing words and what to act on. It is `now`.
+2. **Every message from the person:** `hook prompt` records it verbatim, then prints what the records hold on it: the standing
+   words it touches, the procedure it names, the names in it, and their earlier words. Act from that, never from memory.
+3. **The last message** (off by default, `init --stop`): `hook stop` sends a line back once if it doubts a standing word.
+
+Without hooks, run `now` and `word "<their exact words>"` yourself.
+
+## A word's life
+
+```
+## w-20261130-2053124f
+time: 2026-11-30 20:53 AWST
+note: Every major browser supports JPEG XL
+standing: true
+supersedes: 2026-11-17#w-20261117-40
+
+> every major browser supports it, never rehash this
+```
+
+- `note <cite> "<what it decides>"` writes the note. The quote is never edited.
+- `--standing` settles it: it prints in `now` and `settled` until a newer word carries `--supersedes <cite>`. Keep under 20.
+- A word with no note and no record citing it is a loose end for two days, then is found only by `ask` and `brief`.
 
 ## Commands
 
 ```
-init [--config] [--mail]
-now [--full]                        the hand-off and what to do now
-brief <words...>                    the procedure and records for a task
+init [--config] [--mail] [--stop]
+now [--full]                        the hand-off, the standing words, what to do now
+word [--note TEXT] [--standing] [--supersedes CITE] <quote>
+note <cite> <what it decides> [--standing] [--supersedes CITE]
 ask <words...>                      what the person already said about it
-settled [--check FILE|-]            the facts they settled, and a draft checked against them
-word [--context TEXT] <quote>       keep the person's exact words, prints a cite
-intent --title TEXT --words CITES   record what they decided
+brief <words...>                    the procedure and records for a task
+settled [--check FILE|-]            the standing words, and a draft checked against them
 item open|idea <title> [--holder X] [--words CITES]
 item update|done|decline <id> [--next TEXT] [--due 17:30|+2h|DATE] [--note TEXT]
 who                                 each holder, last seen, what it holds
 move <from> <to>                    hand over every open item
 procedure --title TEXT --body TEXT [--when WORDS]
+hook start|prompt|stop              called by the harness
 render | check | sync
 mail send|list|read|done            optional mail between agents on a Git branch
 ```
 
-The tool writes ids and timestamps. `--body -` reads Markdown from stdin.
+The tool writes ids and timestamps. `--body -` reads Markdown from stdin. `settled` heads every packet sent to another agent.
 
 ## Files
 
 ```
-HANDOFF.md                     where things stand now, short, read whole
-records/words/YYYY-MM-DD.md    the person's words
-records/intent/<area>/*.md     decisions
+HANDOFF.md                     where things stand now
+records/words/YYYY-MM-DD.md    the person's words and their notes
 records/work/*.md              work items with a dated log
 records/procedures/*.md        how-tos
 records/config.json            optional settings
 docs/*.md                      generated views, never edit
 ```
 
-Every record is front matter (`key: value` lines between `---`) and Markdown, and agents may edit them by hand. Work items
-take `title`, `status`, `holder`, `where`, `next`, `due`, `done_when`, `words` and a dated `## Log`. Intent takes `title`,
-`kind`, `status`, `words` and `supersedes`. A report's citing record lists its findings under `## Findings` as `- [ ]` lines,
-ticked with `built <where>`, an item id or `declined: <reason>`.
-
-`init` also adds a short Records section to `AGENTS.md` (and a `CLAUDE.md` that imports it) so agents find the loop on their own.
-
-## Settings
-
-`records/config.json`, all optional: `timezone`, `holders` (cadence per holder pattern, default 2 hours for agents, 1 day for
-people), `inputs` (folders of returns or reports to watch), `mail` (`branch`, `inbox`, `since`), `mainBranches`,
-`evidenceBranches`, `views`, `logs`. `init --config` starts the file.
+Every record is plain text and agents may edit it by hand. Header lines of a word go above its quote.
 
 ## Two writers
 
-`sync` fetches, merges, regenerates the views and pushes. A conflict in a generated view resolves itself. A conflict in a
-record is left to Git.
+Word ids come from the clock plus two random characters, so two clones never share one. `init` marks the words files and the
+generated views `merge=union` in `.gitattributes`: appends from both sides are kept and a view never conflicts. `sync` fetches,
+merges, regenerates the views and pushes.
+
+## Settings
+
+`records/config.json`, all optional: `timezone`, `holders`, `inputs`, `mail`, `mainBranches`, `evidenceBranches`, `views`,
+`logs`, `hookSkip` (patterns for automated prompts that are not the person's words).
 
 ## Test
 
