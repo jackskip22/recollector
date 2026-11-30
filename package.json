@@ -1,7 +1,7 @@
 {
   "name": "recollector",
-  "version": "0.2.0-alpha.2",
-  "description": "Minimal intent, open-work, and procedure record system for agent leads",
+  "version": "0.3.0-alpha.1",
+  "description": "Records for AI agents that work for a person: the person's words, who holds what, how tasks are done. Plain Markdown in Git.",
   "keywords": [
     "agents",
     "ai-agents",

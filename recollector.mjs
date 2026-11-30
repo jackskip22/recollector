@@ -14,6 +14,7 @@ export const DEFAULT_STATUSES = [
   'waiting on the owner',
   'blocked',
   'queued',
+  'idea',
   'done',
   'declined',
   'parked',
@@ -29,6 +30,7 @@ const STATUS_ALIASES = new Map([
   ['waiting-on-the-owner', 'waiting on the owner'],
   ['waiting on owner', 'waiting on the owner'],
   ['closed', 'done'],
+  ['ideas', 'idea'],
 ]);
 
 export const INTENT_KEY_ORDER = [
@@ -38,8 +40,8 @@ export const INTENT_KEY_ORDER = [
 ];
 
 export const WORK_KEY_ORDER = [
-  'id', 'title', 'area', 'status', 'holder', 'where', 'next', 'done_when',
-  'updated', 'status_inferred', 'tags', 'view', 'section', 'order', 'branches',
+  'id', 'title', 'area', 'status', 'holder', 'where', 'next', 'due', 'done_when',
+  'updated', 'status_inferred', 'words', 'tags', 'view', 'section', 'order', 'branches', 'evidence',
 ];
 
 export const PROCEDURE_KEY_ORDER = [
@@ -127,6 +129,88 @@ function defaultTzLabel(timeZone, date = new Date()) {
   return timeZone;
 }
 
+export function parseDurationMs(value, fallbackHours = null) {
+  if (typeof value === 'number' && Number.isFinite(value) && value > 0) return Math.round(value * 3600000);
+  if (typeof value === 'string' && value.trim()) {
+    const clean = value.trim();
+    if (/^\d+(?:\.\d+)?$/.test(clean)) return Math.round(Number(clean) * 3600000);
+    const single = /^\+?\s*(\d+(?:\.\d+)?)\s*(m(?:in(?:ute)?s?)?|h(?:(?:ou)?rs?)?|d(?:ays?)?)$/i.exec(clean);
+    if (single) {
+      const n = Number(single[1]);
+      const u = single[2][0].toLowerCase();
+      return Math.round(n * (u === 'd' ? 86400000 : u === 'h' ? 3600000 : 60000));
+    }
+    const multi = /^\+?\s*(?:(\d+(?:\.\d+)?)\s*d)?\s*(?:(\d+(?:\.\d+)?)\s*h)?\s*(?:(\d+(?:\.\d+)?)\s*m)?$/i.exec(clean);
+    if (multi && (multi[1] || multi[2] || multi[3])) {
+      const d = Number(multi[1] || 0), h = Number(multi[2] || 0), m = Number(multi[3] || 0);
+      return Math.round((d * 86400 + h * 3600 + m * 60) * 1000);
+    }
+  }
+  return fallbackHours !== null ? Math.round(fallbackHours * 3600000) : null;
+}
+
+export function formatAge(ms) {
+  const totalMin = Math.max(0, Math.floor(ms / 60000));
+  if (totalMin < 60) return `${totalMin}m`;
+  const totalHours = Math.floor(totalMin / 60);
+  const remMin = totalMin % 60;
+  if (totalHours < 48) return remMin ? `${totalHours}h ${remMin}m` : `${totalHours}h`;
+  const days = Math.floor(totalHours / 24);
+  const remHours = totalHours % 24;
+  return remHours ? `${days}d ${remHours}h` : `${days}d`;
+}
+
+const globRegexCache = new Map();
+
+function globToRegExp(pattern, flags = 'i') {
+  const key = `${flags}:${pattern}`;
+  let re = globRegexCache.get(key);
+  if (!re) {
+    const escaped = String(pattern || '').replace(/[.+^$${}()|[\]\\]/g, '\\$&').replace(/\*/g, '.*').replace(/\?/g, '.');
+    re = new RegExp('^' + escaped + '$', flags);
+    globRegexCache.set(key, re);
+  }
+  return re;
+}
+
+function matchGlob(pattern, text) {
+  return globToRegExp(pattern, 'i').test(String(text || ''));
+}
+
+function parseHoldersConfig(rawHolders) {
+  if (!rawHolders || typeof rawHolders !== 'object' || Array.isArray(rawHolders)) return null;
+  const agentCadenceMs = parseDurationMs(rawHolders.cadence ?? rawHolders.cadenceHours ?? rawHolders.agentCadence, 2);
+  const peopleCadenceMs = parseDurationMs(rawHolders.peopleCadence ?? rawHolders.peopleCadenceHours, 24);
+  const people = Array.isArray(rawHolders.people) ? rawHolders.people.map(s => String(s).trim()).filter(Boolean) : [];
+  const branches = Array.isArray(rawHolders.branches) ? rawHolders.branches.map(s => String(s).trim()).filter(Boolean) : [];
+  const patterns = [];
+  const rawPat = rawHolders.patterns ?? rawHolders.overrides;
+  if (Array.isArray(rawPat)) {
+    for (const entry of rawPat) {
+      if (!entry || typeof entry !== 'object') continue;
+      const match = String(entry.match || entry.pattern || '').trim();
+      const cadenceMs = parseDurationMs(entry.cadence ?? entry.cadenceHours, null);
+      if (match && cadenceMs) patterns.push({match, cadenceMs});
+    }
+  } else if (rawPat && typeof rawPat === 'object') {
+    for (const [match, val] of Object.entries(rawPat)) {
+      const cadenceMs = parseDurationMs(val, null);
+      if (match.trim() && cadenceMs) patterns.push({match: match.trim(), cadenceMs});
+    }
+  }
+  return {agentCadenceMs, peopleCadenceMs, people, branches, patterns};
+}
+
+function effectiveHolders(cfg) {
+  return cfg?.holders || {
+    agentCadenceMs: 2 * 3600000,
+    peopleCadenceMs: 24 * 3600000,
+    people: [],
+    branches: ['task/{id}-*', 'task/{id}'],
+    patterns: [],
+  };
+}
+
 export function loadConfig(root) {
   const configPath = join(root, 'records', 'config.json');
   let raw = {};
@@ -147,17 +231,17 @@ export function loadConfig(root) {
     {id: 'procedures', type: 'procedures', path: 'docs/procedures.md', title: 'Procedures', intro: 'Step-by-step recipes followed before an action.', sections: []},
   ];
   const logs = Array.isArray(raw.logs) ? raw.logs : [];
-  const mail = raw.mail && raw.mail.enabled === true
+  const mail = raw.mail && typeof raw.mail === 'object'
     ? {
-        enabled: true,
         branch: 'mail',
         remote: 'origin',
         folder: 'mail',
         alarmFraction: 0.25,
         alarmMaxFiles: 20,
         ...raw.mail,
+        enabled: raw.mail.enabled === true,
       }
-    : (raw.mail || null);
+    : null;
   return {
     recordsDir: repoPath(raw.recordsDir || 'records'),
     timezone,
@@ -169,9 +253,11 @@ export function loadConfig(root) {
     mail,
     handoff: repoPath(raw.handoff || 'HANDOFF.md'),
     mainBranches: Array.isArray(raw.mainBranches) ? raw.mainBranches.map(String) : [],
+    evidenceBranches: Array.isArray(raw.evidenceBranches) ? raw.evidenceBranches.map(String) : [],
     looseAfterHours: Number.isFinite(Number(raw.looseAfterHours)) ? Number(raw.looseAfterHours) : 24,
     inputs: Array.isArray(raw.inputs) ? raw.inputs.filter(i => i && (typeof i === 'string' || i.dir)) : [],
     inputsWithinDays: Number.isFinite(Number(raw.inputsWithinDays)) ? Number(raw.inputsWithinDays) : 3,
+    holders: parseHoldersConfig(raw.holders),
     raw,
     configPath: hasConfig ? configPath : null,
   };
@@ -193,13 +279,21 @@ function getClockParts(date, timeZone) {
   return parts;
 }
 
+const tzOffsetCache = new Map();
+
 function getTzOffsetMs(timeZone, refDate = new Date()) {
+  const hourBucket = Math.floor(refDate.getTime() / 3600000);
+  const key = `${timeZone}:${hourBucket}`;
+  const cached = tzOffsetCache.get(key);
+  if (cached !== undefined) return cached;
   const p = getClockParts(refDate, timeZone);
   const asUtc = Date.UTC(
     Number(p.year), Number(p.month) - 1, Number(p.day),
     Number(p.hour), Number(p.minute), Number(p.second),
   );
-  return asUtc - Math.floor(refDate.getTime() / 1000) * 1000;
+  const offset = asUtc - Math.floor(refDate.getTime() / 1000) * 1000;
+  tzOffsetCache.set(key, offset);
+  return offset;
 }
 
 export function nowInZone(cfg, date = new Date()) {
@@ -251,19 +345,69 @@ export function parseTimestamp(s, offsetMs = 0, timezone = '') {
   return {dateStr: m[1], hasTime: false, epochMs: Date.UTC(y, mo - 1, d, 23, 59, 59) - offsetMs};
 }
 
+
+export function parseDue(raw, now, cfg) {
+  const clean = String(raw ?? '').trim();
+  if (!clean || /^(?:none|clear|-)$/i.test(clean)) return '';
+  if (clean.startsWith('+')) {
+    const deltaMs = parseDurationMs(clean, null);
+    if (!deltaMs) fail(`invalid --due offset "${raw}" (expected e.g. +2h, +30m, +1d)`);
+    return nowInZone(cfg, new Date(now.epochMs + deltaMs)).stamp;
+  }
+  const clockMatch = /^(\d{1,2}):(\d{2})$/.exec(clean);
+  if (clockMatch) {
+    const hh = Number(clockMatch[1]), mm = Number(clockMatch[2]);
+    if (hh > 23 || mm > 59) fail(`invalid --due clock time "${raw}"`);
+    return `${now.dateStr} ${String(hh).padStart(2, '0')}:${String(mm).padStart(2, '0')} ${now.tzLabel}`;
+  }
+  if (isValidYmd(clean)) return clean;
+  const ts = parseTimestamp(clean, now.offsetMs, cfg.timezone);
+  if (ts && ts.hasTime) return nowInZone(cfg, new Date(ts.epochMs)).stamp;
+  const bareDur = parseDurationMs(clean, null);
+  if (bareDur) return nowInZone(cfg, new Date(now.epochMs + bareDur)).stamp;
+  fail(`invalid --due "${raw}" (expected HH:MM in ${now.tzLabel}, +2h offset, or YYYY-MM-DD)`);
+}
+
+const slugifyCache = new Map();
+
 export function slugify(text, maxLen = 64) {
+  const key = typeof text === 'string' && text.length <= 120 ? `${maxLen}:${text}` : '';
+  if (key) {
+    const hit = slugifyCache.get(key);
+    if (hit !== undefined) return hit;
+  }
   const s = Array.from(String(text || '').normalize('NFC')
     .toLowerCase()
     .replace(/['"`’]/g, '')
     .replace(/[^\p{L}\p{M}\p{N}]+/gu, '-')
     .replace(/^-+|-+$/g, ''))
     .slice(0, maxLen).join('').replace(/-+$/g, '');
-  return s || 'record';
+  const out = s || 'record';
+  if (key && slugifyCache.size < 4096) slugifyCache.set(key, out);
+  return out;
 }
 
 // ── Front matter parser and serializer (zero dependency) ─────────────────────
 
 export function parseFrontMatter(text) {
+  if (text.startsWith('---\n') && !text.includes('\r')) {
+    const closeIdx = text.indexOf('\n---\n', 3);
+    if (closeIdx >= 3) {
+      const header = text.slice(4, closeIdx);
+      let bIdx = closeIdx + 5;
+      while (bIdx < text.length && text.charCodeAt(bIdx) === 10) bIdx++;
+      const body = text.slice(bIdx);
+      const meta = {};
+      for (const rawLine of header.split('\n')) {
+        const line = rawLine.trim();
+        if (!line || line.startsWith('#')) continue;
+        const colon = line.indexOf(':');
+        if (colon <= 0) return {meta, body, error: `malformed front matter line: ${rawLine}`};
+        meta[line.slice(0, colon).trim()] = line.slice(colon + 1).trim();
+      }
+      return {meta, body, error: null};
+    }
+  }
   const norm = text.replace(/^\uFEFF/, '').replace(/\r\n/g, '\n');
   const start = /^---[ \t]*\n/.exec(norm);
   if (!start) {
@@ -411,11 +555,13 @@ export function loadIntent(root, cfg) {
     const expectedArea = parts.length > prefixParts + 1 ? parts[prefixParts] : 'general';
     const expectedSlug = (parts.slice(prefixParts + 1).join('/') || basename(file)).replace(/\.md$/, '');
     const expectedId = `${expectedArea}/${expectedSlug}`;
-    const {meta, body, error} = parseFrontMatter(readFileSync(file, 'utf8'));
+    const rawText = readFileSync(file, 'utf8');
+    const {meta, body, error} = parseFrontMatter(rawText);
     if (error) { parseErrors.push({file: rel, error}); continue; }
     const entry = {
       file: rel,
       absPath: file,
+      rawText,
       expectedArea,
       expectedId,
       id: meta.id || expectedId,
@@ -434,6 +580,7 @@ export function loadIntent(root, cfg) {
       view: meta.view || defView,
       section: meta.section || '',
       order: meta.order !== undefined ? Number(meta.order) : 999999,
+      evidence: meta.evidence === 'true',
       meta,
       body,
     };
@@ -453,11 +600,13 @@ export function loadWork(root, cfg) {
   for (const file of listMarkdownFiles(dir)) {
     const rel = posix(relative(root, file));
     const expectedId = basename(file, '.md');
-    const {meta, body, error} = parseFrontMatter(readFileSync(file, 'utf8'));
+    const rawText = readFileSync(file, 'utf8');
+    const {meta, body, error} = parseFrontMatter(rawText);
     if (error) { parseErrors.push({file: rel, error}); continue; }
     const entry = {
       file: rel,
       absPath: file,
+      rawText,
       expectedId,
       id: meta.id || expectedId,
       title: meta.title || '',
@@ -466,9 +615,11 @@ export function loadWork(root, cfg) {
       holder: meta.holder || '',
       where: meta.where || '',
       next: meta.next || '',
+      due: meta.due || '',
       done_when: meta.done_when || '',
       updated: meta.updated || '',
       status_inferred: meta.status_inferred === 'true',
+      words: parseList(meta.words),
       tags: parseList(meta.tags),
       view: meta.view || defView,
       section: meta.section || '',
@@ -491,11 +642,13 @@ export function loadProcedures(root, cfg) {
   for (const file of listMarkdownFiles(dir)) {
     const rel = posix(relative(root, file));
     const expectedId = basename(file, '.md');
-    const {meta, body, error} = parseFrontMatter(readFileSync(file, 'utf8'));
+    const rawText = readFileSync(file, 'utf8');
+    const {meta, body, error} = parseFrontMatter(rawText);
     if (error) { parseErrors.push({file: rel, error}); continue; }
     const entry = {
       file: rel,
       absPath: file,
+      rawText,
       expectedId,
       id: meta.id || expectedId,
       title: meta.title || '',
@@ -512,6 +665,137 @@ export function loadProcedures(root, cfg) {
     byId.set(entry.id, entry);
   }
   return {items, byId, parseErrors};
+}
+
+
+function listMarkdownWithRel(dir, relPrefix) {
+  if (!existsSync(dir)) return [];
+  const out = [];
+  const walk = (absDir, relDir) => {
+    const entries = readdirSync(absDir, {withFileTypes: true});
+    entries.sort((a, b) => (a.name < b.name ? -1 : a.name > b.name ? 1 : 0));
+    for (const entry of entries) {
+      const full = join(absDir, entry.name);
+      const rel = `${relDir}/${entry.name}`;
+      if (entry.isDirectory()) walk(full, rel);
+      else if (entry.isFile() && entry.name.endsWith('.md')) out.push({abs: full, rel, name: entry.name});
+    }
+  };
+  walk(dir, relPrefix);
+  return out;
+}
+
+function loadRecentWords(root, cfg, days) {
+  const dir = join(root, cfg.recordsDir, 'words');
+  if (!existsSync(dir)) return {recentDates: [], recentWords: []};
+  const entries = readdirSync(dir, {withFileTypes: true});
+  if (entries.some(e => e.isDirectory() || (e.isFile() && e.name.endsWith('.md') && !/^\d{4}-\d{2}-\d{2}\.md$/.test(e.name)))) {
+    const {byDay} = loadWords(root, cfg);
+    const recentDates = [...byDay.keys()].sort().reverse().slice(0, days);
+    const recentWords = recentDates.flatMap(date => byDay.get(date).entries.toReversed());
+    return {recentDates, recentWords};
+  }
+  const dates = entries
+    .filter(e => e.isFile() && /^\d{4}-\d{2}-\d{2}\.md$/.test(e.name))
+    .map(e => e.name.slice(0, 10))
+    .sort()
+    .reverse()
+    .slice(0, days);
+  const recentDates = [];
+  const recentWords = [];
+  for (const d of dates) {
+    const dayData = loadWords(root, cfg, d).byDay.get(d);
+    if (dayData) {
+      recentDates.push(d);
+      recentWords.push(...dayData.entries.toReversed());
+    }
+  }
+  return {recentDates, recentWords};
+}
+
+function loadNowSnapshot(root, cfg) {
+  const recRel = posix(cfg.recordsDir).replace(/^\/+|\/+$/g, '');
+  const prefixParts = recRel.split('/').filter(Boolean).length + 1;
+  const defIntentView = defaultIntentViewId(cfg);
+  const defWorkView = defaultWorkViewId(cfg);
+
+  const intentItems = [];
+  for (const {abs, rel, name} of listMarkdownWithRel(join(root, cfg.recordsDir, 'intent'), `${recRel}/intent`)) {
+    const rawText = readFileSync(abs, 'utf8');
+    const parts = rel.split('/');
+    const expectedArea = parts.length > prefixParts + 1 ? parts[prefixParts] : 'general';
+    const expectedSlug = (parts.slice(prefixParts + 1).join('/') || name).replace(/\.md$/, '');
+    const expectedId = `${expectedArea}/${expectedSlug}`;
+    if (!rawText.includes('kind: principle') && !rawText.includes('Findings')) {
+      intentItems.push({
+        file: rel, absPath: abs, rawText, id: expectedId,
+        title: '', area: expectedArea, kind: 'intent', status: 'live',
+        view: defIntentView, order: 999999, meta: {}, body: '',
+      });
+      continue;
+    }
+    const {meta, body, error} = parseFrontMatter(rawText);
+    if (error) continue;
+    intentItems.push({
+      file: rel, absPath: abs, rawText,
+      id: meta.id || expectedId,
+      title: meta.title || '',
+      area: meta.area || expectedArea,
+      kind: meta.kind || 'intent',
+      status: meta.status || 'live',
+      view: meta.view || defIntentView,
+      order: meta.order !== undefined ? Number(meta.order) : 999999,
+      meta, body,
+    });
+  }
+
+  const workItems = [];
+  for (const {abs, rel, name} of listMarkdownWithRel(join(root, cfg.recordsDir, 'work'), `${recRel}/work`)) {
+    const rawText = readFileSync(abs, 'utf8');
+    const {meta, body, error} = parseFrontMatter(rawText);
+    if (error) continue;
+    const expectedId = name.slice(0, -3);
+    workItems.push({
+      file: rel,
+      absPath: abs,
+      rawText,
+      expectedId,
+      id: meta.id || expectedId,
+      title: meta.title || '',
+      area: meta.area || cfg.areas[0] || 'general',
+      status: meta.status || 'running',
+      holder: meta.holder || '',
+      where: meta.where || '',
+      next: meta.next || '',
+      due: meta.due || '',
+      done_when: meta.done_when || '',
+      updated: meta.updated || '',
+      status_inferred: meta.status_inferred === 'true',
+      words: meta.words ? parseList(meta.words) : [],
+      tags: meta.tags ? parseList(meta.tags) : [],
+      view: meta.view || defWorkView,
+      section: meta.section || '',
+      order: meta.order !== undefined ? Number(meta.order) : 999999,
+      evidence: meta.evidence === 'true',
+      meta,
+      body,
+    });
+  }
+
+  const procedureItems = [];
+  for (const {abs, rel, name} of listMarkdownWithRel(join(root, cfg.recordsDir, 'procedures'), `${recRel}/procedures`)) {
+    const rawText = readFileSync(abs, 'utf8');
+    procedureItems.push({
+      file: rel,
+      absPath: abs,
+      rawText,
+      id: name.slice(0, -3),
+      meta: {},
+      body: '',
+    });
+  }
+
+  return {intentItems, workItems, procedureItems};
 }
 
 function defaultIntentViewId(cfg) {
@@ -564,7 +848,7 @@ export function extractLatestDateFromText(text, fallbackYear = new Date().getUTC
 const TIME_FLAGS = new Set(['time', 'date', 'updated', 'timestamp', 'at']);
 const WORD_FLAGS = new Set(['tags', 'context', 'source', 'help', 'root', ...TIME_FLAGS]);
 const BRIEF_FLAGS = new Set(['all', 'limit', 'full', 'help', 'root']);
-const BOOL_FLAGS = new Set(['all', 'full', 'strict', 'check', 'update', 'help', 'mail', 'config']);
+const BOOL_FLAGS = new Set(['all', 'full', 'strict', 'check', 'update', 'help', 'mail', 'config', 'evidence']);
 
 function parseCli(argv) {
   const flags = Object.create(null);
@@ -980,85 +1264,589 @@ function cmdBrief(root, cfg, flags, pos, hooks) {
 
 // ── Command: now ─────────────────────────────────────────────────────────────
 
-function primaryHolder(holder) {
+function primaryHolder(holder, cfg = null) {
   const first = String(holder || '').trim().split(/[;,(]/)[0].trim();
-  return clip(first, 24) || 'unassigned';
+  if (!first) return 'unassigned';
+  const people = cfg?.holders?.people || [];
+  for (const person of people) {
+    const low = person.toLowerCase();
+    if (first.toLowerCase() === low || first.toLowerCase().startsWith(low + ' ')) return person;
+  }
+  const beforeConj = first.split(/\s+(?:then|and)\b/i)[0].trim() || first;
+  const codeMatch = /^([A-Z]{2,6}\d+[A-Za-z0-9-]*)\s+/.exec(beforeConj);
+  if (codeMatch) return codeMatch[1];
+  return clip(beforeConj, 24) || 'unassigned';
+}
+
+function holderCadenceMs(holderName, cfg) {
+  const hCfg = effectiveHolders(cfg);
+  for (const p of hCfg.patterns) {
+    if (matchGlob(p.match, holderName) || matchGlob(p.match, slugify(holderName, 48))) return p.cadenceMs;
+  }
+  if (hCfg.people.some(person => person.toLowerCase() === holderName.toLowerCase())) {
+    return hCfg.peopleCadenceMs;
+  }
+  return hCfg.agentCadenceMs;
+}
+
+function shellArg(text) {
+  return /\s/.test(text) ? `"${text.replace(/"/g, '\\"')}"` : text;
+}
+
+function compileBranchMatchers(patterns, knownSlugs = []) {
+  const esc = s => s.replace(/[.+^$${}()|[\]\\]/g, '\\$&');
+  const slugAlt = knownSlugs.length ? knownSlugs.map(esc).join('|') : '';
+  const matchers = [];
+  for (const pat of patterns) {
+    if (!pat.includes('{id}')) continue;
+    const rawParts = pat.split('{id}');
+    const literalPrefix = rawParts[0].split(/[*?]/)[0].toLowerCase();
+    const parts = rawParts.map(part => esc(part).replace(/\*/g, '.*').replace(/\?/g, '.'));
+    const knownRe = slugAlt ? new RegExp('^' + parts[0] + '(' + slugAlt + ')' + parts.slice(1).join('') + '$', 'i') : null;
+    const tokenRe = rawParts[1]?.startsWith('/') || !rawParts[1] ? '([^/]+)' : '([A-Za-z0-9_]+)';
+    const fallbackRe = new RegExp('^' + parts[0] + tokenRe + parts.slice(1).join('') + '$', 'i');
+    matchers.push({literalPrefix, knownRe, fallbackRe});
+  }
+  return matchers;
+}
+
+function extractBranchHolderId(branch, patternsOrMatchers, knownSlugs = []) {
+  const clean = String(branch || '').replace(/^refs\/(?:remotes\/[^/]+\/|heads\/)/, '').replace(/^origin\//, '');
+  if (!clean) return '';
+  const low = clean.toLowerCase();
+  const matchers = patternsOrMatchers.length && typeof patternsOrMatchers[0] === 'object'
+    ? patternsOrMatchers
+    : compileBranchMatchers(patternsOrMatchers, knownSlugs);
+  for (const {literalPrefix, knownRe, fallbackRe} of matchers) {
+    if (literalPrefix && !low.startsWith(literalPrefix)) continue;
+    if (knownRe) {
+      const km = knownRe.exec(clean);
+      if (km) return km[1].toLowerCase();
+    }
+    const m = fallbackRe.exec(clean);
+    if (m) return m[1].toLowerCase();
+  }
+  return '';
+}
+
+function loadGitState(root) {
+  const refs = new Map();
+  let isRepo = false;
+  if (existsSync(join(root, '.git'))) {
+    try {
+      const out = execFileSync('git', ['-C', root, 'for-each-ref', '--format=%(refname)\t%(objectname)\t%(committerdate:unix)', 'refs/heads', 'refs/remotes'], {
+        encoding: 'utf8', stdio: ['ignore', 'pipe', 'ignore'], maxBuffer: 32 * 1024 * 1024,
+      });
+      isRepo = true;
+      for (const line of out.split('\n')) {
+        if (!line.trim()) continue;
+        const [refName, sha, unixStr] = line.split('\t');
+        if (!refName || refName.endsWith('/HEAD')) continue;
+        const sec = Number(unixStr);
+        refs.set(refName, {sha: sha || '', epochMs: Number.isFinite(sec) && sec > 0 ? sec * 1000 : 0});
+      }
+    } catch {}
+  }
+  return {isRepo, refs, mailCache: null};
+}
+
+function hasConfiguredRemote(root, remote = 'origin') {
+  const gitDot = join(root, '.git');
+  if (!existsSync(gitDot)) return false;
+  try {
+    const cfgFile = statSync(gitDot).isDirectory() ? join(gitDot, 'config') : null;
+    if (cfgFile && existsSync(cfgFile)) {
+      return readFileSync(cfgFile, 'utf8').includes(`[remote "${remote}"]`);
+    }
+  } catch {}
+  return true;
+}
+
+function listMailSignalPaths(root, cfg, gitState = null) {
+  if (gitState?.mailCache) return gitState.mailCache;
+  const folder = posix(cfg.mail?.folder || 'mail').replace(/^\/+|\/+$/g, '');
+  const remote = cfg.mail?.remote || 'origin';
+  const branch = cfg.mail?.branch || 'mail';
+  const paths = new Set();
+  const walkDisk = (absDir, relDir) => {
+    if (!existsSync(absDir)) return;
+    for (const d of readdirSync(absDir, {withFileTypes: true})) {
+      const full = join(absDir, d.name);
+      const rel = `${relDir}/${d.name}`;
+      if (d.isDirectory()) walkDisk(full, rel);
+      else if (d.isFile()) paths.add(rel);
+    }
+  };
+  walkDisk(join(root, folder), folder);
+  const state = gitState || loadGitState(root);
+  const candidates = [`refs/remotes/${remote}/${branch}`, `refs/heads/${branch}`, 'refs/remotes/origin/mail', 'refs/heads/mail']
+    .filter(ref => state.refs.has(ref));
+  for (const candidate of candidates) {
+    try {
+      const out = execFileSync('git', ['-c', 'core.quotepath=false', '-C', root, 'ls-tree', '-r', '--name-only', candidate, '--', `${folder}/`], {
+        encoding: 'utf8', stdio: ['ignore', 'pipe', 'ignore'], maxBuffer: 16 * 1024 * 1024,
+      });
+      for (const line of out.split('\n')) if (line.trim()) paths.add(line.trim());
+      if (paths.size) break;
+    } catch {}
+  }
+  const result = {folder, paths: [...paths]};
+  if (gitState) gitState.mailCache = result;
+  return result;
+}
+
+function parseMailSignal(filePath, folder, knownSlugs = []) {
+  if (!filePath.startsWith(`${folder}/`)) return null;
+  const base = filePath.split('/').pop() || '';
+  if (!base || base === 'CLEANUPS.md' || base === 'ALERT.md') return null;
+  const m = /^(\d{4})(\d{2})(\d{2})T(\d{2})(\d{2})(\d{2})?Z-(.+?)(?:\.md)?$/i.exec(base);
+  if (!m) return null;
+  const epochMs = Date.UTC(Number(m[1]), Number(m[2]) - 1, Number(m[3]), Number(m[4]), Number(m[5]), Number(m[6] || 0));
+  const rest = m[7].toLowerCase();
+  let sender = '';
+  for (const slug of knownSlugs) {
+    if (rest === slug || rest.startsWith(slug + '-')) { sender = slug; break; }
+  }
+  if (!sender) sender = rest.split('-')[0];
+  return sender ? {sender, epochMs, filePath} : null;
+}
+
+function latestItemTimestamp(w, now, cfg) {
+  if (w._latestTs !== undefined && w._latestTsZone === cfg.timezone) return w._latestTs;
+  const direct = parseTimestamp(w.updated, now.offsetMs, cfg.timezone);
+  if (direct) { w._latestTsZone = cfg.timezone; return (w._latestTs = {epochMs: direct.epochMs, stamp: w.updated}); }
+  const log = w.body?.split(/^## Log\b/m)[1] || '';
+  let best = null;
+  for (const m of log.matchAll(/^- (\d{4}-\d{2}-\d{2}[^\n:]*?): /gm)) {
+    const ts = parseTimestamp(m[1], now.offsetMs, cfg.timezone);
+    if (ts && (!best || ts.epochMs > best.epochMs)) best = {epochMs: ts.epochMs, stamp: m[1]};
+  }
+  w._latestTsZone = cfg.timezone;
+  return (w._latestTs = best);
+}
+
+export function collectHolders(root, cfg, now, workItems, gitState = null) {
+  const state = gitState || loadGitState(root);
+  const hCfg = effectiveHolders(cfg);
+  const bySlug = new Map();
+  const ensure = (display) => {
+    const clean = String(display || '').trim();
+    if (!clean || clean === 'unassigned') return null;
+    const key = slugify(clean, 48);
+    let entry = bySlug.get(key);
+    if (!entry) {
+      entry = {key, name: clean, openItems: [], activeCount: 0, lastSeen: null, cadenceMs: holderCadenceMs(clean, cfg)};
+      bySlug.set(key, entry);
+    } else if (entry.name === entry.name.toLowerCase() && clean !== clean.toLowerCase()) {
+      entry.name = clean;
+      entry.cadenceMs = holderCadenceMs(clean, cfg);
+    }
+    return entry;
+  };
+  const recordSignal = (entry, epochMs, stamp, source) => {
+    if (!entry || !Number.isFinite(epochMs)) return;
+    if (!entry.lastSeen || epochMs > entry.lastSeen.epochMs) {
+      entry.lastSeen = {epochMs, stamp, source};
+    }
+  };
+
+  for (const w of workItems) {
+    const hName = primaryHolder(w.holder, cfg);
+    const entry = ensure(hName);
+    if (!entry) continue;
+    const ts = latestItemTimestamp(w, now, cfg);
+    if (ts) recordSignal(entry, ts.epochMs, ts.stamp, `item:${w.id}`);
+    if (isLiveWork(w, cfg) && !['parked', 'idea'].includes(w.status)) {
+      entry.openItems.push(w);
+      if (!['queued', 'waiting on the owner'].includes(w.status)) entry.activeCount++;
+    }
+  }
+
+  const knownSlugs = [...bySlug.keys()].sort((a, b) => b.length - a.length);
+
+  const {folder, paths} = listMailSignalPaths(root, cfg, state);
+  for (const p of paths) {
+    const sig = parseMailSignal(p, folder, knownSlugs);
+    if (!sig) continue;
+    const entry = bySlug.get(sig.sender) || ensure(sig.sender);
+    if (!entry.lastSeen || sig.epochMs > entry.lastSeen.epochMs) {
+      recordSignal(entry, sig.epochMs, nowInZone(cfg, new Date(sig.epochMs)).stamp, 'mail');
+    }
+  }
+
+  if (hCfg.branches.length && state.refs.size) {
+    const branchMatchers = compileBranchMatchers(hCfg.branches, knownSlugs);
+    for (const [refName, {epochMs}] of state.refs) {
+      if (!epochMs) continue;
+      const shortBranch = refName.replace(/^refs\/(?:remotes\/[^/]+\/|heads\/)/, '');
+      const id = extractBranchHolderId(shortBranch, branchMatchers, knownSlugs);
+      if (!id) continue;
+      const entry = bySlug.get(id) || ensure(id);
+      if (!entry.lastSeen || epochMs > entry.lastSeen.epochMs) {
+        recordSignal(entry, epochMs, nowInZone(cfg, new Date(epochMs)).stamp, `branch:${shortBranch}`);
+      }
+    }
+  }
+
+  for (const entry of bySlug.values()) {
+    entry.ageMs = entry.lastSeen ? Math.max(0, now.epochMs - entry.lastSeen.epochMs) : Infinity;
+    entry.silent = entry.activeCount > 0 && entry.ageMs >= entry.cadenceMs;
+  }
+  return bySlug;
 }
 
 // Loose ends: the work that gets left behind. Running work nobody touched for `looseAfterHours`, a branch named on an
 // item that no main branch contains, and the owner's words of the last day that no record cites. Each is a line to act
 // on the same turn: move the work, merge the branch, or record what the words decide. Nothing refuses.
-export function looseEnds(root, cfg, now, items, words) {
+export function extractCitedWordIds(text) {
+  const out = new Set();
+  if (!text) return out;
+  for (const m of String(text).matchAll(/(\d{4}-\d{2}-\d{2}#w-[0-9a-z-]+)/gi)) {
+    out.add(m[1]);
+  }
+  for (const m of String(text).matchAll(/(?<![#0-9a-z-])w-(20\d{2})(\d{2})(\d{2})-([0-9a-z-]+)/gi)) {
+    out.add(`${m[1]}-${m[2]}-${m[3]}#w-${m[1]}${m[2]}${m[3]}-${m[4]}`);
+  }
+  return out;
+}
+
+export function inspectFindingsSection(body, workById) {
+  if (!body) return null;
+  const lines = String(body).replace(/\r\n/g, '\n').split('\n');
+  const headIdx = lines.findIndex(l => /^(?:#{1,6}\s+Findings\b.*|(?:\*\*|__)?Findings(?:\*\*|__)?\s*:)$/i.test(l.trim()));
+  if (headIdx < 0) return null;
+  const items = [];
+  for (let i = headIdx + 1; i < lines.length; i++) {
+    const line = lines[i];
+    if (/^#{1,6}\s+\S/.test(line)) break;
+    const m = /^\s*[-*]\s*\[([ xX])\]\s+(.*)$/.exec(line);
+    if (!m) continue;
+    const checked = m[1].toLowerCase() === 'x';
+    const text = m[2].trim();
+    const hasBuilt = /\bbuilt(?::|\s+in|\s+on|\s+at)?\s+\S+/i.test(text);
+    const hasDeclined = /\bdeclined\s*:\s*\S+/i.test(text);
+    let hasItem = false;
+    if (workById) {
+      for (const tok of text.matchAll(/[a-z0-9][a-z0-9-]*/gi)) {
+        if (workById.has(tok[0].toLowerCase()) || workById.has(tok[0])) { hasItem = true; break; }
+      }
+    }
+    const valid = checked && (hasBuilt || hasDeclined || hasItem);
+    items.push({checked, valid, invalidTick: checked && !valid, text});
+  }
+  const openCount = items.length === 0 ? 1 : items.filter(f => !f.valid).length;
+  return {total: items.length, openCount, items};
+}
+
+function configuredMailboxes(cfg) {
+  const boxes = new Set();
+  const rawInbox = cfg.mail?.inbox ?? cfg.mail?.box;
+  if (Array.isArray(rawInbox)) for (const b of rawInbox) { if (b) boxes.add(String(b).trim()); }
+  else if (rawInbox) boxes.add(String(rawInbox).trim());
+  for (const inp of cfg.inputs || []) {
+    if (inp && typeof inp === 'object' && (inp.inbox || inp.mail)) {
+      boxes.add(String(inp.inbox || inp.mail).trim());
+    }
+  }
+  return [...boxes].filter(Boolean);
+}
+
+function isEvidenceBranch(branch, item, cfg) {
+  if (item?.evidence || item?.meta?.evidence === 'true') return true;
+  const clean = String(branch || '').replace(/^refs\/(?:remotes\/[^/]+\/|heads\/)/, '').replace(/^origin\//, '');
+  return (cfg.evidenceBranches || []).some(pat => matchGlob(pat, clean));
+}
+
+export function looseEnds(root, cfg, now, items, words, preloaded = null) {
+  const state = preloaded?.gitState || loadGitState(root);
   const ends = [];
+  if (cfg.holders) {
+    const holders = collectHolders(root, cfg, now, items, state);
+    const silentList = [...holders.values()].filter(h => h.silent)
+      .sort((a, b) => b.ageMs - a.ageMs || b.openItems.length - a.openItems.length || a.name.localeCompare(b.name));
+    for (const h of silentList) {
+      const ageText = Number.isFinite(h.ageMs) ? formatAge(h.ageMs) : 'never seen';
+      ends.push({
+        kind: 'silent',
+        ageMs: h.ageMs,
+        text: `${h.name} silent ${ageText}, holds ${h.openItems.length}: recollector move ${shellArg(h.name)} <to>`,
+      });
+    }
+  }
   const hours = Number(cfg.looseAfterHours ?? 24);
+  const overdueEnds = [];
+  const untouchedEnds = [];
   for (const w of items) {
+    if (!isLiveWork(w, cfg) || ['parked', 'idea'].includes(w.status)) continue;
+    const hName = primaryHolder(w.holder, cfg);
+    const dueRaw = String(w.due || w.meta?.due || '').trim();
+    if (dueRaw) {
+      const dueTs = parseTimestamp(dueRaw, now.offsetMs, cfg.timezone);
+      if (dueTs && now.epochMs > dueTs.epochMs) {
+        const overdueMs = now.epochMs - dueTs.epochMs;
+        overdueEnds.push({
+          kind: 'overdue',
+          ageMs: overdueMs,
+          itemId: w.id,
+          text: `overdue ${formatAge(overdueMs)}: ${w.id} [${hName}]: recollector item update ${w.id} --next "<step>" --due +2h`,
+        });
+      }
+      continue;
+    }
+    if (w.status === 'running' && cfg.holders && hName !== 'unassigned') {
+      const at = latestItemTimestamp(w, now, cfg);
+      if (at) {
+        const dueEpochMs = at.epochMs + holderCadenceMs(hName, cfg);
+        if (now.epochMs >= dueEpochMs) {
+          const overdueMs = now.epochMs - dueEpochMs;
+          overdueEnds.push({
+            kind: 'overdue',
+            ageMs: overdueMs,
+            itemId: w.id,
+            text: `overdue ${formatAge(overdueMs)}: ${w.id} [${hName}]: recollector item update ${w.id} --next "<step>" --due +2h`,
+          });
+        }
+      }
+      continue;
+    }
     if (!['running', 'blocked', 'open'].includes(w.status)) continue;
     const at = parseTimestamp(w.updated, now.offsetMs, cfg.timezone);
     if (!at?.hasTime) continue;
     const idle = Math.floor((now.epochMs - at.epochMs) / 3600000);
-    if (idle >= hours) ends.push({kind: 'untouched', idle, text: `untouched ${idle}h: ${w.id} [${primaryHolder(w.holder) || 'no holder'}]`});
+    if (idle >= hours) {
+      untouchedEnds.push({
+        kind: 'untouched',
+        ageMs: now.epochMs - at.epochMs,
+        idle,
+        itemId: w.id,
+        text: `untouched ${idle}h: ${w.id} [${hName || 'no holder'}]: recollector item update ${w.id} --next "<step>" --due +2h`,
+      });
+    }
   }
-  ends.sort((a, b) => b.idle - a.idle);
+  overdueEnds.sort((a, b) => b.ageMs - a.ageMs || a.itemId.localeCompare(b.itemId));
+  untouchedEnds.sort((a, b) => b.idle - a.idle || a.itemId.localeCompare(b.itemId));
+  ends.push(...overdueEnds, ...untouchedEnds);
+
   const mains = Array.isArray(cfg.mainBranches) ? cfg.mainBranches : [];
   if (mains.length) {
-    const git = args => { try { return execFileSync('git', ['-C', root, ...args], {encoding: 'utf8', stdio: ['ignore', 'pipe', 'ignore']}).trim(); } catch { return null; } };
-    const tip = name => git(['rev-parse', '--verify', '-q', `refs/remotes/origin/${name}^{commit}`]) || git(['rev-parse', '--verify', '-q', `refs/heads/${name}^{commit}`]);
-    const mainTips = mains.map(tip).filter(Boolean);
-    if (mainTips.length < mains.length) ends.push({kind: 'unmerged', text: `not checked: main branch missing here (git fetch origin ${mains.join(' ')})`});
+    const tip = name => {
+      const clean = name.replace(/^refs\/(?:remotes\/origin\/|heads\/)/, '').replace(/^origin\//, '');
+      return state.refs.get(`refs/remotes/origin/${clean}`)?.sha || state.refs.get(`refs/heads/${clean}`)?.sha || null;
+    };
+    const foundMainShas = mains.map(tip).filter(Boolean);
+    const mainTips = [...new Set(foundMainShas)];
+    if (foundMainShas.length < mains.length) {
+      ends.push({kind: 'unmerged', text: `not checked: main branch missing here: git fetch origin ${mains.join(' ')}`});
+    }
+    const candidates = [];
     const seen = new Set();
     const missing = [];
     for (const w of items) {
-      if (CLOSED_STATUSES.has(w.status) || w.status === 'parked') continue;
+      if (CLOSED_STATUSES.has(w.status) || w.status === 'parked' || w.status === 'idea') continue;
       for (const branch of parseList(w.meta?.branches)) {
+        if (isEvidenceBranch(branch, w, cfg)) continue;
         if (seen.has(branch)) continue;
         seen.add(branch);
-        const sha = tip(branch);
         if (!mainTips.length) continue;
+        const sha = tip(branch);
         if (!sha) { missing.push(branch); continue; }
-        const merged = mainTips.some(m => git(['merge-base', '--is-ancestor', sha, m]) !== null);
-        if (!merged) ends.push({kind: 'unmerged', text: `unmerged: ${branch} (${w.id}, ${w.status})`});
+        candidates.push({branch, sha, w});
       }
     }
-    if (missing.length) ends.push({kind: 'unmerged', text: `not checked: ${missing.length} named branch${missing.length === 1 ? '' : 'es'} not fetched here (git fetch origin <branch> for each, e.g. ${missing[0]})`});
+    if (candidates.length && mainTips.length) {
+      const mergedShas = new Set(mainTips);
+      try {
+        const mergedOut = execFileSync('git', [
+          '-C', root, 'for-each-ref', '--format=%(objectname)',
+          ...mainTips.map(m => `--merged=${m}`),
+          'refs/heads', 'refs/remotes',
+        ], {encoding: 'utf8', stdio: ['ignore', 'pipe', 'ignore'], maxBuffer: 16 * 1024 * 1024});
+        for (const line of mergedOut.split('\n')) if (line.trim()) mergedShas.add(line.trim());
+      } catch {}
+      for (const {branch, sha, w} of candidates) {
+        if (!mergedShas.has(sha)) {
+          ends.push({kind: 'unmerged', text: `unmerged: ${branch} (${w.id}, ${w.status}): git merge ${branch}`});
+        }
+      }
+    }
+    if (missing.length) {
+      ends.push({kind: 'unmerged', text: `not checked: ${missing.length} named branch${missing.length === 1 ? '' : 'es'} not fetched here (e.g. ${missing[0]}): git fetch origin ${missing[0]}`});
+    }
   }
-  const cited = new Set();
-  const scan = dir => { if (existsSync(dir)) for (const f of listMarkdownFiles(dir)) for (const m of readFileSync(f, 'utf8').matchAll(/\d{4}-\d{2}-\d{2}#w-[0-9a-z-]+/g)) cited.add(m[0]); };
-  for (const sub of ['work', 'intent', 'procedures']) scan(join(root, cfg.recordsDir, sub));
+
+  const intentItems = preloaded?.intentItems || loadIntent(root, cfg).items;
+  const procedureItems = preloaded?.procedureItems || loadProcedures(root, cfg).items;
+  const workById = new Map(items.map(w => [w.id, w]));
   const lastDay = words.length ? words[0].date : '';
-  const uncited = words.filter(w => w.date === lastDay && !cited.has(w.cite));
-  for (const w of uncited) ends.push({kind: 'uncited', text: `uncited word ${w.time || w.date}: "${w.quote}"`});
-  // Inputs nobody assessed: a return or report filed in the last `inputsWithinDays` days (its folder name ends in the
-  // date, YYYYMMDD) that no work item or intent record names. Its ideas become work, a note on an item, or a decline with
-  // its reason. Folders are listed from git as well, so a sparse checkout still sees them.
-  const inputs = Array.isArray(cfg.inputs) ? cfg.inputs : [];
+  const compactLastDay = lastDay.replaceAll('-', '');
+  const allRecordTexts = [];
+  const cited = new Set();
+  const needTextScan = Boolean(lastDay || configuredMailboxes(cfg).length || (cfg.inputs && cfg.inputs.length));
+  if (needTextScan) {
+    const collectRecord = (record, kind) => {
+      const fullText = record.rawText || `${Object.values(record.meta || {}).join('\n')}\n${record.body || ''}`;
+      allRecordTexts.push({record, kind, fullText});
+      if (lastDay && (fullText.includes(compactLastDay) || fullText.includes(lastDay))) {
+        for (const c of extractCitedWordIds(fullText)) cited.add(c);
+      }
+    };
+    for (const w of items) collectRecord(w, 'work');
+    for (const d of intentItems) collectRecord(d, 'intent');
+    for (const p of procedureItems) collectRecord(p, 'procedure');
+  }
+
+  const uncited = words
+    .map((w, idx) => ({w, idx}))
+    .filter(({w}) => w.date === lastDay && !cited.has(w.cite))
+    .map(({w, idx}) => {
+      const ts = parseTimestamp(w.time || w.date, now.offsetMs, cfg.timezone);
+      return {
+        kind: 'uncited',
+        epochMs: ts ? ts.epochMs : now.epochMs,
+        seq: -idx,
+        cite: w.cite,
+        text: `uncited word ${w.time || w.date}: "${clip(w.quote, 76)}": recollector intent --words ${w.cite} --title "<decision>"`,
+      };
+    })
+    .sort((a, b) => a.epochMs - b.epochMs || a.seq - b.seq || a.cite.localeCompare(b.cite));
+  ends.push(...uncited);
+
+  const arrivalEnds = [];
+  // Mail to configured box(es): stays open until moved to done/ or cited by a record.
+  const mailboxes = configuredMailboxes(cfg);
+  // mail.since (YYYY-MM-DD): mail stamped before it counts as already handled history.
+  const mailSinceMs = /^\d{4}-\d{2}-\d{2}$/.test(String(cfg.mail?.since || '')) ? Date.parse(cfg.mail.since + 'T00:00:00Z') : null;
+  if (mailboxes.length) {
+    const {folder, paths} = listMailSignalPaths(root, cfg, state);
+    const sortedPaths = paths.slice().sort();
+    const hasCandidateMail = mailboxes.some(box => {
+      const prefix = `${folder}/${box}/`;
+      const donePrefix = `${folder}/${box}/done/`;
+      return sortedPaths.some(p => p.startsWith(prefix) && !p.startsWith(donePrefix));
+    });
+    const citedMailTokens = new Set();
+    const fallbackMailRecords = [];
+    if (hasCandidateMail) {
+      const folderSlash = `${folder}/`;
+      const escFolder = folder.replace(/[.+^$${}()|[\]\\]/g, '\\$&');
+      const pathRe = new RegExp(escFolder + "/[^\\s)\\x22'\\x60>,;:]+", "g");
+      for (const {fullText} of allRecordTexts) {
+        if (fullText.includes('Z-') || fullText.includes('z-')) {
+          for (const m of fullText.matchAll(/\b20\d{6}T\d{4}(?:\d{2})?Z-[A-Za-z0-9._-]+/gi)) {
+            citedMailTokens.add(m[0].replace(/\.md$/i, ''));
+          }
+        }
+        if (fullText.includes(folderSlash)) {
+          fallbackMailRecords.push(fullText);
+          for (const m of fullText.matchAll(pathRe)) {
+            citedMailTokens.add(m[0]);
+          }
+        }
+      }
+    }
+    for (const box of mailboxes) {
+      const prefix = `${folder}/${box}/`;
+      const donePrefix = `${folder}/${box}/done/`;
+      for (const p of sortedPaths) {
+        if (!p.startsWith(prefix) || p.startsWith(donePrefix)) continue;
+        const base = p.split('/').pop() || '';
+        if (!base || base === 'ALERT.md' || base === 'CLEANUPS.md') continue;
+        const stem = base.replace(/\.md$/i, '');
+        if (citedMailTokens.has(p) || citedMailTokens.has(stem)) continue;
+        if (!/^20\d{6}T\d{4}/i.test(stem) && (fallbackMailRecords.some(t => t.includes(p)) || (stem.length >= 12 && allRecordTexts.some(r => r.fullText.includes(stem))))) continue;
+        const sig = parseMailSignal(p, folder);
+        if (mailSinceMs !== null && sig && sig.epochMs < mailSinceMs) continue;
+        const epochMs = sig ? sig.epochMs : now.epochMs;
+        const clearCmd = cfg.mail?.enabled
+          ? `recollector mail done ${p}`
+          : `recollector item open "<title>" --note "from ${p}"`;
+        arrivalEnds.push({
+          kind: 'unassessed',
+          epochMs,
+          mailPath: p,
+          text: `unassessed mail: ${p}: ${clearCmd}`,
+        });
+      }
+    }
+  }
+
+  // Inputs (returns/reports): stays open until cited, and if citing record has a Findings checklist, until every line is ticked.
+  const inputs = Array.isArray(cfg.inputs) ? cfg.inputs.filter(i => typeof i === 'string' || i.dir) : [];
   if (inputs.length) {
     const days = Number(cfg.inputsWithinDays ?? 3);
-    let records = '';
-    for (const sub of ['work', 'intent']) {
-      const dir = join(root, cfg.recordsDir, sub);
-      if (existsSync(dir)) for (const f of listMarkdownFiles(dir)) records += readFileSync(f, 'utf8') + '\n';
-    }
     const dayNumber = s => Date.UTC(Number(s.slice(0, 4)), Number(s.slice(4, 6)) - 1, Number(s.slice(6, 8))) / 86400000;
     const today = dayNumber(now.compactDate);
+    const gitInputNames = new Map();
+    if (state.isRepo) {
+      const dirs = inputs.map(i => `${String(i.dir || i).replace(/\/+$/, '')}/`);
+      try {
+        const listed = execFileSync('git', ['-C', root, 'ls-tree', '--name-only', 'HEAD', '--', ...dirs], {encoding: 'utf8', stdio: ['ignore', 'pipe', 'ignore']});
+        for (const line of listed.split('\n')) {
+          const clean = line.trim();
+          if (!clean) continue;
+          const idx = clean.lastIndexOf('/');
+          if (idx > 0) {
+            const dKey = clean.slice(0, idx);
+            if (!gitInputNames.has(dKey)) gitInputNames.set(dKey, new Set());
+            gitInputNames.get(dKey).add(clean.slice(idx + 1));
+          }
+        }
+      } catch {}
+    }
     for (const input of inputs) {
       const dir = String(input.dir || input).replace(/\/+$/, '');
       const label = input.label || 'input';
-      const names = new Set();
+      const names = new Set(gitInputNames.get(dir) || []);
       if (existsSync(join(root, dir))) for (const d of readdirSync(join(root, dir), {withFileTypes: true})) if (d.isDirectory()) names.add(d.name);
-      try {
-        const listed = execFileSync('git', ['-C', root, 'ls-tree', '--name-only', 'HEAD', `${dir}/`], {encoding: 'utf8', stdio: ['ignore', 'pipe', 'ignore']});
-        for (const line of listed.split('\n')) if (line.trim()) names.add(line.trim().split('/').pop());
-      } catch {}
       for (const name of [...names].sort()) {
         const m = /(20\d{6})(?!.*20\d{6})/.exec(name);
-        if (!m || today - dayNumber(m[1]) > days || records.includes(name)) continue;
-        ends.push({kind: 'unassessed', text: `unassessed ${label}: ${dir}/${name} (no work item or intent names it: make its ideas work, a note or a decline)`});
+        if (!m || today - dayNumber(m[1]) > days) continue;
+        const epochMs = dayNumber(m[1]) * 86400000;
+        const citing = allRecordTexts.filter(r => (r.kind === 'work' || r.kind === 'intent') && r.fullText.includes(name));
+        if (!citing.length) {
+          arrivalEnds.push({
+            kind: 'unassessed',
+            epochMs,
+            returnPath: `${dir}/${name}`,
+            text: `unassessed ${label}: ${dir}/${name}: recollector item open "<title>" --note "from ${dir}/${name}"`,
+          });
+          continue;
+        }
+        const withFindings = citing.map(c => ({...c, findings: inspectFindingsSection(c.record.body || parseFrontMatter(c.fullText).body, workById)})).filter(c => c.findings !== null);
+        if (withFindings.length) {
+          const incomplete = withFindings.find(c => c.findings.openCount > 0);
+          if (incomplete && !withFindings.some(c => c.findings.openCount === 0 && c.findings.total > 0)) {
+            const f = incomplete.findings;
+            const detail = f.total === 0 ? 'empty Findings list' : `${f.openCount}/${f.total} finding(s) unticked`;
+            const clearCmd = incomplete.kind === 'intent'
+              ? `recollector intent --update --name ${incomplete.record.id} --body -`
+              : `recollector item update ${incomplete.record.id} --body -`;
+            arrivalEnds.push({
+              kind: 'unassessed',
+              epochMs,
+              citingRecord: incomplete.record,
+              citingKind: incomplete.kind,
+              returnPath: `${dir}/${name}`,
+              text: `open ${label}: ${dir}/${name} (${detail} in ${incomplete.record.id}): ${clearCmd}`,
+            });
+          }
+        }
       }
     }
   }
+  arrivalEnds.sort((a, b) => a.epochMs - b.epochMs || a.text.localeCompare(b.text));
+  ends.push(...arrivalEnds);
+
   // Parked without the user's word: a parked item whose record cites none of the user's words. Only the user's parks are deliberate.
-  const parked = items.filter(w => w.status === 'parked' && !/\d{4}-\d{2}-\d{2}#w-|\bw-\d{8}-\d+/.test(`${w.body || ''}\n${Object.values(w.meta || {}).join('\n')}`));
-  if (parked.length) ends.push({kind: 'parked', text: `parked without the user's word: ${parked.length} item${parked.length === 1 ? '' : 's'} (bring each back, or cite the word that parked it), e.g. ${parked.slice(0, 3).map(w => w.id).join(', ')}`});
+  const parked = items.filter(w => w.status === 'parked' && !/\d{4}-\d{2}-\d{2}#w-|\bw-\d{8}-\d+/.test(w.rawText || `${w.body || ''}\n${Object.values(w.meta || {}).join('\n')}`));
+  if (parked.length) {
+    ends.push({
+      kind: 'parked',
+      text: `parked without the user's word: ${parked.length} item${parked.length === 1 ? '' : 's'} (e.g. ${parked.slice(0, 3).map(w => w.id).join(', ')}): recollector item update ${parked[0].id} --words <cite>`,
+    });
+  }
+  const rank = {uncited: 0, silent: 1, unassessed: 2, overdue: 3, untouched: 4, unmerged: 5, parked: 6};
+  ends.sort((a, b) => (rank[a.kind] ?? 9) - (rank[b.kind] ?? 9));
   return ends;
 }
 
@@ -1087,26 +1875,33 @@ async function cmdNow(root, cfg, flags) {
   const days = flags.days === undefined ? 2 : Number(flags.days);
   if (!Number.isInteger(days) || days < 1) fail('--days must be a positive integer');
 
+  const gitState = loadGitState(root);
   if (cfg.mail?.enabled) {
-    try {
-      const {checkMailAlerts, formatMailAlerts} = await import('./mail.mjs');
-      const {alerts} = checkMailAlerts(root, cfg.mail, {fetch: true});
-      for (const line of formatMailAlerts(alerts)) console.log(line);
-    } catch { /* The record view is available even when the mail branch is offline. */ }
+    const mailBranch = cfg.mail.branch || 'mail';
+    const mailRemote = cfg.mail.remote || 'origin';
+    const hasMailOrRemote = gitState.refs.has(`refs/heads/${mailBranch}`) ||
+      gitState.refs.has(`refs/remotes/${mailRemote}/${mailBranch}`) ||
+      hasConfiguredRemote(root, mailRemote);
+    if (hasMailOrRemote) {
+      try {
+        const {checkMailAlerts, formatMailAlerts} = await import('./mail.mjs');
+        const {alerts} = checkMailAlerts(root, cfg.mail, {fetch: true});
+        for (const line of formatMailAlerts(alerts)) console.log(line);
+      } catch { /* The record view is available even when the mail branch is offline. */ }
+    }
   }
 
-  const principles = loadIntent(root, cfg).items.filter(d => isLiveIntent(d) && d.kind === 'principle')
+  const {intentItems, workItems, procedureItems} = loadNowSnapshot(root, cfg);
+  const principles = intentItems.filter(d => isLiveIntent(d) && d.kind === 'principle')
     .sort((a, b) => a.order - b.order || a.id.localeCompare(b.id));
-  const byStatus = Map.groupBy(loadWork(root, cfg).items.filter(w => isLiveWork(w, cfg)), w => w.status);
+  const byStatus = Map.groupBy(workItems.filter(w => isLiveWork(w, cfg)), w => w.status);
   const waiting = byStatus.get('waiting on the owner') || [];
   const blocked = byStatus.get('blocked') || [];
   const running = byStatus.get('running') || [];
-  const byHolder = [...Map.groupBy(running, w => primaryHolder(w.holder))]
+  const byHolder = [...Map.groupBy(running, w => primaryHolder(w.holder, cfg))]
     .sort((a, b) => b[1].length - a[1].length || a[0].localeCompare(b[0]));
 
-  const {byDay} = loadWords(root, cfg);
-  const recentDates = [...byDay.keys()].sort().reverse().slice(0, days);
-  const recentWords = recentDates.flatMap(date => byDay.get(date).entries.toReversed());
+  const {recentDates, recentWords} = loadRecentWords(root, cfg, days);
   const printList = (title, items, cap, format) => {
     console.log(`${title} (${items.length}):`);
     if (!items.length) console.log('  (none)');
@@ -1124,20 +1919,41 @@ async function cmdNow(root, cfg, flags) {
     for (const line of lines.slice(0, 150)) console.log(`  ${line}`);
     if (lines.length > 150) console.log(`  ... (${lines.length - 150} more lines in ${cfg.handoff})`);
   }
-  if (principles.length) printList('PRINCIPLES', principles, 2, p => `- ${p.id}: ${p.title}`);
-  printList('WAITING ON THE OWNER', waiting, 2, w => `- ${w.id}: ${task(w)}`);
-  printList('BLOCKED', blocked, 2, w => `- ${w.id} [${primaryHolder(w.holder)}]: ${task(w)}`);
-  const ends = looseEnds(root, cfg, now, loadWork(root, cfg).items, recentWords);
-  // Every kind shows its first few, so a long list of one kind never hides another.
-  const order = {uncited: 0, unassessed: 1, parked: 2, unmerged: 3, untouched: 4};
-  ends.sort((a, b) => order[a.kind] - order[b.kind]);
+  if (principles.length) {
+    if (full) printList('PRINCIPLES', principles, principles.length, p => `- ${p.id}: ${p.title}`);
+    else console.log(`PRINCIPLES (${principles.length}): ${principles.slice(0, 2).map(p => `${p.id}: ${clip(p.title, 44)}`).join(' | ')}${principles.length > 2 ? ` (+${principles.length - 2})` : ''} — recollector now --full`);
+  }
+
+  if (full) {
+    printList('WAITING ON THE OWNER', waiting, waiting.length, w => `- ${w.id}: ${task(w)}`);
+    printList('BLOCKED', blocked, blocked.length, w => `- ${w.id} [${primaryHolder(w.holder, cfg)}]: ${task(w)}`);
+  } else {
+    console.log(`WAITING ON THE OWNER (${waiting.length}): ${waiting.length ? 'recollector now --full' : 'none'}`);
+    console.log(`BLOCKED (${blocked.length}): ${blocked.length ? 'recollector now --full' : 'none'}`);
+  }
+
+  const ends = looseEnds(root, cfg, now, workItems, recentWords, {intentItems, procedureItems, gitState});
   if (ends.length) {
-    const each = full ? Infinity : 1;
-    console.log(`LOOSE ENDS (move, merge or record each one this turn) (${ends.length}):`);
-    for (const kind of Object.keys(order)) {
-      const mine = ends.filter(e => e.kind === kind);
-      for (const e of mine.slice(0, each)) console.log(`- ${e.text}`);
-      if (mine.length > each) console.log(`  ... (+${mine.length - each} more ${kind}, recollector now --full)`);
+    console.log(`LOOSE ENDS (${ends.length}):`);
+    if (full) {
+      for (const e of ends) console.log(`- ${e.text}`);
+    } else {
+      const uncitedEnds = ends.filter(e => e.kind === 'uncited');
+      const restEnds = ends.filter(e => e.kind !== 'uncited');
+      const budget = Math.max(0, 12 - uncitedEnds.length);
+      const shown = [...uncitedEnds, ...restEnds.slice(0, budget)];
+      const hidden = restEnds.slice(budget);
+      for (const e of shown) console.log(`- ${e.text}`);
+      if (hidden.length) {
+        const labelOf = k => k === 'unassessed' ? 'arrivals' : k === 'untouched' ? 'overdue' : k;
+        const counts = new Map();
+        for (const e of hidden) {
+          const lbl = labelOf(e.kind);
+          counts.set(lbl, (counts.get(lbl) || 0) + 1);
+        }
+        const breakdown = [...counts].map(([k, n]) => `${n} ${k}`).join(', ');
+        console.log(`  + ${hidden.length} more (${breakdown}): recollector now --full`);
+      }
     }
   }
 
@@ -1145,22 +1961,125 @@ async function cmdNow(root, cfg, flags) {
     console.log(`RUNNING BY HOLDER (${running.length} across ${byHolder.length} holders):`);
     if (!byHolder.length) console.log('  (none)');
     for (const [holder, tasks] of byHolder) printList(holder, tasks, tasks.length, w => `- ${w.id}: ${task(w)}`);
+  } else if (!running.length) {
+    console.log('RUNNING BY HOLDER (0): none');
+  } else if (running.length === 1) {
+    console.log(`RUNNING BY HOLDER (1): ${byHolder[0][0]} (1): ${clip(running[0].title, 54)} — recollector now --full`);
   } else {
-    printList('RUNNING BY HOLDER', byHolder, 5, ([holder, tasks]) => {
-      const titles = tasks.slice(0, 3).map(w => clip(w.title, 28)).join(' / ');
-      return `- ${holder} (${tasks.length}): ${titles}${tasks.length > 3 ? ` (+${tasks.length - 3})` : ''}`;
-    });
+    console.log(`RUNNING BY HOLDER (${running.length} across ${byHolder.length} holders): recollector who | recollector now --full`);
   }
 
-  for (const status of ['waiting on the owner', 'blocked', 'running']) byStatus.delete(status);
+  const ideas = byStatus.get('idea') || [];
+  for (const status of ['waiting on the owner', 'blocked', 'running', 'idea']) byStatus.delete(status);
+  if (ideas.length) {
+    let oldestAgeMs = 0;
+    for (const w of ideas) {
+      const ts = latestItemTimestamp(w, now, cfg);
+      if (ts) oldestAgeMs = Math.max(oldestAgeMs, Math.max(0, now.epochMs - ts.epochMs));
+    }
+    const oldestLabel = formatAge(oldestAgeMs);
+    if (full) {
+      printList(`IDEAS (oldest ${oldestLabel})`, ideas, ideas.length, w => {
+        const ts = latestItemTimestamp(w, now, cfg);
+        const age = ts ? formatAge(Math.max(0, now.epochMs - ts.epochMs)) : 'undated';
+        return `- ${w.id} (${age}): ${task(w)}`;
+      });
+    } else {
+      console.log(`IDEAS (${ideas.length}, oldest ${oldestLabel}): recollector now --full`);
+    }
+  }
+
   if (full) {
     for (const [status, tasks] of byStatus) printList(status, tasks, tasks.length, w => `- ${w.id}: ${task(w)}`);
   } else if (byStatus.size) {
-    printList('OTHER WORK', [...byStatus], 3, ([status, tasks]) =>
-      `- ${status} (${tasks.length}): ${tasks.slice(0, 3).map(w => clip(w.title, 28)).join(' / ')}`);
+    const otherTotal = [...byStatus.values()].reduce((sum, list) => sum + list.length, 0);
+    if (otherTotal === 1) {
+      const [[st, list]] = [...byStatus];
+      console.log(`OTHER WORK (1): ${st} (1): ${clip(list[0].title, 54)} — recollector now --full`);
+    } else {
+      const summary = [...byStatus].map(([st, list]) => `${st} (${list.length})`).join(', ');
+      console.log(clip(`OTHER WORK (${otherTotal}): ${summary} — recollector now --full`, 120));
+    }
   }
-  printList(`OWNER WORDS (${recentDates.join(', ') || 'none'})`, recentWords, 3, w =>
-    `- ${w.time || w.date}${w.tags.length ? ` [${w.tags.slice(0, 3).join(', ')}]` : ''}: "${w.quote}"`);
+
+  if (full) {
+    printList(`OWNER WORDS (${recentDates.join(', ') || 'none'})`, recentWords, recentWords.length, w =>
+      `- ${w.time || w.date}${w.tags.length ? ` [${w.tags.slice(0, 3).join(', ')}]` : ''}: "${w.quote}"`);
+  } else if (!recentWords.length) {
+    console.log('OWNER WORDS (0): none');
+  } else {
+    console.log(`OWNER WORDS (${recentWords.length} on ${recentDates.join(', ')}): latest "${clip(recentWords[0].quote, 56)}" — recollector now --full`);
+  }
+}
+
+function cmdWho(root, cfg, flags) {
+  const now = nowInZone(cfg);
+  const showAll = Boolean(flags.all);
+  const work = loadWork(root, cfg);
+  const holders = [...collectHolders(root, cfg, now, work.items).values()]
+    .filter(h => showAll ? (h.openItems.length > 0 || h.lastSeen) : h.openItems.length > 0)
+    .sort((a, b) =>
+      Number(b.silent) - Number(a.silent) ||
+      (b.silent ? b.ageMs - a.ageMs : b.openItems.length - a.openItems.length) ||
+      a.name.localeCompare(b.name));
+
+  console.log(`recollector who — ${now.stamp} (${holders.length} holder${holders.length === 1 ? '' : 's'})`);
+  if (!holders.length) {
+    console.log('  (none)');
+    return;
+  }
+  for (const h of holders) {
+    const seenText = h.lastSeen
+      ? `${formatAge(h.ageMs)} ago (${h.lastSeen.stamp}, ${h.lastSeen.source.split(':')[0]})`
+      : 'never';
+    const cadenceText = formatAge(h.cadenceMs);
+    const bySt = Map.groupBy(h.openItems, w => w.status);
+    const breakdown = [...bySt].map(([s, list]) => `${list.length} ${s}`).join(', ');
+    const sample = h.openItems.slice(0, 3).map(w => w.id).join(', ') + (h.openItems.length > 3 ? ` (+${h.openItems.length - 3})` : '');
+    const flag = h.silent ? 'SILENT ' : '';
+    const holdsText = h.openItems.length ? `holds ${h.openItems.length} (${breakdown}): ${sample}` : 'holds 0';
+    console.log(`- ${h.name}: ${flag}last seen ${seenText}, cadence ${cadenceText}, ${holdsText}`);
+  }
+}
+
+function cmdMove(root, cfg, flags, pos) {
+  rejectInventedTimeFlags(flags);
+  const [fromRaw, toRaw] = pos;
+  const from = String(fromRaw || '').trim();
+  const to = String(toRaw || '').trim();
+  if (!from || !to) fail('usage: recollector move <from> <to> [--note TEXT]');
+
+  const now = nowInZone(cfg);
+  const fromSlug = slugify(from, 48);
+  const fromLower = from.toLowerCase();
+  const note = flags.note ? String(flags.note).trim() : '';
+  const work = loadWork(root, cfg);
+  const moved = [];
+
+  for (const w of work.items) {
+    if (!isLiveWork(w, cfg) || ['parked', 'idea'].includes(w.status)) continue;
+    const rawHolder = String(w.holder || '').trim();
+    const pHolder = primaryHolder(rawHolder, cfg);
+    const matches = rawHolder.toLowerCase() === fromLower ||
+      pHolder.toLowerCase() === fromLower ||
+      slugify(pHolder, 48) === fromSlug;
+    if (!matches) continue;
+
+    const prevHolder = w.meta.holder || 'none';
+    noteClock(now, cfg, w.meta.updated, w.id);
+    w.meta.holder = to;
+    w.meta.updated = now.stamp;
+    delete w.meta.status_inferred;
+
+    const logParts = [`holder ${prevHolder} -> ${to}`];
+    if (note) logParts.push(note);
+    const logLine = `- ${now.stamp}: ${logParts.join(' — ')}`;
+    let body = w.body.trim();
+    body = /^## Log\b/m.test(body) ? `${body}\n${logLine}` : `${body}\n\n## Log\n\n${logLine}`;
+    writeFileAtomic(w.absPath, serializeFrontMatter(w.meta, body, WORK_KEY_ORDER));
+    moved.push(w.id);
+  }
+  console.log(`moved ${moved.length} open item(s) from ${from} to ${to} (${now.stamp})${moved.length ? ': ' + moved.join(', ') : ''}`);
 }
 
 // ── Command: word ────────────────────────────────────────────────────────────
@@ -1356,13 +2275,14 @@ function cmdItem(root, cfg, flags, pos) {
   rejectInventedTimeFlags(flags);
   const now = nowInZone(cfg);
   const sub = pos[0] || (flags.title ? 'open' : '');
-  if (!sub) fail('usage: recollector item <open|move|update|done|close|decline> ...');
+  if (!sub) fail('usage: recollector item <open|idea|move|update|done|close|decline> ...');
+  const isNewIdea = sub === 'idea' && (Boolean(flags.title) || !findRecord(root, cfg, 'work', pos[1] || '', loadWork));
 
-  if (sub === 'open' || sub === 'add' || sub === 'new') {
+  if (sub === 'open' || sub === 'add' || sub === 'new' || isNewIdea) {
     const title = optionText(flags.title) || pos.slice(1).join(' ').trim();
     if (!title) fail('--title is required');
     const area = optionText(flags.area) || cfg.areas[0] || 'general';
-    const status = normalizeStatus(flags.status, cfg) || 'open';
+    const status = isNewIdea ? 'idea' : (normalizeStatus(flags.status, cfg) || 'open');
     const holder = optionText(flags.holder);
     const dir = join(root, cfg.recordsDir, 'work');
     const slug = recordSlug(dir, optionText(flags.name), title);
@@ -1380,13 +2300,18 @@ function cmdItem(root, cfg, flags, pos) {
       holder,
       where: String(flags.where || '').trim(),
       next: String(flags.next || '').trim(),
+      due: flags.due !== undefined ? (flags.due === true ? fail('--due requires a value') : parseDue(flags.due, now, cfg)) : '',
       done_when: String(flags['done-when'] || flags.done_when || '').trim(),
       updated: now.stamp,
       tags: formatList(parseList(flags.tags)),
       view,
       section: String(flags.section || defaultSection).trim(),
     };
+    const wordCites = parseList(flags.words);
+    citedWords(root, cfg, wordCites);
+    if (wordCites.length) meta.words = formatList(wordCites);
     if (flags.branch !== undefined) meta.branches = formatList(parseList(flags.branch));
+    if (flags.evidence !== undefined && flags.evidence !== false && flags.evidence !== 'false') meta.evidence = 'true';
 
     const note = flags.note ? String(flags.note).trim() : `Opened (${status}, holder: ${holder || 'none'})`;
     const bodyParts = [];
@@ -1397,7 +2322,7 @@ function cmdItem(root, cfg, flags, pos) {
     return;
   }
 
-  const isActionWord = ['move', 'update', 'done', 'close', 'decline', 'declined'].includes(sub);
+  const isActionWord = ['move', 'update', 'done', 'close', 'decline', 'declined', 'idea'].includes(sub);
   const id = isActionWord ? pos[1] : sub;
   if (!id) fail(`usage: recollector item ${sub} <id> [options]`);
   const entry = findRecord(root, cfg, 'work', id, loadWork);
@@ -1408,6 +2333,7 @@ function cmdItem(root, cfg, flags, pos) {
   let newStatus = prevStatus;
   if (sub === 'done' || sub === 'close') newStatus = 'done';
   else if (sub === 'decline' || sub === 'declined') newStatus = 'declined';
+  else if (sub === 'idea') newStatus = 'idea';
   else if (flags.status !== undefined) newStatus = normalizeStatus(flags.status, cfg) || 'open';
 
   const newHolder = flags.holder !== undefined ? String(flags.holder).trim() : prevHolder;
@@ -1423,9 +2349,21 @@ function cmdItem(root, cfg, flags, pos) {
   if (flags.title !== undefined) { entry.meta.title = String(flags.title).trim(); changes.push('title updated'); }
   if (flags.where !== undefined) { entry.meta.where = String(flags.where).trim(); changes.push('where updated'); }
   if (flags.next !== undefined) { entry.meta.next = String(flags.next).trim(); changes.push(`next -> ${entry.meta.next}`); }
+  if (flags.due !== undefined) {
+    if (flags.due === true) fail('--due requires a value');
+    const nextDue = parseDue(flags.due, now, cfg);
+    if (nextDue) { entry.meta.due = nextDue; changes.push(`due -> ${nextDue}`); }
+    else { delete entry.meta.due; changes.push('due cleared'); }
+  }
   if (flags['done-when'] !== undefined || flags.done_when !== undefined) {
     entry.meta.done_when = String(flags['done-when'] ?? flags.done_when).trim();
     changes.push('done_when updated');
+  }
+  if (flags.words !== undefined) {
+    const wordCites = parseList(flags.words);
+    citedWords(root, cfg, wordCites);
+    entry.meta.words = formatList([...parseList(entry.meta.words), ...wordCites]);
+    changes.push(`words -> ${entry.meta.words}`);
   }
   if (flags.tags !== undefined) {
     entry.meta.tags = formatList([...parseList(entry.meta.tags), ...parseList(flags.tags)]);
@@ -1437,6 +2375,10 @@ function cmdItem(root, cfg, flags, pos) {
     changes.push(`branches -> ${entry.meta.branches}`);
   }
   if (flags.section !== undefined) { entry.meta.section = String(flags.section).trim(); changes.push(`section -> ${entry.meta.section}`); }
+  if (flags.evidence !== undefined) {
+    if (flags.evidence === false || flags.evidence === 'false') { delete entry.meta.evidence; changes.push('evidence cleared'); }
+    else { entry.meta.evidence = 'true'; changes.push('evidence -> true'); }
+  }
 
   const outcome = flags.outcome ? String(flags.outcome).trim() : '';
   const note = flags.note ? String(flags.note).trim() : '';
@@ -1564,7 +2506,16 @@ function cmdCheck(root, cfg, flags, hooks) {
     if (!record.title) warnings.push(`missing title: ${record.file}`);
     if (record.id !== record.expectedId) warnings.push(`id "${record.id}" mismatches path "${record.expectedId}": ${record.file}`);
     checkTime(record.updated, record.file);
+    if (record.due && !parseTimestamp(record.due, now.offsetMs, cfg.timezone)) {
+      warnings.push(`invalid due timestamp "${record.due}": ${record.file}`);
+    }
     if (record.words) checkCites(record);
+    const fCheck = inspectFindingsSection(record.body, work.byId);
+    if (fCheck) {
+      for (const item of fCheck.items) {
+        if (item.invalidTick) warnings.push(`ticked finding needs built <where>, an item id, or declined: <reason>: ${record.file} ("${clip(item.text, 60)}")`);
+      }
+    }
   }
   const claims = new Map();
   const missingCites = [];
@@ -1875,8 +2826,10 @@ function usage(command) {
   ${word}
   intent --title TEXT [--words CITES] [--supersedes IDS] [--body TEXT]
   intent --expire <id> [--reason TEXT]
-  item open <title> [--status TEXT] [--holder TEXT]
-  item update|done|decline <id> [--note TEXT] [--outcome TEXT]
+  item open|idea <title> [--status TEXT] [--holder TEXT] [--words CITES] [--evidence]
+  item update|done|decline <id> [--next TEXT] [--due WHEN] [--note TEXT] [--outcome TEXT]
+  move <from> <to> [--note TEXT]
+  who [--all]
   procedure --title TEXT --body TEXT [--when TEXT]
   procedure update <id> [--title TEXT] [--body TEXT]
   brief [--all] [--limit N] [--full] <words...>
@@ -1907,6 +2860,8 @@ export async function main(argv = process.argv.slice(2), opts = {}) {
       case 'brief': return cmdBrief(root, config(), flags, rest, hooks);
       case 'ask': return cmdAsk(root, config(), flags, rest);
       case 'now': return await cmdNow(root, config(), flags);
+      case 'who': return cmdWho(root, config(), flags);
+      case 'move': return locked(cfg => cmdMove(root, cfg, flags, rest));
       case 'word': return locked(cfg => cmdWord(root, cfg, flags, rest));
       case 'intent': return locked(cfg => cmdIntent(root, cfg, flags, hooks));
       case 'item': return locked(cfg => cmdItem(root, cfg, flags, rest));

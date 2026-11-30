@@ -847,4 +847,409 @@ describe('recollector standalone CLI', () => {
     assert.ok(!runCmd(agentB, ['now']).stdout.startsWith('ALERT:'));
     assert.equal(git(agentB, ['status', '--porcelain']).trim(), '');
   });
+
+  it('tracks live holders via who across item updates, mail, and mapped branches, shows silent holders once in now, and moves open items', () => {
+    git(root, ['init', '-q', '--initial-branch=main']);
+    git(root, ['config', 'user.email', 'lead@example.test']);
+    git(root, ['config', 'user.name', 'lead']);
+    runCmd(root, ['init', '--mail']);
+    const cfgPath = join(root, 'records', 'config.json');
+    const cfg = JSON.parse(readFileSync(cfgPath, 'utf8'));
+    writeFileSync(cfgPath, JSON.stringify({
+      ...cfg,
+      timezone: 'UTC',
+      holders: {
+        cadence: '2h',
+        peopleCadence: '1d',
+        people: ['the owner'],
+        branches: ['task/{id}-*'],
+        patterns: {'slow-*': '6h'},
+      },
+    }, null, 2));
+    git(root, ['add', '.']);
+    git(root, ['commit', '-q', '-m', 'base']);
+
+    const stampHoursAgo = (h) => new Date(Date.now() - h * 3600000).toISOString().slice(0, 16).replace('T', ' ') + ' UTC';
+    const setUpdated = (id, stamp) => {
+      const p = join(root, 'records', 'work', `${id}.md`);
+      writeFileSync(p, readFileSync(p, 'utf8').replace(/^updated: .*$/m, `updated: ${stamp}`));
+    };
+
+    // w409 holds 2 open items, last item update 3h ago (> 2h cadence -> silent)
+    runCmd(root, ['item', 'open', '--name', 'job-a', '--title', 'Job A', '--status', 'running', '--holder', 'W409']);
+    runCmd(root, ['item', 'open', '--name', 'job-b', '--title', 'Job B', '--status', 'queued', '--holder', 'W409']);
+    setUpdated('job-a', stampHoursAgo(3));
+    setUpdated('job-b', stampHoursAgo(4));
+
+    // w410 item is 5h old, but sent mail just now -> live via mail signal
+    runCmd(root, ['item', 'open', '--name', 'job-c', '--title', 'Job C', '--status', 'running', '--holder', 'W410']);
+    setUpdated('job-c', stampHoursAgo(5));
+    runCmd(root, ['mail', 'send', 'lead', 'checkpoint', '--from', 'w410', '--body', 'Still working.']);
+
+    // w411 item is 5h old, but pushed to mapped branch task/w411-work just now -> live via branch signal
+    runCmd(root, ['item', 'open', '--name', 'job-d', '--title', 'Job D', '--status', 'running', '--holder', 'W411']);
+    setUpdated('job-d', stampHoursAgo(5));
+    git(root, ['checkout', '-q', '-b', 'task/w411-work']);
+    git(root, ['commit', '-q', '--allow-empty', '-m', 'push work']);
+    git(root, ['checkout', '-q', 'main']);
+
+    // Person ('the owner') updated 10h ago (< 1d peopleCadence) and pattern override ('slow-bot', 6h) updated 4h ago -> both live
+    runCmd(root, ['item', 'open', '--name', 'owner-review', '--title', 'Owner review', '--status', 'running', '--holder', 'the owner']);
+    setUpdated('owner-review', stampHoursAgo(10));
+    runCmd(root, ['item', 'open', '--name', 'slow-job', '--title', 'Slow job', '--status', 'running', '--holder', 'slow-bot']);
+    setUpdated('slow-job', stampHoursAgo(4));
+
+    const whoOut = runCmd(root, ['who']).stdout;
+    assert.match(whoOut, /W409: SILENT last seen 3h.*holds 2/);
+    assert.match(whoOut, /W410: last seen .*mail.*holds 1/);
+    assert.match(whoOut, /W411: last seen .*branch.*holds 1/);
+    assert.doesNotMatch(whoOut, /the owner: SILENT/);
+    assert.doesNotMatch(whoOut, /slow-bot: SILENT/);
+
+    const nowOut = runCmd(root, ['now']).stdout;
+    const silentLines = nowOut.split('\n').filter(l => l.includes('W409 silent'));
+    assert.equal(silentLines.length, 1, `expected W409 silent once in now:\n${nowOut}`);
+    assert.match(silentLines[0], /W409 silent 3h.*, holds 2: recollector move W409 <to>/);
+    assert.doesNotMatch(nowOut, /W410 silent|W411 silent|the owner silent|slow-bot silent/);
+
+    // Move hands over all open items of W409 to W412 with log entries on each
+    const moveOut = runCmd(root, ['move', 'W409', 'W412', '--note', 'reassigned after timeout']).stdout;
+    assert.match(moveOut, /moved 2 open item\(s\) from W409 to W412.*job-a, job-b/);
+    for (const id of ['job-a', 'job-b']) {
+      const content = readFileSync(join(root, 'records', 'work', `${id}.md`), 'utf8');
+      assert.match(content, /^holder: W412$/m);
+      assert.match(content, /holder W409 -> W412 — reassigned after timeout/);
+    }
+    assert.doesNotMatch(runCmd(root, ['now']).stdout, /W409 silent/);
+  });
+
+  it('unifies arrivals across words, configured mail inbox, and return Findings checklists, and tracks non-expiring ideas', () => {
+    git(root, ['init', '-q', '--initial-branch=main']);
+    git(root, ['config', 'user.email', 'lead@example.test']);
+    git(root, ['config', 'user.name', 'lead']);
+    runCmd(root, ['init', '--mail']);
+    const cfgPath = join(root, 'records', 'config.json');
+    const cfg = JSON.parse(readFileSync(cfgPath, 'utf8'));
+    writeFileSync(cfgPath, JSON.stringify({
+      ...cfg,
+      timezone: 'UTC',
+      looseAfterHours: 1,
+      mail: {...cfg.mail, enabled: true, inbox: 'lead'},
+      inputs: [{dir: 'returns', label: 'return'}],
+      inputsWithinDays: 3,
+    }, null, 2));
+
+    // 1. Word cited via item --words clears uncited word
+    const wCite = /recorded (\S+)/.exec(runCmd(root, ['word', 'keep every finding tracked']).stdout)[1];
+    assert.match(runCmd(root, ['now']).stdout, /uncited word .*keep every finding tracked/);
+    runCmd(root, ['item', 'open', '--name', 'track-findings', '--title', 'Track findings', '--words', wCite]);
+    assert.doesNotMatch(runCmd(root, ['now']).stdout, /uncited word .*keep every finding tracked/);
+
+    // 2. Mail to configured inbox stays open until cited (or moved to done)
+    const sent = runCmd(root, ['mail', 'send', 'lead', 'Audit ready', '--from', 'worker1', '--body', 'Two items inside.']).stdout;
+    const mailPath = /sent (mail\/[^\s]+)/.exec(sent)[1];
+    runCmd(root, ['mail', 'send', 'other-box', 'Side note', '--from', 'worker1', '--body', 'Not configured inbox.']);
+    let nowOut = runCmd(root, ['now']).stdout;
+    assert.match(nowOut, new RegExp(`unassessed mail: ${mailPath}`));
+    assert.doesNotMatch(nowOut, /other-box/);
+    runCmd(root, ['item', 'update', 'track-findings', '--note', `triaged ${mailPath}`]);
+    assert.doesNotMatch(runCmd(root, ['now']).stdout, new RegExp(`unassessed mail: ${mailPath}`));
+
+    // 3. Return with Findings checklist stays open until every line is ticked by built, item id, or declined: reason
+    const today = new Date().toISOString().slice(0, 10).replace(/-/g, '');
+    const retName = `audit-pack-${today}`;
+    mkdirSync(join(root, 'returns', retName), {recursive: true});
+    runCmd(root, ['item', 'open', '--name', 'child-fix', '--title', 'Child fix item', '--status', 'queued', '--holder', 'ann']);
+    runCmd(root, [
+      'item', 'open', '--name', 'triage-audit', '--title', 'Triage audit return', '--status', 'running', '--holder', 'lead',
+      '--note', `from returns/${retName}`,
+      '--body', [
+        '## Findings',
+        '- [x] Fast path — built src/fast.mjs',
+        '- [x] Follow-up task — child-fix',
+        '- [ ] Third proposal',
+      ].join('\n'),
+    ]);
+    nowOut = runCmd(root, ['now']).stdout;
+    assert.match(nowOut, new RegExp(`open return: returns/${retName} \\(1/3 finding\\(s\\) unticked in triage-audit\\)`));
+
+    // Ticking [x] WITHOUT built, item id, or declined: reason still keeps it open and warns in check
+    const triageFile = join(root, 'records', 'work', 'triage-audit.md');
+    writeFileSync(triageFile, readFileSync(triageFile, 'utf8').replace('- [ ] Third proposal', '- [x] Third proposal without resolution'));
+    assert.match(runCmd(root, ['now']).stdout, new RegExp(`open return: returns/${retName}`));
+    assert.match(runCmd(root, ['check']).stdout, /ticked finding needs built/);
+
+    // Ticking [x] with declined: <reason> closes the return
+    writeFileSync(triageFile, readFileSync(triageFile, 'utf8').replace('- [x] Third proposal without resolution', '- [x] Third proposal — declined: adds 8 KB'));
+    assert.doesNotMatch(runCmd(root, ['now']).stdout, new RegExp(retName));
+
+    // 4. Status idea never expires on its own, and now shows count and oldest age
+    runCmd(root, ['item', 'idea', '--name', 'idea-old', '--title', 'Future spatial index']);
+    runCmd(root, ['item', 'idea', '--name', 'idea-new', '--title', 'Compact header cache']);
+    const oldIdeaPath = join(root, 'records', 'work', 'idea-old.md');
+    const fiveDaysAgo = new Date(Date.now() - 5 * 86400000).toISOString().slice(0, 16).replace('T', ' ') + ' UTC';
+    writeFileSync(oldIdeaPath, readFileSync(oldIdeaPath, 'utf8').replace(/^updated: .*$/m, `updated: ${fiveDaysAgo}`));
+
+    nowOut = runCmd(root, ['now']).stdout;
+    assert.match(nowOut, /IDEAS \(2, oldest 5d\)/);
+    assert.doesNotMatch(nowOut, /untouched .*idea-old/);
+    assert.doesNotMatch(nowOut, /parked .*idea-old/);
+  });
+
+  it('supports --due clock times, offsets, and dates, applies holder cadence when due is absent, and keeps untouched only as fallback', () => {
+    runCmd(root, ['init', '--config']);
+    const cfgPath = join(root, 'records', 'config.json');
+    writeFileSync(cfgPath, JSON.stringify({
+      timezone: 'Australia/Perth',
+      tzLabel: 'AWST',
+      looseAfterHours: 12,
+      holders: {
+        cadence: '2h',
+        peopleCadence: '1d',
+        people: ['the owner'],
+      },
+    }, null, 2));
+
+    // 1. +2h offset is future -> not overdue, check passes without future-timestamp warning
+    runCmd(root, ['item', 'open', '--name', 'offset-item', '--title', 'Offset item', '--status', 'running', '--holder', 'ann']);
+    runCmd(root, ['item', 'update', 'offset-item', '--next', 'finish benchmark', '--due', '+2h']);
+    assert.match(readFileSync(join(root, 'records', 'work', 'offset-item.md'), 'utf8'), /^due: \d{4}-\d{2}-\d{2} \d{2}:\d{2} AWST$/m);
+    assert.doesNotMatch(runCmd(root, ['check']).stdout, /future timestamp/);
+    assert.doesNotMatch(runCmd(root, ['now']).stdout, /overdue .*offset-item/);
+
+    // 2. Clock time in configured zone (00:00 today, unless exact midnight) and past date become overdue with age
+    runCmd(root, ['item', 'open', '--name', 'clock-item', '--title', 'Clock item', '--status', 'running', '--holder', 'ann']);
+    runCmd(root, ['item', 'update', 'clock-item', '--next', 'send draft', '--due', '00:00']);
+    assert.match(readFileSync(join(root, 'records', 'work', 'clock-item.md'), 'utf8'), /^due: \d{4}-\d{2}-\d{2} 00:00 AWST$/m);
+
+    runCmd(root, ['item', 'open', '--name', 'date-item', '--title', 'Date item', '--status', 'running', '--holder', 'ann']);
+    runCmd(root, ['item', 'update', 'date-item', '--next', 'cut tag', '--due', '2020-01-01']);
+    assert.match(readFileSync(join(root, 'records', 'work', 'date-item.md'), 'utf8'), /^due: 2020-01-01$/m);
+
+    // 3. Running item without due gets holder's 2h cadence -> 3h old becomes overdue 1h (NOT untouched)
+    const threeHoursAgo = new Date(Date.now() - 3 * 3600000);
+    const awstParts = new Intl.DateTimeFormat('en-GB', {
+      timeZone: 'Australia/Perth', year: 'numeric', month: '2-digit', day: '2-digit', hour: '2-digit', minute: '2-digit', hourCycle: 'h23',
+    }).formatToParts(threeHoursAgo);
+    const pm = Object.fromEntries(awstParts.map(p => [p.type, p.value]));
+    const stamp3h = `${pm.year}-${pm.month}-${pm.day} ${pm.hour}:${pm.minute} AWST`;
+
+    runCmd(root, ['item', 'open', '--name', 'cadence-item', '--title', 'Cadence item', '--status', 'running', '--holder', 'ann']);
+    const cadFile = join(root, 'records', 'work', 'cadence-item.md');
+    writeFileSync(cadFile, readFileSync(cadFile, 'utf8').replace(/^updated: .*$/m, `updated: ${stamp3h}`));
+
+    // 4. Item with NEITHER due NOR holder (unassigned, 20h old >= 12h looseAfterHours) falls back to untouched
+    const twentyHoursAgo = new Date(Date.now() - 20 * 3600000);
+    const pm20 = Object.fromEntries(new Intl.DateTimeFormat('en-GB', {
+      timeZone: 'Australia/Perth', year: 'numeric', month: '2-digit', day: '2-digit', hour: '2-digit', minute: '2-digit', hourCycle: 'h23',
+    }).formatToParts(twentyHoursAgo).map(p => [p.type, p.value]));
+    const stamp20h = `${pm20.year}-${pm20.month}-${pm20.day} ${pm20.hour}:${pm20.minute} AWST`;
+
+    runCmd(root, ['item', 'open', '--name', 'orphan-item', '--title', 'Orphan item', '--status', 'running']);
+    const orpFile = join(root, 'records', 'work', 'orphan-item.md');
+    writeFileSync(orpFile, readFileSync(orpFile, 'utf8').replace(/^updated: .*$/m, `updated: ${stamp20h}`));
+
+    const nowFull = runCmd(root, ['now', '--full']).stdout;
+    assert.match(nowFull, /overdue \d+d.*: date-item \[ann\]/);
+    assert.match(nowFull, /overdue 1h.*: cadence-item \[ann\]/);
+    assert.doesNotMatch(nowFull, /untouched .*cadence-item/);
+    assert.match(nowFull, /untouched 20h: orphan-item \[unassigned\]/);
+  });
+
+  it('triages now into at most 12 ordered action lines with clearing commands, shows counts for the rest, and skips evidence branches', () => {
+    git(root, ['init', '-q', '--initial-branch=main']);
+    git(root, ['config', 'user.email', 'lead@example.test']);
+    git(root, ['config', 'user.name', 'lead']);
+    runCmd(root, ['init', '--config']);
+    git(root, ['add', '.']);
+    git(root, ['commit', '-q', '-m', 'base']);
+
+    for (const br of ['task/ev-1', 'feat/evidence-item', 'feat/must-merge']) {
+      git(root, ['checkout', '-q', '-b', br, 'main']);
+      git(root, ['commit', '-q', '--allow-empty', '-m', br]);
+    }
+    git(root, ['checkout', '-q', 'main']);
+
+    writeFileSync(join(root, 'records', 'config.json'), JSON.stringify({
+      timezone: 'UTC',
+      mainBranches: ['main'],
+      evidenceBranches: ['task/ev-*'],
+      holders: {cadence: '2h'},
+      inputs: [{dir: 'returns', label: 'return'}],
+      inputsWithinDays: 5,
+    }, null, 2));
+
+    // Evidence branches via config glob and via --evidence leave the unmerged list, while feat/must-merge stays
+    runCmd(root, ['item', 'open', '--name', 'ev-glob', '--title', 'Evidence by glob', '--status', 'running', '--holder', 'live1', '--branch', 'task/ev-1']);
+    runCmd(root, ['item', 'open', '--name', 'ev-flag', '--title', 'Evidence by flag', '--status', 'running', '--holder', 'live1', '--branch', 'feat/evidence-item', '--evidence']);
+    runCmd(root, ['item', 'open', '--name', 'real-merge', '--title', 'Needs merge', '--status', 'running', '--holder', 'live1', '--branch', 'feat/must-merge']);
+
+    const fullCheck = runCmd(root, ['now', '--full']).stdout;
+    assert.doesNotMatch(fullCheck, /unmerged: task\/ev-1/);
+    assert.doesNotMatch(fullCheck, /unmerged: feat\/evidence-item/);
+    assert.match(fullCheck, /unmerged: feat\/must-merge.*: git merge feat\/must-merge/);
+
+    // Populate all 4 triage groups with > 12 total items: 2 uncited words, 2 silent holders, 2 arrivals, 10 overdue items
+    runCmd(root, ['word', 'first uncited instruction']);
+    runCmd(root, ['word', 'second uncited instruction']);
+
+    const stampHoursAgo = (h) => new Date(Date.now() - h * 3600000).toISOString().slice(0, 16).replace('T', ' ') + ' UTC';
+    const setUpdated = (id, stamp) => {
+      const p = join(root, 'records', 'work', `${id}.md`);
+      writeFileSync(p, readFileSync(p, 'utf8').replace(/^updated: .*$/m, `updated: ${stamp}`));
+    };
+
+    runCmd(root, ['item', 'open', '--name', 'sil-older', '--title', 'Silent older', '--status', 'running', '--holder', 'S1']);
+    setUpdated('sil-older', stampHoursAgo(8));
+    runCmd(root, ['item', 'open', '--name', 'sil-newer', '--title', 'Silent newer', '--status', 'running', '--holder', 'S2']);
+    setUpdated('sil-newer', stampHoursAgo(4));
+
+    const d2 = new Date(Date.now() - 2 * 86400000).toISOString().slice(0, 10).replace(/-/g, '');
+    const d1 = new Date(Date.now() - 1 * 86400000).toISOString().slice(0, 10).replace(/-/g, '');
+    mkdirSync(join(root, 'returns', `ret-older-${d2}`), {recursive: true});
+    mkdirSync(join(root, 'returns', `ret-newer-${d1}`), {recursive: true});
+
+    for (let i = 1; i <= 10; i++) {
+      runCmd(root, ['item', 'open', '--name', `ov-${i}`, '--title', `Overdue ${i}`, '--status', 'running', '--holder', 'live1', '--due', '2020-01-01']);
+    }
+
+    const nowOut = runCmd(root, ['now']).stdout;
+    const lines = nowOut.trim().split('\n');
+    const actionLines = lines.filter(l => l.startsWith('- '));
+    assert.equal(actionLines.length, 12, `expected exactly 12 action lines:\n${nowOut}`);
+
+    // Every action line ends with a clearing command
+    for (const l of actionLines) {
+      assert.match(l, /: (?:recollector |git )/, `expected clearing command at end of line: ${l}`);
+    }
+
+    // Group order: uncited (2, oldest first) -> silent (2, most stuck S1 before S2) -> arrivals (2, older before newer) -> overdue (6)
+    assert.match(actionLines[0], /uncited word .*first uncited instruction/);
+    assert.match(actionLines[1], /uncited word .*second uncited instruction/);
+    assert.match(actionLines[2], /S1 silent 8h.*: recollector move S1 <to>/);
+    assert.match(actionLines[3], /S2 silent 4h.*: recollector move S2 <to>/);
+    assert.match(actionLines[4], new RegExp(`unassessed return: returns/ret-older-${d2}`));
+    assert.match(actionLines[5], new RegExp(`unassessed return: returns/ret-newer-${d1}`));
+    for (let i = 6; i < 12; i++) assert.match(actionLines[i], /^\- overdue /);
+
+    // Remaining loose ends and non-action sections shown as counts with recollector now --full
+    assert.match(nowOut, /\+ \d+ more \(.*overdue.*unmerged\): recollector now --full/);
+    assert.match(nowOut, /RUNNING BY HOLDER \(.*\): recollector who \| recollector now --full/);
+  });
+
+  it('batches Git ref and merge checks so now finishes under 2 seconds across 400 branches', () => {
+    git(root, ['init', '-q', '--initial-branch=main']);
+    git(root, ['config', 'user.email', 'lead@example.test']);
+    git(root, ['config', 'user.name', 'lead']);
+    runCmd(root, ['init', '--config']);
+    git(root, ['add', '.']);
+    git(root, ['commit', '-q', '-m', 'base']);
+    const mainSha = git(root, ['rev-parse', 'HEAD']).trim();
+
+    git(root, ['checkout', '-q', '-b', 'unmerged-work']);
+    git(root, ['commit', '-q', '--allow-empty', '-m', 'unmerged tip']);
+    const unmergedSha = git(root, ['rev-parse', 'HEAD']).trim();
+    git(root, ['checkout', '-q', 'main']);
+
+    // Create 400 remote-tracking branches in one git update-ref --stdin batch (200 merged, 200 unmerged)
+    const refLines = [`update refs/remotes/origin/main ${mainSha}`];
+    for (let i = 1; i <= 400; i++) {
+      const sha = i <= 200 ? mainSha : unmergedSha;
+      const prefix = i % 2 === 0 ? `task/w${i}-run` : `feat/branch-${i}`;
+      refLines.push(`update refs/remotes/origin/${prefix} ${sha}`);
+    }
+    git(root, ['update-ref', '--stdin'], {input: refLines.join('\n') + '\n'});
+
+    writeFileSync(join(root, 'records', 'config.json'), JSON.stringify({
+      timezone: 'UTC',
+      mainBranches: ['main'],
+      evidenceBranches: ['task/w*'],
+      holders: {
+        cadence: '2h',
+        branches: ['task/{id}-*'],
+      },
+    }, null, 2));
+
+    for (let i = 1; i <= 120; i++) {
+      const b1 = `feat/branch-${i * 2 - 1}`;
+      const b2 = `task/w${i * 2}-run`;
+      writeFileSync(join(root, 'records', 'work', `item-${i}.md`), [
+        '---',
+        `id: item-${i}`,
+        `title: Work item ${i}`,
+        'area: general',
+        'status: running',
+        `holder: W${i * 2}`,
+        `branches: ${b1}, ${b2}`,
+        'updated: 2026-11-30 00:00 UTC',
+        '---',
+        '',
+        '## Log',
+        '',
+        '- 2026-11-30 00:00 UTC: Opened',
+        '',
+      ].join('\n'));
+    }
+
+    const t0 = Date.now();
+    const out = runCmd(root, ['now']).stdout;
+    const elapsedMs = Date.now() - t0;
+    assert.ok(elapsedMs < 2000, `expected recollector now < 2000 ms across 400 branches, took ${elapsedMs} ms`);
+    assert.match(out, /unmerged/);
+    assert.doesNotMatch(out, /unmerged: task\/w/);
+  });
+
+  it('reads legacy records, cited returns without Findings, and configs without holders identically as before', () => {
+    runCmd(root, ['init', '--config']);
+    // Write a legacy config without holders, evidenceBranches, or mail.inbox
+    writeFileSync(join(root, 'records', 'config.json'), JSON.stringify({
+      timezone: 'UTC',
+      looseAfterHours: 12,
+      inputs: [{dir: 'returns', label: 'return'}],
+      inputsWithinDays: 7,
+    }, null, 2));
+
+    const nowIso = new Date().toISOString();
+    const compactDate = nowIso.slice(0, 10).replaceAll('-', '');
+    const oldIso = new Date(Date.now() - 18 * 3600000).toISOString();
+    const oldStamp = oldIso.slice(0, 10) + ' ' + oldIso.slice(11, 16) + ' UTC';
+
+    // Legacy work item: no due, no evidence, running past looseAfterHours -> falls back to untouched
+    mkdirSync(join(root, 'records', 'work'), {recursive: true});
+    writeFileSync(join(root, 'records', 'work', 'legacy-task.md'), [
+      '---',
+      'id: legacy-task',
+      'title: Legacy migration check',
+      'area: general',
+      'status: running',
+      'holder: alice',
+      'next: verify output',
+      `updated: ${oldStamp}`,
+      '---',
+      '',
+      `Cited return: returns/audit-${compactDate}.`,
+      '',
+      '## Log',
+      '',
+      '- 2026-11-28: Imported from archive',
+      '',
+    ].join('\n').replace('${compactDate}', compactDate));
+
+    // Legacy return directory cited without a Findings heading -> treated as assessed, not open
+    mkdirSync(join(root, 'returns', `audit-${compactDate}`), {recursive: true});
+    writeFileSync(join(root, 'returns', `audit-${compactDate}`, 'REPORT.md'), '# Legacy report\n');
+
+    const checkOut = runCmd(root, ['check']).stdout;
+    assert.match(checkOut, /— 0 warning\(s\)/);
+
+    const nowOut = runCmd(root, ['now']).stdout;
+    assert.match(nowOut, /untouched 18h: legacy-task \[alice\]/);
+    assert.doesNotMatch(nowOut, /overdue /);
+    assert.doesNotMatch(nowOut, /silent /);
+    assert.doesNotMatch(nowOut, new RegExp(`audit-${compactDate}`));
+
+    runCmd(root, ['render']);
+    const renderCheck = runCmd(root, ['render', '--check']).stdout;
+    assert.match(renderCheck, /ok: docs\/open-work\.md/);
+  });
 });
