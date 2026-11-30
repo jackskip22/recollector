@@ -2122,7 +2122,66 @@ function cmdWord(root, cfg, flags, pos) {
 
   writeFileAtomic(file, existing.replace(/\n*$/, '\n') + blockLines.join('\n'));
   console.log(`recorded ${cite} in ${cfg.recordsDir}/words/${now.dateStr}.md (${now.stamp})`);
-  printActBy(root, cfg, `${text}\n${context}`);
+  printKnown(root, cfg, text);
+}
+
+// The names in what the user just said (a tool, a person, a lane, a product) are looked up across every record before the
+// agent acts: for each, the procedure that covers it, the hand-off line that names it and the newest work on it. A name the
+// records already know is never acted on from memory or a guess. Names are the quote's words that the records use but
+// that are rare among them (a word in most records names nothing).
+const COMMON = new Set(('about above after again against also always another anything are because been before being below between both but ' +
+  'can cannot could did does doing done down during each else even every few first from further get got had has have having here ' +
+  'how into its just know last least let like make many may might more most much must need never next not now off once only other ' +
+  'our out over own same should since some still such than that the their them then there these they thing think this those though ' +
+  'through too under until upon very want was way well were what when where which while who why will with within without would ' +
+  'yes you your yours dude okay please really right sure thanks today tonight good great new old one two three four five use used ' +
+  'work works working left run running going doing want wants check checked help helps').split(' '));
+export function knownNames(root, cfg, text) {
+  const docs = [];
+  for (const p of loadProcedures(root, cfg).items) docs.push({kind: 'procedure', id: p.id, label: p.title, raw: `${p.title}\n${p.when}\n${p.body}`, rank: 0, when: parseList(p.when)});
+  for (const d of loadIntent(root, cfg).items) if (isLiveIntent(d)) docs.push({kind: 'intent', id: d.id, label: d.title, raw: `${d.title}\n${d.body || ''}`, rank: 1});
+  for (const w of loadWork(root, cfg).items) docs.push({kind: 'work', id: w.id, label: w.title, raw: `${w.title}\n${w.holder}\n${w.where}\n${w.next}`, rank: 2, updated: w.updated, status: w.status, holder: w.holder});
+  const handoffPath = join(root, cfg.handoff);
+  const handoff = existsSync(handoffPath) ? readFileSync(handoffPath, 'utf8').split('\n') : [];
+  // A name is what the records write as one: a capitalized word in mid-sentence three times or more, a holder, or a
+  // procedure's when-word. Ordinary words never qualify, however often they appear.
+  const vocab = new Map();
+  const add = (w, n = 1) => { w = w.toLowerCase(); if (w.length > 2 && !COMMON.has(w)) vocab.set(w, (vocab.get(w) || 0) + n); };
+  for (const t of [...docs.map(d => d.raw), handoff.join('\n')]) for (const m of t.matchAll(/[\p{Ll}\p{N},;:)] +(\p{Lu}[\p{L}\p{N}-]{2,})/gu)) add(m[1]);
+  for (const [w, n] of [...vocab]) if (n < 3) vocab.delete(w);
+  for (const d of docs) { for (const w of d.when || []) for (const part of String(w).split(/\s+/)) add(part, 3); if (d.holder) add(String(d.holder).split(/[\s(,]/)[0], 3); }
+  const words = [...new Set(String(text).toLowerCase().match(/[\p{L}][\p{L}\p{N}-]{2,}/gu) || [])].filter(w => vocab.has(w));
+  const has = (t, w) => new RegExp(`(^|[^\\p{L}\\p{N}])${w}([^\\p{L}\\p{N}]|$)`, 'iu').test(t);
+  const names = [];
+  for (const w of words) {
+    const hits = docs.filter(d => has(d.raw, w));
+    const lines = handoff.filter(l => has(l, w));
+    if (!hits.length && !lines.length) continue;
+    const proc = hits.filter(d => d.kind === 'procedure').sort((a, b) => Number(has(b.label + ' ' + (b.when || []).join(' '), w)) - Number(has(a.label + ' ' + (a.when || []).join(' '), w)))[0];
+    const work = hits.filter(d => d.kind === 'work').sort((a, b) => String(b.updated || '').localeCompare(String(a.updated || '')))[0];
+    names.push({name: w, weight: vocab.get(w), count: hits.length, procedure: proc, intent: hits.find(d => d.kind === 'intent'), work, handoff: lines[0]?.trim()});
+  }
+  return names.sort((a, b) => b.weight - a.weight).slice(0, 5);
+}
+
+function printKnown(root, cfg, text) {
+  const names = knownNames(root, cfg, text);
+  const acts = procedureMatches(root, cfg, text).slice(0, 2);
+  if (!names.length && !acts.length) return;
+  console.log('KNOWN (what the records already say about the names in these words; act from this, never from memory):');
+  for (const n of names) {
+    console.log(`- ${n.name}:`);
+    if (n.procedure) console.log(`    procedure ${n.procedure.id}: ${clip(n.procedure.label, 120)}  (recollector brief ${n.name})`);
+    if (n.handoff) console.log(`    hand-off: ${clip(n.handoff, 200)}`);
+    if (n.intent) console.log(`    intent ${n.intent.id}: ${clip(n.intent.label, 140)}`);
+    if (n.work) console.log(`    newest work ${n.work.id} [${n.work.status}]: ${clip(n.work.label, 140)}`);
+  }
+  for (const {p, hits} of acts) {
+    console.log(`- procedure ${p.id} (its when-words: ${hits.join(', ')}):`);
+    const lines = p.body.split('\n').filter(l => l.trim());
+    const shown = lines.length <= 14 ? lines : lines.filter(l => hits.some(h => l.toLowerCase().includes(h))).slice(0, 8);
+    for (const l of shown) console.log(`    ${clip(l.trim(), 240)}`);
+  }
 }
 
 // What the user just said names a how-to more often than an agent remembers it does. Every procedure whose `when` words
@@ -2138,17 +2197,6 @@ export function procedureMatches(root, cfg, text) {
   return found.sort((a, b) => b.hits.length - a.hits.length);
 }
 
-function printActBy(root, cfg, text) {
-  const found = procedureMatches(root, cfg, text).slice(0, 3);
-  if (!found.length) return;
-  console.log('ACT BY (the recorded way for what was just said; read it before acting):');
-  for (const {p, hits} of found) {
-    console.log(`- ${p.id}: ${p.title} (matched ${hits.join(', ')})`);
-    const lines = p.body.split('\n').filter(l => l.trim());
-    const shown = lines.length <= 14 ? lines : lines.filter(l => hits.some(h => l.toLowerCase().includes(h))).slice(0, 8);
-    for (const l of shown) console.log(`    ${clip(l.trim(), 240)}`);
-  }
-}
 
 function quoteKey(quote, context) {
   return JSON.stringify([quote.replace(/\s+/g, ' ').trim().normalize('NFC'), context]);

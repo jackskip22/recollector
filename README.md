@@ -32,7 +32,7 @@ keeps four kinds of record and does the noticing:
 1. `now` at start and after every reset.
 2. `brief <task>` before a task. It prints the matching procedure first.
 3. `ask <topic>` before asking the person anything. It prints what they already said.
-4. When the person says something that matters: `word "<their words>"`. It prints every procedure their words name, so you act the recorded way, not a guess. Then `intent` or `item` citing it, the same turn.
+4. When the person says something: `word "<their words>"`. It looks up every name in their words across the records and prints how each was done before (its procedure, the hand-off line, the newest work). Act from that, never from memory. Then `intent` or `item` citing it, the same turn.
 5. When something goes wrong: fix the procedure it came from.
 6. When an agent stops: `move <it> <another>` hands over all it held.
 

@@ -41,11 +41,22 @@ describe('recollector standalone CLI', () => {
     runCmd(root, ['init']);
     runCmd(root, ['procedure', '--title', 'Paid workers', '--when', 'neon, api key', '--body', '1. Run each worker on --model neon-high.\n2. Commit after every step.']);
     const hit = runCmd(root, ['word', 'start some neon workers on the new key']).stdout;
-    assert.match(hit, /ACT BY/);
+    assert.match(hit, /KNOWN/);
     assert.match(hit, /paid-workers/);
     assert.match(hit, /--model neon-high/);
     const miss = runCmd(root, ['word', 'the colors look great']).stdout;
-    assert.doesNotMatch(miss, /ACT BY/);
+    assert.doesNotMatch(miss, /KNOWN/);
+  });
+
+  it('word looks up every name the records already use, with no keyword list', () => {
+    runCmd(root, ['init']);
+    writeFileSync(join(root, 'HANDOFF.md'), '# Handoff\n\n- Workers run on Quartz through the Quartz CLI, model quartz-high. Quartz commits after each step.\n');
+    runCmd(root, ['item', 'open', 'Speed up the importer', '--holder', 'Quartz']);
+    const out = runCmd(root, ['word', 'start two quartz workers on the new key']).stdout;
+    assert.match(out, /KNOWN/);
+    assert.match(out, /- quartz:/);
+    assert.match(out, /model quartz-high/);
+    assert.match(out, /speed-up-the-importer/);
   });
 
   it('initializes a handoff and agent guide, with config and mail only on request', () => {
