@@ -2122,6 +2122,32 @@ function cmdWord(root, cfg, flags, pos) {
 
   writeFileAtomic(file, existing.replace(/\n*$/, '\n') + blockLines.join('\n'));
   console.log(`recorded ${cite} in ${cfg.recordsDir}/words/${now.dateStr}.md (${now.stamp})`);
+  printActBy(root, cfg, `${text}\n${context}`);
+}
+
+// What the user just said names a how-to more often than an agent remembers it does. Every procedure whose `when` words
+// appear in the quote is printed under it, so the agent acts on the recorded way (the model, the host, the order), not a
+// guess. Short procedures print whole; long ones print the steps that name what matched.
+export function procedureMatches(root, cfg, text) {
+  const said = ` ${String(text).toLowerCase().replace(/[^\p{L}\p{N}.-]+/gu, ' ')} `;
+  const found = [];
+  for (const p of loadProcedures(root, cfg).items) {
+    const hits = parseList(p.when).map(w => w.toLowerCase().trim()).filter(w => w.length > 2 && said.includes(` ${w} `));
+    if (hits.length) found.push({p, hits});
+  }
+  return found.sort((a, b) => b.hits.length - a.hits.length);
+}
+
+function printActBy(root, cfg, text) {
+  const found = procedureMatches(root, cfg, text).slice(0, 3);
+  if (!found.length) return;
+  console.log('ACT BY (the recorded way for what was just said; read it before acting):');
+  for (const {p, hits} of found) {
+    console.log(`- ${p.id}: ${p.title} (matched ${hits.join(', ')})`);
+    const lines = p.body.split('\n').filter(l => l.trim());
+    const shown = lines.length <= 14 ? lines : lines.filter(l => hits.some(h => l.toLowerCase().includes(h))).slice(0, 8);
+    for (const l of shown) console.log(`    ${clip(l.trim(), 240)}`);
+  }
 }
 
 function quoteKey(quote, context) {

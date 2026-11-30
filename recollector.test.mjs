@@ -37,6 +37,17 @@ describe('recollector standalone CLI', () => {
     rmSync(root, {recursive: true, force: true});
   });
 
+  it('word prints the procedure its quote names, so the recorded way is in front of the agent', () => {
+    runCmd(root, ['init']);
+    runCmd(root, ['procedure', '--title', 'Paid workers', '--when', 'neon, api key', '--body', '1. Run each worker on --model neon-high.\n2. Commit after every step.']);
+    const hit = runCmd(root, ['word', 'start some neon workers on the new key']).stdout;
+    assert.match(hit, /ACT BY/);
+    assert.match(hit, /paid-workers/);
+    assert.match(hit, /--model neon-high/);
+    const miss = runCmd(root, ['word', 'the colors look great']).stdout;
+    assert.doesNotMatch(miss, /ACT BY/);
+  });
+
   it('initializes a handoff and agent guide, with config and mail only on request', () => {
     writeFileSync(join(root, 'AGENTS.md'), '# Workspace rules\n\nKeep notes clear.\n');
 
