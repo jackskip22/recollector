@@ -48,6 +48,14 @@ describe('recollector standalone CLI', () => {
     assert.doesNotMatch(miss, /KNOWN/);
   });
 
+  it('item answers with the person words on that item', () => {
+    runCmd(root, ['init']);
+    runCmd(root, ['word', 'the importer must never drop a file, ship it tonight']);
+    const out = runCmd(root, ['item', 'open', 'Speed up the importer']).stdout;
+    assert.match(out, /SAID/);
+    assert.match(out, /never drop a file/);
+  });
+
   it('word looks up every name the records already use, with no keyword list', () => {
     runCmd(root, ['init']);
     writeFileSync(join(root, 'HANDOFF.md'), '# Handoff\n\n- Workers run on Quartz through the Quartz CLI, model quartz-high. Quartz commits after each step.\n');

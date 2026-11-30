@@ -9,6 +9,22 @@ npx recollector init     # once per project, Node 22 or later
 npx recollector now      # at every start and after every context reset
 ```
 
+## The turn
+
+The tool speaks at the three moments an agent could act without looking.
+
+1. **You start.** `now` prints the clock, the hand-off, the person's standing principles and what to act on.
+2. **The person speaks.** `word "<their exact words>"` keeps them and answers with what the records already hold on them: the
+   procedure, the hand-off line, the newest work and their earlier words. Act from that answer, never from memory. Then
+   `intent` or `item` citing the word, the same turn.
+3. **You change work.** `item open|update|done|decline` writes the change and answers with the person's words on that item.
+   Parking it without their word says so.
+
+Two lookups cover what the tool cannot see. `brief <task>` before a task prints its procedure first. `ask <question>` before
+asking the person prints the nearest things they already said.
+
+When something goes wrong, fix the procedure it came from. When an agent stops, `move <it> <another>` hands over all it held.
+
 ## Why
 
 Agents lose things between sessions: what the person said, who holds what, what a report found, how a task is done. Recollector
@@ -19,22 +35,13 @@ keeps four kinds of record and does the noticing:
 - **Work.** Every open thing has a holder and a clock.
 - **Procedures.** How to do a recurring task. A lesson becomes a step.
 
-`now` prints the hand-off, then at most 12 lines to act on, each ending with the command that clears it:
+`now` prints the clock, the hand-off and the standing principles, then at most 12 lines to act on, each ending with the command that clears it:
 
 - the person's words that no record cites yet
 - holders silent past their cadence, and how many items they hold
 - mail and reports that arrived and nobody has acted on, including reports with unticked findings
 - work past its due time
 - parked work the person never asked to park
-
-## The loop
-
-1. `now` at start and after every reset.
-2. `brief <task>` before a task. It prints the matching procedure first.
-3. `ask <topic>` before asking the person anything. It prints what they already said.
-4. When the person says something: `word "<their words>"`. It looks up every name in their words across the records and prints how each was done before (its procedure, the hand-off line, the newest work). Act from that, never from memory. Then `intent` or `item` citing it, the same turn.
-5. When something goes wrong: fix the procedure it came from.
-6. When an agent stops: `move <it> <another>` hands over all it held.
 
 ## Commands
 

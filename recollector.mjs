@@ -1678,7 +1678,7 @@ export function looseEnds(root, cfg, now, items, words, preloaded = null) {
   const procedureItems = preloaded?.procedureItems || loadProcedures(root, cfg).items;
   const workById = new Map(items.map(w => [w.id, w]));
   const lastDay = words.length ? words[0].date : '';
-  const compactLastDay = lastDay.replaceAll('-', '');
+  const wordDays = [...new Set(words.flatMap(w => [w.date, w.date.replaceAll('-', '')]))];
   const allRecordTexts = [];
   const cited = new Set();
   const needTextScan = Boolean(lastDay || configuredMailboxes(cfg).length || (cfg.inputs && cfg.inputs.length));
@@ -1686,7 +1686,7 @@ export function looseEnds(root, cfg, now, items, words, preloaded = null) {
     const collectRecord = (record, kind) => {
       const fullText = record.rawText || `${Object.values(record.meta || {}).join('\n')}\n${record.body || ''}`;
       allRecordTexts.push({record, kind, fullText});
-      if (lastDay && (fullText.includes(compactLastDay) || fullText.includes(lastDay))) {
+      if (wordDays.some(day => fullText.includes(day))) {
         for (const c of extractCitedWordIds(fullText)) cited.add(c);
       }
     };
@@ -1697,7 +1697,7 @@ export function looseEnds(root, cfg, now, items, words, preloaded = null) {
 
   const uncited = words
     .map((w, idx) => ({w, idx}))
-    .filter(({w}) => w.date === lastDay && !cited.has(w.cite))
+    .filter(({w}) => !cited.has(w.cite))
     .map(({w, idx}) => {
       const ts = parseTimestamp(w.time || w.date, now.offsetMs, cfg.timezone);
       return {
@@ -1860,7 +1860,7 @@ function cmdAsk(root, cfg, flags, rest) {
   const words = allEntries.filter(w => hit(`${w.quote}\n${w.context}`)).sort((a, b) => `${b.date} ${b.time}`.localeCompare(`${a.date} ${a.time}`));
   const limit = Number(flags.limit) || 12;
   console.log(`THE USER'S WORDS holding "${terms.join(' ')}" (${words.length}):`);
-  if (!words.length) console.log('  (none: the user has not said it, so asking is fine)');
+  if (!words.length && !printSaid(root, cfg, rest.join(' '))) console.log('  (none: the user has not said it, so asking is fine)');
   for (const w of words.slice(0, limit)) console.log(`- ${w.cite} ${w.time || w.date}: "${clip(w.quote.replace(/\s+/g, ' '), 220)}"`);
   const dir = join(root, cfg.recordsDir, 'intent');
   const intents = [];
@@ -1919,10 +1919,7 @@ async function cmdNow(root, cfg, flags) {
     for (const line of lines.slice(0, 150)) console.log(`  ${line}`);
     if (lines.length > 150) console.log(`  ... (${lines.length - 150} more lines in ${cfg.handoff})`);
   }
-  if (principles.length) {
-    if (full) printList('PRINCIPLES', principles, principles.length, p => `- ${p.id}: ${p.title}`);
-    else console.log(`PRINCIPLES (${principles.length}): ${principles.slice(0, 2).map(p => `${p.id}: ${clip(p.title, 44)}`).join(' | ')}${principles.length > 2 ? ` (+${principles.length - 2})` : ''} — recollector now --full`);
-  }
+  if (principles.length) printList('PRINCIPLES', principles, 12, p => `- ${p.id}: ${p.title}`);
 
   if (full) {
     printList('WAITING ON THE OWNER', waiting, waiting.length, w => `- ${w.id}: ${task(w)}`);
@@ -2123,6 +2120,7 @@ function cmdWord(root, cfg, flags, pos) {
   writeFileAtomic(file, existing.replace(/\n*$/, '\n') + blockLines.join('\n'));
   console.log(`recorded ${cite} in ${cfg.recordsDir}/words/${now.dateStr}.md (${now.stamp})`);
   printKnown(root, cfg, text);
+  printSaid(root, cfg, text, {skip: [cite]});
 }
 
 // The names in what the user just said (a tool, a person, a lane, a product) are looked up across every record before the
@@ -2195,6 +2193,44 @@ export function procedureMatches(root, cfg, text) {
     if (hits.length) found.push({p, hits});
   }
   return found.sort((a, b) => b.hits.length - a.hits.length);
+}
+
+// One recall for every command that writes or asks. A record's cited words print whole. Then the person's other words and
+// the live intent that share its rarest terms. Each shared term counts 1 over the number of records that hold it, so common
+// words fall away in any language without a word list.
+export function saidAbout(root, cfg, text, {cites = [], skip = [], limit = 3} = {}) {
+  const {allEntries, byCite} = loadWords(root, cfg);
+  const cited = cites.map(cite => byCite.get(cite)).filter(Boolean);
+  const hidden = new Set([...cites, ...skip]);
+  const docs = [];
+  for (const w of allEntries) {
+    if (!hidden.has(w.cite)) docs.push({kind: 'words', id: w.cite, at: w.time || w.date, show: w.quote, text: searchText(`${w.quote}\n${w.context}`)});
+  }
+  for (const d of loadIntent(root, cfg).items) {
+    if (isLiveIntent(d) && !hidden.has(d.id)) docs.push({kind: 'intent', id: d.id, at: d.since || d.updated, show: d.title, text: searchText(`${d.title}\n${d.body}`)});
+  }
+  const scores = new Map();
+  for (const match of searchTerms(searchText(text))) {
+    const hits = docs.filter(doc => match(doc.text));
+    for (const doc of hits) scores.set(doc, (scores.get(doc) || 0) + 1 / hits.length);
+  }
+  const related = [...scores]
+    .filter(([, score]) => score >= 0.25)
+    .sort((a, b) => b[1] - a[1] || String(b[0].at).localeCompare(String(a[0].at)))
+    .slice(0, limit)
+    .map(([doc]) => doc);
+  return {cited, related};
+}
+
+function printSaid(root, cfg, text, opts) {
+  const {cited, related} = saidAbout(root, cfg, text, opts);
+  if (!cited.length && !related.length) return false;
+  console.log("SAID (the person's own words on this. Act and ask from these, never from memory):");
+  for (const w of cited) console.log(`- cited ${w.cite} ${w.time || w.date}: "${clip(w.quote, 220)}"`);
+  for (const doc of related) {
+    console.log(doc.kind === 'words' ? `- ${doc.id} ${doc.at}: "${clip(doc.show, 220)}"` : `- intent ${doc.id}: ${clip(doc.show, 220)}`);
+  }
+  return true;
 }
 
 
@@ -2393,6 +2429,7 @@ function cmdItem(root, cfg, flags, pos) {
     bodyParts.push('## Log', '', `- ${now.stamp}: ${note}`);
     writeFileAtomic(filePath, serializeFrontMatter(meta, bodyParts.join('\n'), WORK_KEY_ORDER));
     console.log(`opened work item ${slug} (${status}, holder: ${holder || 'none'}, ${now.stamp})`);
+    printSaid(root, cfg, `${title}\n${optionText(flags.next)}\n${optionText(flags.note)}`, {cites: wordCites});
     return;
   }
 
@@ -2470,6 +2507,11 @@ function cmdItem(root, cfg, flags, pos) {
   body = /^## Log\b/m.test(body) ? `${body}\n${logLine}` : `${body}\n\n## Log\n\n${logLine}`;
   writeFileAtomic(entry.absPath, serializeFrontMatter(entry.meta, body, WORK_KEY_ORDER));
   console.log(`updated work item ${id} (${newStatus}, holder: ${newHolder || 'none'}, ${now.stamp})`);
+  const cites = parseList(entry.meta.words);
+  printSaid(root, cfg, [entry.meta.title, entry.meta.next, note, outcome].join('\n'), {cites});
+  if (newStatus !== prevStatus && ['parked', 'idea'].includes(newStatus) && !cites.length && !extractCitedWordIds(note).size) {
+    console.log(`No word of the person's is cited for moving ${id} to ${newStatus}. Only their words defer work: recollector item update ${id} --words <cite>`);
+  }
 }
 
 // ── Command: procedure ───────────────────────────────────────────────────────
