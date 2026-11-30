@@ -1,8 +1,8 @@
 # Recollector
 
-Records for AI agents that work for a person. Plain Markdown in Git. One command tells any agent, any model, what to do next.
+Shared memory for AI agents, in plain Markdown in Git. One command tells any agent, any model, what to do next.
 
-The person never reads the records. The agents keep them.
+The person they work for never reads the records. The agents keep them.
 
 ```sh
 npx recollector init     # once per project, Node 22 or later

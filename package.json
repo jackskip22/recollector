@@ -1,7 +1,7 @@
 {
   "name": "recollector",
-  "version": "0.3.0-alpha.1",
-  "description": "Records for AI agents that work for a person: the person's words, who holds what, how tasks are done. Plain Markdown in Git.",
+  "version": "0.3.0-alpha.2",
+  "description": "Shared memory for AI agents, in plain Markdown in Git: the person's words, who holds what, how tasks are done.",
   "keywords": [
     "agents",
     "ai-agents",
