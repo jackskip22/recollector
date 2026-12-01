@@ -660,6 +660,7 @@ function cmdDecide(root, cfg, flags, pos) {
   }
   console.log(`decided ${id}${old.length ? ` (supersedes ${old.join(', ')})` : ''} (${now.stamp})`);
   // A reminder, never a hold: the agent puts the decision into the procedure for the work that could break it.
+  markLesson(root, {cite: cites[0] || id, decision: id});
   console.log(`PROCEDURE: put this decision into the procedure for the work that could break it, this turn (recollector procedure update <id> --body ...).`);
   if (meta.title.length > 140) console.warn('Warning: say the decision in under 140 characters. The quotes carry the rest.');
   printDecided(root, cfg, meta.title, {limit: 5, skip: [id, ...old], head: `NEAR (still live. If ${id} replaces one: recollector decide --name ${id} --supersedes <id>)`});
@@ -831,7 +832,7 @@ export function extractLatestDateFromText(text, fallbackYear = new Date().getUTC
 const TIME_FLAGS = new Set(['time', 'date', 'updated', 'timestamp', 'at']);
 const WORD_FLAGS = new Set(['tags', 'context', 'source', 'note', 'standing', 'supersedes', 'help', 'root', ...TIME_FLAGS]);
 const BRIEF_FLAGS = new Set(['all', 'limit', 'full', 'help', 'root']);
-const BOOL_FLAGS = new Set(['all', 'full', 'strict', 'check', 'update', 'help', 'mail', 'config', 'evidence', 'standing', 'stop', 'pin', 'fetch', 'claude-code', 'starter']);
+const BOOL_FLAGS = new Set(['all', 'full', 'strict', 'check', 'update', 'help', 'mail', 'config', 'evidence', 'standing', 'stop', 'pin', 'fetch', 'claude-code', 'starter', 'no-lesson']);
 
 function parseCli(argv) {
   const flags = Object.create(null);
@@ -1922,6 +1923,8 @@ async function cmdNow(root, cfg, flags) {
     console.log("GOAL (the person's, in force: work toward it every turn and report against it in every message):");
     for (const g of goals) console.log(`  ${g.title} [${g.id}, ${g.words.join(', ')}]`);
   }
+  { const owed = lessonOwed(root, cfg); if (owed) console.log(owedLine(owed)); }
+  { const tally = beforeTally(root); if (tally.passed + tally.stopped + tally.waved) console.log(`BEFORE (24h): ${tally.passed} passed, ${tally.stopped} stopped, ${tally.waved} waved through with --ok${tally.by.size ? `. Stops by procedure: ${[...tally.by].sort((a, b) => b[1] - a[1]).map(([id, n]) => `${id} ${n}`).join(', ')}` : ''}`); }
   // The state, computed from the sources each time (config `state`: a command, run from the records root), so it cannot go
   // stale the way hand-written facts do.
   if (cfg.state && !flags.nostate) {
@@ -2139,6 +2142,9 @@ function cmdMove(root, cfg, flags, pos) {
     moved.push(w.id);
   }
   console.log(`moved ${moved.length} open item(s) from ${from} to ${to} (${now.stamp})${moved.length ? ': ' + moved.join(', ') : ''}`);
+  const named = new RegExp(`(^|[^\\p{L}\\p{N}])${from.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')}([^\\p{L}\\p{N}]|$)`, 'iu');
+  const stale = loadProcedures(root, cfg).items.flatMap(p => p.body.split('\n').filter(l => named.test(l)).map(l => `  [${p.id}] ${clip(l, 200)}`));
+  if (stale.length) console.log(`PROCEDURES still naming ${from} (fix each this turn: recollector procedure update <id> --body -):\n${stale.join('\n')}`);
 }
 
 // ── Command: word ────────────────────────────────────────────────────────────
@@ -2228,6 +2234,7 @@ function cmdNote(root, cfg, flags, pos) {
   }
   writeFileAtomic(file, lines.join('\n'));
   const count = standingWords(root, cfg).length;
+  if (flags['no-lesson']) clearLesson(root);
   console.log(`noted ${cite} (${count} standing)`);
   if (note.length > 90) console.warn('Warning: now clips a note over 90 characters. Say it in fewer words.');
   if (count > 20) console.warn(`Warning: ${count} standing words and now prints 20. Retire one: recollector note <cite> --standing=false`);
@@ -3338,6 +3345,32 @@ function isStamped(root, text, hours = 24) {
   const since = Date.now() - hours * 3600e3;
   return readFileSync(file, 'utf8').split('\n').some(row => { const [h, t] = row.split('\t'); return h === hash && Date.parse(t) >= since; });
 }
+// An owed lesson, shown as one line in now and before until a procedure changes. It never holds a turn.
+function lessonFile(root) { return beforeStampFile(root).replace(/recollector-before\.tsv$/, 'recollector-lesson.json'); }
+function markLesson(root, lesson) { try { writeFileSync(lessonFile(root), JSON.stringify({...lesson, at: Date.now()})); } catch {} }
+function clearLesson(root) { try { unlinkSync(lessonFile(root)); } catch {} }
+function lessonOwed(root, cfg) {
+  let lesson;
+  try { lesson = JSON.parse(readFileSync(lessonFile(root), 'utf8')); } catch { return null; }
+  const changed = loadProcedures(root, cfg).items.some(p => { try { return statSync(p.absPath || join(root, p.file)).mtimeMs > lesson.at; } catch { return false; } });
+  if (changed) { clearLesson(root); return null; }
+  return lesson;
+}
+const owedLine = l => `LESSON OWED (${l.decision ? `decision ${l.decision}` : `correction ${l.cite}`}): no procedure carries it yet. recollector procedure update <id> --body -, or recollector note ${l.cite} "<why none can>" --no-lesson`;
+// Every stop is counted, so the lead can see each day whether the check helps or only gets in the way.
+const logStop = (root, rules) => { try { appendFileSync(beforeStampFile(root), `stop\t${new Date().toISOString()}\t${[...new Set(rules.map(h => h.p.id))].join(',')}\n`); } catch {} };
+export function beforeTally(root, hours = 24) {
+  const file = beforeStampFile(root), since = Date.now() - hours * 3600e3;
+  const t = {passed: 0, stopped: 0, waved: 0, by: new Map()};
+  for (const row of existsSync(file) ? readFileSync(file, 'utf8').split('\n') : []) {
+    const [h, at, note = ''] = row.split('\t');
+    if (!h || !(Date.parse(at) >= since)) continue;
+    if (h === 'stop') { t.stopped++; for (const id of note.split(',').filter(Boolean)) t.by.set(id, (t.by.get(id) || 0) + 1); }
+    else if (note.startsWith('ok:')) t.waved++;
+    else if (note !== 'stop hook shown') t.passed++;
+  }
+  return t;
+}
 function stampDraft(root, text, note = '') {
   appendFileSync(beforeStampFile(root), `${draftHash(text)}\t${new Date().toISOString()}\t${String(note).replace(/\s+/g, ' ')}\n`);
 }
@@ -3413,14 +3446,18 @@ export function beforeReport(root, cfg, text) {
   // item is a broken rule: work the person ordered for later was launched and sent to a paid review early. The item's own
   // title words name it, its next says what it waits for.
   const ACTION_RE = /\b(?:launch|start|begin|kick\s+off|send|sent|packet|review|fold|build|run|spend|work\s+on|resume|continue)\w*/i;
+  const wordRe = t => new RegExp(`(^|[^\\p{L}\\p{N}])${t.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')}([^\\p{L}\\p{N}]|$)`, 'iu');
   for (const w of loadWork(root, cfg).items.filter(w => w.status === 'parked' && isLiveWork(w, cfg))) {
+    const names = (w.tags || []).filter(t => t && t !== 'promise');
     const keys = [...stems(w.title)].filter(k => k.length >= 4);
-    if (keys.length < 2) continue;
+    if (!names.length && keys.length < 2) continue;
     for (const c of sentences) {
-      const raw = String(c.sent || '');
-      if (!ACTION_RE.test(raw) || CLAUSE_NEG_RE.test(raw.split(ACTION_RE)[0] || '')) continue;
-      const have = stems(raw), named = keys.filter(k => have.has(k));
-      if (named.length >= Math.min(2, keys.length)) {
+      const raw = String(c.sent || ''), verb = ACTION_RE.exec(raw);
+      if (!verb || CLAUSE_NEG_RE.test(raw.slice(0, verb.index))) continue;
+      const after = raw.slice(verb.index), have = stems(after);
+      const byName = names.filter(t => wordRe(t).test(after)), byStem = keys.filter(k => have.has(k));
+      const named = byName.length ? byName : byStem;
+      if (byName.length || byStem.length >= Math.min(2, keys.length)) {
         hits.push({p: {id: `parked:${w.id}`, file: w.file || ''}, line: `PARKED: ${w.title} waits: ${w.next || 'for what the person put before it'}.`, distinct: named, rule: false, score: 10});
         break;
       }
@@ -3474,7 +3511,9 @@ function cmdBefore(root, cfg, flags, rest) {
   if (!text.trim()) fail('usage: recollector before <draft file...|-|text> [--ok "<why it obeys the rules it prints>"]');
   const {out, rules} = beforeReport(root, cfg, text);
   console.log(out.join('\n'));
+  { const owed = lessonOwed(root, cfg); if (owed) console.log(owedLine(owed)); }
   if (rules.length && flags.ok === undefined) {
+    logStop(root, rules);
     console.log(`STOP: the draft breaks ${rules.length} RULE line(s) above (never, only, nothing). Change the draft to obey each one. If it already obeys them, rerun with --ok "<why>".`);
     process.exitCode = 3;
     return;
@@ -3586,7 +3625,7 @@ async function cmdHook(root, cfg, sub) {
     const text = String(input.prompt ?? '').trim();
     const skipped = [].concat(cfg.raw.hookSkip || []).some(pattern => new RegExp(pattern, 'i').test(text));
     if (!text || text.startsWith('/') || skipped) return;
-    const cite = withRecordsLock(root, () => cmdWord(root, cfg, {source: 'prompt'}, [text], true));
+    const cite = withRecordsLock(root, () => cmdWord(root, cfg, {source: 'prompt', ...(isCorrection(text) ? {tags: 'correction'} : {})}, [text], true));
     printDecided(root, cfg, text, {limit: 5});
     // What the person is owed, at the moment the lead answers them ("I was told I would be sent a new one and it wasn't done").
     const nowZ = nowInZone(cfg);
@@ -3602,6 +3641,7 @@ async function cmdHook(root, cfg, sub) {
       console.log(`HOW WE DO IT (${p.file}: follow every step before you act on this message):\n  ${p.body.trim().split('\n').map(l => clip(l, 320)).join('\n  ')}`);
     }
     if (isCorrection(text)) {
+      markLesson(root, {cite});
       console.log(`CORRECTION: this message corrects you. First find the procedure the mistake belongs to (\`recollector brief <topic>\`) and add or fix the line that would have prevented it, with today's date and what happened (\`recollector procedure update <id> --body ...\`, or a new procedure with --title, --body and --when). Then fix the thing itself that way.`);
     }
     // The person's order, every turn, as information: the goal, and what waits for it. The agent keeps to it by reading it,
@@ -3678,6 +3718,7 @@ function hookSend(root, cfg, input) {
   const draft = unchecked.join('\n\n');
   const {out, rules} = beforeReport(root, cfg, draft);
   if (!rules.length) { stampDraft(root, draft, 'hook send: no rule broken'); return; }
+  logStop(root, rules);
   const reason = `Not sent: it breaks RULE lines in the procedures. Change it to obey them, or if it already does, run recollector before <the text or file> --ok "<why>" and send again.\n${out.join('\n')}`;
   console.log(JSON.stringify({hookSpecificOutput: {hookEventName: 'PreToolUse', permissionDecision: 'deny', permissionDecisionReason: reason}}));
 }

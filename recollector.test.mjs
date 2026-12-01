@@ -1663,6 +1663,22 @@ describe('recollector draft checks and optional hooks', () => {
     assert.match(out, /PASS/);
   });
 
+  it('an owed lesson shows in now and before until a procedure changes, and the stop tally counts stops', () => {
+    check(['procedure', '--title', 'Worker restart', '--when', 'relaunch, dormant workers', '--body', 'Never ask the person to relaunch dormant workers.']);
+    check(['hook', 'prompt'], 0, JSON.stringify({prompt: 'why did you ask me to relaunch them again, that is wrong'}));
+    assert.match(check(['before', 'The summary is ready.']), /LESSON OWED \(correction/);
+    assert.match(check(['now']), /LESSON OWED/);
+    check(['before', 'Please relaunch dormant workers.'], 3);
+    assert.match(check(['now']), /BEFORE \(24h\): \d+ passed, 1 stopped/);
+    check(['procedure', 'update', 'worker-restart', '--body', 'Never ask the person to relaunch dormant workers. Move their work instead.']);
+    assert.doesNotMatch(check(['now']), /LESSON OWED/);
+  });
+
+  it('move names the procedure lines that still name the old holder', () => {
+    check(['procedure', '--title', 'Signing', '--when', 'sign', '--body', 'AL3 signs the bundle on its machine.']);
+    assert.match(check(['move', 'AL3', 'Barry']), /PROCEDURES still naming AL3/);
+  });
+
   it('hook prompt treats a pasted return as a report, not a correction', () => {
     const out = check(['hook', 'prompt'], 0, JSON.stringify({prompt: '@"/uploads/X-return.zip" the final step failed before the zip was written'}));
     assert.doesNotMatch(out, /CORRECTION/);
