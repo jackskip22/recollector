@@ -24,8 +24,8 @@ The send hook's matcher names Claude Code's sending tools (`SendUserFile`, a rem
 
 The prompt, send and stop commands read the harness event as JSON from stdin. Empty prompts and slash commands are skipped. A send that
 matches a rule returns a JSON denial, even if the draft obeys the rule. Run `before <file> --ok "<why it obeys>"` after
-reading the rule to stamp a compliant draft. A match to an ordinary procedure line is shown once, then the same text is
-allowed through. The hook communicates a denial in JSON while exiting 0.
+reading the rule to stamp a compliant draft. A send that breaks no rule goes through at once, silently: the hook never
+stops an obeying send only to show procedure lines. The hook communicates a denial in JSON while exiting 0.
 
 The stop hook reads `transcript_path` from the event. A `before` tool call counts only after the latest user message, while
 tool results keep the current turn open. A reply that asks nothing, or matches no rule, is silent. It also stays silent

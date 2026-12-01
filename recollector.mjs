@@ -3587,8 +3587,8 @@ async function cmdHook(root, cfg, sub) {
 
 // hook send: a harness calls this before a tool sends something out (Claude Code: PreToolUse on its file, message and
 // session tools). Text already passed by `before` goes through. Otherwise the same report runs on what is being sent: a
-// RULE it breaks refuses the send until the draft obeys or `before --ok` records why it does; procedure lines without a
-// rule are shown once, and the same send then goes through.
+// RULE it breaks refuses the send until the draft obeys or `before --ok` records why it does. A send that breaks no rule
+// goes through at once: a hook never stops an obeying send only to show lines.
 function sendPieces(input) {
   const ti = input.tool_input || {};
   const base = input.cwd || process.cwd();
@@ -3615,12 +3615,9 @@ function hookSend(root, cfg, input) {
   const unchecked = pieces.filter(p => !isStamped(root, p));
   if (!unchecked.length) return;
   const draft = unchecked.join('\n\n');
-  const {out, rules, hits} = beforeReport(root, cfg, draft);
-  if (!hits.length && !rules.length) { stampDraft(root, draft, 'hook send: nothing touched'); return; }
-  if (!rules.length) stampDraft(root, draft, 'hook send: shown once');
-  const reason = rules.length
-    ? `Not sent: it breaks RULE lines in the procedures. Change it to obey them, or if it already does, run recollector before <the text or file> --ok "<why>" and send again.\n${out.join('\n')}`
-    : `Read how we do this before it goes out (recollector before). If it agrees with these lines, send the same thing again; if not, change it.\n${out.join('\n')}`;
+  const {out, rules} = beforeReport(root, cfg, draft);
+  if (!rules.length) { stampDraft(root, draft, 'hook send: no rule broken'); return; }
+  const reason = `Not sent: it breaks RULE lines in the procedures. Change it to obey them, or if it already does, run recollector before <the text or file> --ok "<why>" and send again.\n${out.join('\n')}`;
   console.log(JSON.stringify({hookSpecificOutput: {hookEventName: 'PreToolUse', permissionDecision: 'deny', permissionDecisionReason: reason}}));
 }
 

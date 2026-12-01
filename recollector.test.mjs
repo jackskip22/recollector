@@ -1636,6 +1636,11 @@ describe('recollector draft checks and optional hooks', () => {
     denied(send({message: draft}));
   });
 
+  it('hook send lets an unchecked send through at once when it only touches procedure lines and breaks no rule', () => {
+    check(['procedure', '--title', 'Packets', '--when', 'packet, zip', '--body', 'Never trim a packet for size: send it as two zips.']);
+    assert.equal(send({caption: 'Two packets, two zips each: unzip both into one folder.'}), '');
+  });
+
   it('hook send passes a stamped message unchanged and checks an edited message again', () => {
     rule();
     const draft = 'I will relaunch dormant workers myself.';
