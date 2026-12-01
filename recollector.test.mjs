@@ -1636,6 +1636,31 @@ describe('recollector draft checks and optional hooks', () => {
     denied(send({message: draft}));
   });
 
+  it('before stops an instruction to the reader that a never-ask rule forbids, item by item from a comma list', () => {
+    check(['procedure', '--title', 'Phone tests', '--when', 'phone test, results', '--body', 'Never ask him to copy results, paste results or send results.']);
+    assert.match(check(['before', 'When it finishes, tap Copy results and paste the text here.'], 3), /STOP/);
+    assert.match(check(['before', 'The page saves your results by itself.']), /PASS/);
+  });
+
+  it('hook prompt prints the procedure a message touches and marks a correction until a procedure changes', () => {
+    check(['procedure', '--title', 'Phone tests', '--when', 'phone test, phone page', '--body', 'Run only the cells the question needs.']);
+    const out = check(['hook', 'prompt'], 0, JSON.stringify({prompt: 'why is the phone test so long, you made it tie up my phone'}));
+    assert.match(out, /HOW WE DO IT \(records\/procedures\/phone-tests\.md/);
+    assert.match(out, /CORRECTION/);
+    const held = JSON.parse(stop([user('why is the phone test so long'), assistant('Fixed.')]));
+    assert.equal(held.decision, 'block');
+    assert.match(held.reason, /no procedure changed/);
+    assert.equal(stop([user('why is the phone test so long'), assistant('Fixed.')]), '');
+    check(['hook', 'prompt'], 0, JSON.stringify({prompt: 'that is wrong again'}));
+    check(['procedure', 'update', 'phone-tests', '--body', 'Run only the cells the question needs. Never send cells it does not need.']);
+    assert.equal(stop([user('that is wrong again'), assistant('Fixed and recorded.')]), '');
+  });
+
+  it('hook prompt treats a pasted return as a report, not a correction', () => {
+    const out = check(['hook', 'prompt'], 0, JSON.stringify({prompt: '@"/uploads/X-return.zip" the final step failed before the zip was written'}));
+    assert.doesNotMatch(out, /CORRECTION/);
+  });
+
   it('hook send lets an unchecked send through at once when it only touches procedure lines and breaks no rule', () => {
     check(['procedure', '--title', 'Packets', '--when', 'packet, zip', '--body', 'Never trim a packet for size: send it as two zips.']);
     assert.equal(send({caption: 'Two packets, two zips each: unzip both into one folder.'}), '');
