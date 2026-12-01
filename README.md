@@ -40,7 +40,7 @@ keeps four kinds of record and does the noticing:
 - **Words.** The person's exact words, timestamped. Only these count as their approval.
 - **Decisions.** What their words decide, citing them.
 - **Work.** Every open thing has a holder and a clock.
-- **Procedures.** How to do a recurring task. A correction or mistake becomes a step that turn, and every message brings up the procedures it touches.
+- **Procedures.** How to do a recurring task. A correction or mistake becomes a step that turn. Every message brings up the procedures it touches and the person's order, as information: the tool adds no blockers.
 
 `now` prints the clock, any pinned goal, the work queue, the hand-off and settled decisions. The queue lists untriaged
 items and P0/P1 work, and counts P2 work. Items become stale after 2 hours at P0, 8 hours at P1 and 72 hours at P2.

@@ -1636,40 +1636,31 @@ describe('recollector draft checks and optional hooks', () => {
     denied(send({message: draft}));
   });
 
-  it('before stops an instruction to the reader that a never-ask rule forbids, item by item from a comma list', () => {
+  it('before reads a comma list in a never-ask rule as separate items', () => {
     check(['procedure', '--title', 'Phone tests', '--when', 'phone test, results', '--body', 'Never ask him to copy results, paste results or send results.']);
-    assert.match(check(['before', 'When it finishes, tap Copy results and paste the text here.'], 3), /STOP/);
+    assert.match(check(['before', 'Please copy the results and paste them here.'], 3), /STOP/);
     assert.match(check(['before', 'The page saves your results by itself.']), /PASS/);
   });
 
-  it('hook prompt prints the procedure a message touches and marks a correction until a procedure changes', () => {
+  it('hook prompt prints the procedure a message touches and a correction reminder, and the stop hook never holds for it', () => {
     check(['procedure', '--title', 'Phone tests', '--when', 'phone test, phone page', '--body', 'Run only the cells the question needs.']);
     const out = check(['hook', 'prompt'], 0, JSON.stringify({prompt: 'why is the phone test so long, you made it tie up my phone'}));
     assert.match(out, /HOW WE DO IT \(records\/procedures\/phone-tests\.md/);
     assert.match(out, /CORRECTION/);
-    const held = JSON.parse(stop([user('why is the phone test so long'), assistant('Fixed.')]));
-    assert.equal(held.decision, 'block');
-    assert.match(held.reason, /no procedure changed/);
     assert.equal(stop([user('why is the phone test so long'), assistant('Fixed.')]), '');
-    check(['hook', 'prompt'], 0, JSON.stringify({prompt: 'that is wrong again'}));
-    check(['procedure', 'update', 'phone-tests', '--body', 'Run only the cells the question needs. Never send cells it does not need.']);
-    assert.equal(stop([user('that is wrong again'), assistant('Fixed and recorded.')]), '');
   });
 
-  it('a recorded decision holds the turn until a procedure carries it', () => {
+  it('a recorded decision prints a procedure reminder and never holds the turn', () => {
     const cite = check(['word', 'Every model call goes through the half-price batch.']).match(/\d{4}-\d{2}-\d{2}#w-[\w-]+/)[0];
     assert.match(check(['decide', 'Model calls go only through the half-price batch', '--words', cite]), /PROCEDURE: put this decision/);
-    const held = JSON.parse(stop([user('use the batch'), assistant('Done.')]));
-    assert.match(held.reason, /no procedure carries it/);
-    check(['decide', 'Model calls go only through the half-price batch', '--words', cite]);
-    check(['procedure', '--title', 'Model calls', '--when', 'model call, batch', '--body', 'Send model calls only through the half-price batch.']);
     assert.equal(stop([user('use the batch'), assistant('Done.')]), '');
   });
 
-  it('before stops a draft that launches parked work', () => {
+  it('before names parked work beside a draft that touches it, without refusing it', () => {
     check(['item', 'open', 'Sync release with folder and Git', '--status', 'parked']);
-    assert.match(check(['before', 'Launch the Sync release work now with folder and Git.'], 3), /is parked/);
-    assert.match(check(['before', 'The release notes are ready.']), /PASS/);
+    const out = check(['before', 'Launch the Sync release work now with folder and Git.']);
+    assert.match(out, /PARKED: Sync release with folder and Git waits/);
+    assert.match(out, /PASS/);
   });
 
   it('hook prompt treats a pasted return as a report, not a correction', () => {
