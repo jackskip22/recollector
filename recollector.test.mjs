@@ -1656,6 +1656,22 @@ describe('recollector draft checks and optional hooks', () => {
     assert.equal(stop([user('that is wrong again'), assistant('Fixed and recorded.')]), '');
   });
 
+  it('a recorded decision holds the turn until a procedure carries it', () => {
+    const cite = check(['word', 'Every model call goes through the half-price batch.']).match(/\d{4}-\d{2}-\d{2}#w-[\w-]+/)[0];
+    assert.match(check(['decide', 'Model calls go only through the half-price batch', '--words', cite]), /PROCEDURE: put this decision/);
+    const held = JSON.parse(stop([user('use the batch'), assistant('Done.')]));
+    assert.match(held.reason, /no procedure carries it/);
+    check(['decide', 'Model calls go only through the half-price batch', '--words', cite]);
+    check(['procedure', '--title', 'Model calls', '--when', 'model call, batch', '--body', 'Send model calls only through the half-price batch.']);
+    assert.equal(stop([user('use the batch'), assistant('Done.')]), '');
+  });
+
+  it('before stops a draft that launches parked work', () => {
+    check(['item', 'open', 'Sync release with folder and Git', '--status', 'parked']);
+    assert.match(check(['before', 'Launch the Sync release work now with folder and Git.'], 3), /is parked/);
+    assert.match(check(['before', 'The release notes are ready.']), /PASS/);
+  });
+
   it('hook prompt treats a pasted return as a report, not a correction', () => {
     const out = check(['hook', 'prompt'], 0, JSON.stringify({prompt: '@"/uploads/X-return.zip" the final step failed before the zip was written'}));
     assert.doesNotMatch(out, /CORRECTION/);

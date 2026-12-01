@@ -659,6 +659,12 @@ function cmdDecide(root, cfg, flags, pos) {
     writeFileAtomic(path, serializeFrontMatter({...gone.meta, status: 'superseded', superseded_by: id, updated: now.stamp}, gone.body, DECISION_KEY_ORDER));
   }
   console.log(`decided ${id}${old.length ? ` (supersedes ${old.join(', ')})` : ''} (${now.stamp})`);
+  // A decision only holds if the work that could break it carries it. The agent puts it into that procedure this turn,
+  // unasked, as a never or only line `before` enforces (a rule to send every model call through the half-price batch existed,
+  // no procedure said "only", and a run went out at full price). The stop hook holds the turn once until a procedure changed,
+  // or `note <cite> "..." --no-lesson` says no recurring work could break it.
+  writeFileSync(lessonFile(root), JSON.stringify({cite: cites[0] || id, decision: id, at: Date.now()}));
+  console.log(`PROCEDURE: put this decision into the procedure for the work that could break it, this turn, as a never or only line (recollector procedure update <id> --body ..., or a new procedure with --when). If no recurring work could break it: recollector note ${cites[0] || '<cite>'} "<why>" --no-lesson.`);
   if (meta.title.length > 140) console.warn('Warning: say the decision in under 140 characters. The quotes carry the rest.');
   printDecided(root, cfg, meta.title, {limit: 5, skip: [id, ...old], head: `NEAR (still live. If ${id} replaces one: recollector decide --name ${id} --supersedes <id>)`});
 }
@@ -948,6 +954,8 @@ function buildAgentsSection(withMail) {
     "- The user's messages are recorded as they arrive where the hooks are installed. Otherwise record their exact words yourself (`word`). Say in one line what a word decides (`note`), and open anything to do (`item`, with who does it and when it is done). Treat ideas and findings from anywhere, other agents and reports included, the same way: work, a note, or a recorded decision not to, with the reason.",
     "- When the user corrects you or something goes wrong, the lesson goes into the how-to it came from (`procedure`) that turn, before you fix the thing itself, so no agent repeats it. When the lesson forbids something, write it as a never or only line: `before` then holds every draft to it. Where the hooks are installed, `hook prompt` marks a correction and prints the procedures a message touches, and `hook stop` holds the turn once until a procedure changed or `note <cite> \"...\" --no-lesson` says why none could hold it.",
     "- A note, title or summary an agent writes is never the user's words. Quote them verbatim and never attribute to them a figure or rule they did not say.",
+    "- Every decision of the user's goes into the procedure for the work that could break it, the turn you record it, without being asked: `decide` says so and `hook stop` holds the turn until a procedure carries it.",
+    "- Keep to the user's order. Work they put after something else is an item with `--status parked` saying what it waits for, and `before` stops a draft that launches, sends, reviews or spends on it.",
     "- Before you stop, act on the loose ends `now` lists and update `HANDOFF.md` to how things stand.",
     "- Only the user's own recorded words count as their approval. Keep the records short and true, and close what is done.",
   ];
@@ -3410,6 +3418,23 @@ export function beforeReport(root, cfg, text) {
       }
     }
   }
+  // Parked work waits for what the person put before it: a draft that starts, launches, sends, reviews or spends on a parked
+  // item is a broken rule: work the person ordered for later was launched and sent to a paid review early. The item's own
+  // title words name it, its next says what it waits for.
+  const ACTION_RE = /\b(?:launch|start|begin|kick\s+off|send|sent|packet|review|fold|build|run|spend|work\s+on|resume|continue)\w*/i;
+  for (const w of loadWork(root, cfg).items.filter(w => w.status === 'parked' && isLiveWork(w, cfg))) {
+    const keys = [...stems(w.title)].filter(k => k.length >= 4);
+    if (keys.length < 2) continue;
+    for (const c of sentences) {
+      const raw = String(c.sent || '');
+      if (!ACTION_RE.test(raw) || CLAUSE_NEG_RE.test(raw.split(ACTION_RE)[0] || '')) continue;
+      const have = stems(raw), named = keys.filter(k => have.has(k));
+      if (named.length >= Math.min(2, keys.length)) {
+        hits.push({p: {id: `parked:${w.id}`, file: w.file || ''}, line: `${w.title} is parked: ${w.next || w.status_note || 'it waits for what the person put before it'}. Never launch, send, review or spend on it before then.`, distinct: named, rule: true, score: 10});
+        break;
+      }
+    }
+  }
   hits.sort((a, b) => Number(b.rule) - Number(a.rule) || b.score - a.score);
   const rules = hits.filter(h => h.rule);
   const out = [];
@@ -3606,6 +3631,7 @@ async function cmdHook(root, cfg, sub) {
     clearLesson(root); // it holds a turn once, never twice
     const changed = loadProcedures(root, cfg).items.some(p => { try { return statSync(join(root, p.file)).mtimeMs > lesson.at; } catch { return false; } });
     if (!changed) {
+      if (lesson.decision) { console.log(JSON.stringify({decision: 'block', reason: `You recorded the person's decision ${lesson.decision} this turn and no procedure carries it. Put it into the procedure for the work that could break it now, as a never or only line, so no agent breaks it unasked (recollector procedure update <id> --body ..., or a new procedure). If no recurring work could break it: recollector note ${lesson.cite} \"<why>\" --no-lesson. Then end the turn.`})); return; }
       console.log(JSON.stringify({decision: 'block', reason: `The person corrected you this turn (${lesson.cite}) and no procedure changed. Put the lesson in the procedure it belongs to now (recollector procedure update <id> --body ..., or a new procedure), so no agent repeats it. If the message holds no lesson a procedure could keep: recollector note ${lesson.cite} "<what it was>" --no-lesson. Then end the turn.`}));
       return;
     }
