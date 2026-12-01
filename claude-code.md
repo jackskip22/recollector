@@ -1,0 +1,43 @@
+# Recollector in Claude Code (optional add-on)
+
+Recollector works in any agent from `AGENTS.md` alone: `now` at every start, `brief` before a task, `before` on anything
+that leaves you. Claude Code can run those for you at the moments an agent forgets, with hooks. Nothing here is needed, and
+nothing here changes what the records say: the hooks only call the same commands.
+
+```sh
+npx recollector init --claude-code
+```
+
+adds four command hooks to the project's `.claude/settings.json`, preserving existing settings. When the records live in a
+different checkout from the session's project folder, put the same hooks in `~/.claude/settings.json` instead. Select that
+checkout in every command, quoting a path with spaces, for example `npx recollector --root "/path/to/records" hook start`.
+
+| Hook | Command | What it does |
+| --- | --- | --- |
+| SessionStart | `recollector hook start` | prints `now` and any procedure whose `when` contains `session start` |
+| UserPromptSubmit | `recollector hook prompt` | records the person's prompt, prints matching decisions and promised work, and suggests `decide` or `note` |
+| PreToolUse, on the tools that send | `recollector hook send` | lets stamped text through and runs the same report as `before` on unchecked file, message and prompt text |
+| Stop | `recollector hook stop` | stays silent after `before` in the current turn or for a stamped reply. Otherwise it flags an asking reply only when it matches a procedure rule |
+
+The send hook's matcher names Claude Code's sending tools (`SendUserFile`, a remote session's `send_message` and
+`create_session`). Add any other tool your harness uses to send something out.
+
+The prompt, send and stop commands read the harness event as JSON from stdin. Empty prompts and slash commands are skipped. A send that
+matches a rule returns a JSON denial, even if the draft obeys the rule. Run `before <file> --ok "<why it obeys>"` after
+reading the rule to stamp a compliant draft. A match to an ordinary procedure line is shown once, then the same text is
+allowed through. The hook communicates a denial in JSON while exiting 0.
+
+The stop hook reads `transcript_path` from the event. A `before` tool call counts only after the latest user message, while
+tool results keep the current turn open. A reply that asks nothing, or matches no rule, is silent. It also stays silent
+when `stop_hook_active` is set or no transcript is available. When it does flag a reply, it records that it has shown the
+warning so it does not repeat it for the same text. It does not verify whether a recorded `before` call succeeded.
+
+## Working as a lead
+
+- Write each reply, mail and packet as a file, run `recollector before <file>`, and send exactly what passed. The send hook
+  lets current stamps through in the same records checkout. Stamps last 24 hours and normalize whitespace. Changed
+  wording needs another check.
+- If a checked draft is stopped, check the records checkout, changed wording and stamp age with
+  `recollector before --stamped <file>`. Fix a hook that still rejects current stamped text. Never answer the hook with
+  another message.
+- Sessions you start and the messages you send them go through the send hook like files.

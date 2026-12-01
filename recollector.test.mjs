@@ -9,10 +9,14 @@ import {promisify} from 'node:util';
 import {parseFrontMatter, parseTimestamp} from './recollector.mjs';
 
 const RECOLLECTOR = resolve(dirname(fileURLToPath(import.meta.url)), 'recollector.mjs');
+const STARTER_NAMES = ['check-the-jobs.md', 'file-a-return.md', 'send-a-packet.md', 'start-of-a-session.md'];
+const TEST_ENV = {...process.env, GIT_ALLOW_PROTOCOL: 'file', GIT_TERMINAL_PROMPT: '0',
+  GIT_CONFIG_NOSYSTEM: '1', GIT_CONFIG_GLOBAL: process.platform === 'win32' ? 'NUL' : '/dev/null'};
+for (const key of ['GIT_DIR', 'GIT_WORK_TREE', 'GIT_INDEX_FILE']) delete TEST_ENV[key];
 
 function runCmd(root, args, expectFail = false, extraEnv = {}, input = '') {
   const result = spawnSync(process.execPath, [RECOLLECTOR, '--root', root, ...args], {
-    encoding: 'utf8', env: {...process.env, ...extraEnv}, input,
+    cwd: root, timeout: 5000, encoding: 'utf8', env: {...TEST_ENV, ...extraEnv}, input,
   });
   if (result.error) throw result.error;
   assert.equal(result.status !== 0, expectFail, `${args.join(' ')}\n${result.stdout}${result.stderr}`);
@@ -20,10 +24,10 @@ function runCmd(root, args, expectFail = false, extraEnv = {}, input = '') {
 }
 
 const runAsync = promisify(execFile);
-const agent = (root, args) => runAsync(process.execPath, [RECOLLECTOR, '--root', root, ...args]);
+const agent = (root, args) => runAsync(process.execPath, [RECOLLECTOR, '--root', root, ...args], {cwd: root, env: TEST_ENV, timeout: 10000});
 
 function git(cwd, args, opts = {}) {
-  return execFileSync('git', args, {cwd, encoding: 'utf8', stdio: ['pipe', 'pipe', 'pipe'], ...opts});
+  return execFileSync('git', args, {cwd, env: TEST_ENV, timeout: 5000, encoding: 'utf8', stdio: ['pipe', 'pipe', 'pipe'], ...opts});
 }
 
 describe('recollector standalone CLI', () => {
@@ -67,6 +71,86 @@ describe('recollector standalone CLI', () => {
     assert.match(out, /speed-up-the-importer/);
   });
 
+  it('starter procedures are optional, valid records and available to brief', () => {
+    runCmd(root, ['init']);
+    const dir = join(root, 'records', 'procedures');
+    assert.deepEqual(readdirSync(dir), [], 'plain init installs no starter procedures');
+
+    runCmd(root, ['init', '--starter']);
+    assert.deepEqual(readdirSync(dir).sort(), STARTER_NAMES);
+    for (const name of STARTER_NAMES) {
+      const {meta, body, error} = parseFrontMatter(readFileSync(join(dir, name), 'utf8'));
+      assert.equal(error, null, name);
+      assert.equal(meta.id, name.replace(/\.md$/, ''), name);
+      assert.ok(meta.title && meta.when, `${name} has a title and search terms`);
+      const steps = [...body.matchAll(/^(\d+)\. /gm)].map(match => Number(match[1]));
+      assert.ok(steps.length > 0, `${name} has usable steps`);
+      assert.deepEqual(steps, steps.map((_, i) => i + 1), `${name} has consecutive steps`);
+    }
+    assert.match(runCmd(root, ['brief', 'send a packet']).stdout, /\[PROCEDURE\] send-a-packet/);
+    assert.match(runCmd(root, ['brief', 'file a return']).stdout, /\[PROCEDURE\] file-a-return/);
+    assert.doesNotMatch(runCmd(root, ['check']).stdout, /WARN:/);
+    assert.ok(!existsSync(join(root, 'records', 'config.json')));
+    assert.ok(!existsSync(join(root, '.github')));
+    assert.ok(!existsSync(join(root, '.claude')));
+  });
+
+  it('starter init keeps existing and edited procedures while restoring missing starters', () => {
+    runCmd(root, ['init']);
+    const dir = join(root, 'records', 'procedures');
+    const existing = 'Local session instructions must survive byte for byte.\r\n';
+    writeFileSync(join(dir, 'start-of-a-session.md'), existing);
+    runCmd(root, ['init', '--starter']);
+    assert.equal(readFileSync(join(dir, 'start-of-a-session.md'), 'utf8'), existing);
+
+    const edited = readFileSync(join(dir, 'send-a-packet.md'), 'utf8') + '\nA team-specific addition.\n';
+    writeFileSync(join(dir, 'send-a-packet.md'), edited);
+    rmSync(join(dir, 'file-a-return.md'));
+    const other = readFileSync(join(dir, 'check-the-jobs.md'), 'utf8');
+    runCmd(root, ['init', '--starter']);
+    assert.deepEqual(readdirSync(dir).sort(), STARTER_NAMES);
+    assert.equal(readFileSync(join(dir, 'start-of-a-session.md'), 'utf8'), existing);
+    assert.equal(readFileSync(join(dir, 'send-a-packet.md'), 'utf8'), edited);
+    assert.equal(readFileSync(join(dir, 'check-the-jobs.md'), 'utf8'), other);
+  });
+
+  it('starter init reads templates beside the package from another working directory', () => {
+    const project = join(root, 'project');
+    const caller = join(root, 'caller');
+    mkdirSync(project);
+    mkdirSync(join(caller, 'starter'), {recursive: true});
+    writeFileSync(join(caller, 'starter', 'start-of-a-session.md'), 'Do not copy this unrelated file.\n');
+    const result = spawnSync(process.execPath, [RECOLLECTOR, '--root', project, 'init', '--starter'], {
+      cwd: caller, env: TEST_ENV, timeout: 5000, encoding: 'utf8',
+    });
+    assert.equal(result.status, 0, result.stdout + result.stderr);
+    assert.deepEqual(readdirSync(join(project, 'records', 'procedures')).sort(), STARTER_NAMES);
+    for (const name of STARTER_NAMES) {
+      assert.equal(readFileSync(join(project, 'records', 'procedures', name), 'utf8'),
+        readFileSync(join(dirname(RECOLLECTOR), 'starter', name), 'utf8'));
+    }
+    assert.ok(!existsSync(join(caller, 'records')));
+  });
+
+  it('starter init respects a configured records directory', () => {
+    mkdirSync(join(root, 'records'));
+    writeFileSync(join(root, 'records', 'config.json'), JSON.stringify({recordsDir: 'notes/records'}));
+    runCmd(root, ['init', '--starter']);
+    assert.deepEqual(readdirSync(join(root, 'notes', 'records', 'procedures')).sort(), STARTER_NAMES);
+    assert.ok(!existsSync(join(root, 'records', 'procedures')));
+  });
+
+  it('starter is a boolean flag, composes with other add-ons and appears in init help', () => {
+    for (const args of [['help', 'init'], ['init', '--help']]) {
+      assert.match(runCmd(root, args).stdout, /init [^\n]*\[--starter\]/);
+    }
+    runCmd(root, ['--starter', 'init', '--config', '--mail', '--claude-code']);
+    assert.deepEqual(readdirSync(join(root, 'records', 'procedures')).sort(), STARTER_NAMES);
+    assert.equal(JSON.parse(readFileSync(join(root, 'records', 'config.json'), 'utf8')).mail.enabled, true);
+    assert.ok(existsSync(join(root, '.github', 'workflows', 'recollector-mail-guard.yml')));
+    assert.ok(existsSync(join(root, '.claude', 'settings.json')));
+  });
+
   it('initializes a handoff and agent guide, with config and mail only on request', () => {
     writeFileSync(join(root, 'AGENTS.md'), '# Workspace rules\n\nKeep notes clear.\n');
 
@@ -77,6 +161,8 @@ describe('recollector standalone CLI', () => {
     const cfg = JSON.parse(readFileSync(join(root, 'records', 'config.json'), 'utf8'));
     assert.ok(typeof cfg.timezone === 'string' && cfg.timezone.length > 0);
     assert.equal(cfg.mail, undefined);
+    for (const dir of ['words', 'work', 'procedures']) assert.ok(existsSync(join(root, 'records', dir)));
+    assert.ok(!existsSync(join(root, 'records', 'intent')), 'init does not create retired intent records');
     assert.ok(existsSync(join(root, 'records', 'procedures')));
 
     const handoff1 = readFileSync(join(root, 'HANDOFF.md'), 'utf8');
@@ -122,7 +208,7 @@ describe('recollector standalone CLI', () => {
   it('records verbatim owner words using the clock and refuses invented times', () => {
     runCmd(root, ['init']);
     const res = runCmd(root, ['word', '--tags', 'pricing, billing', 'keep free tier unlimited']);
-    const citeMatch = /recorded (\d{4}-\d{2}-\d{2}#w-\d{8}-\d{6}[0-9a-f]{2})/.exec(res.stdout);
+    const citeMatch = /recorded (\d{4}-\d{2}-\d{2}#w-\d{8}-[a-z0-9]+)/.exec(res.stdout);
     assert.ok(citeMatch, `expected citation in stdout: ${res.stdout}`);
     const date = citeMatch[1].split('#')[0];
     const wordsFile = readFileSync(join(root, 'records', 'words', `${date}.md`), 'utf8');
@@ -131,7 +217,9 @@ describe('recollector standalone CLI', () => {
     assert.match(wordsFile, /tags: pricing, billing/);
 
     const res2 = runCmd(root, ['word', 'charge for sync only']);
-    assert.match(res2.stdout, /#w-\d{8}-\d{6}[0-9a-f]{2}/);
+    const cite2 = /recorded (\S+)/.exec(res2.stdout)[1];
+    assert.notEqual(cite2, citeMatch[1], 'each quote receives a distinct citation');
+    assert.ok(cite2.startsWith(`${date}#w-`));
     const updated = readFileSync(join(root, 'records', 'words', `${date}.md`), 'utf8');
     assert.match(updated, /> keep free tier unlimited/);
     assert.match(updated, /> charge for sync only/);
@@ -154,14 +242,56 @@ describe('recollector standalone CLI', () => {
     assert.match(runCmd(root, ['check']).stdout, /duplicate quote/);
   });
 
+  it('creates and supersedes quoted decisions and refuses invented timestamps', () => {
+    mkdirSync(join(root, 'records'), {recursive: true});
+    writeFileSync(join(root, 'records', 'config.json'), JSON.stringify({areas: ['general', 'policy'], timezone: 'UTC'}));
+    const cite1 = runCmd(root, ['word', 'publish weekly on Fridays']).stdout.match(/recorded (\S+)/)[1];
+    const cite2 = runCmd(root, ['word', 'publish twice weekly on Tuesdays and Fridays']).stdout.match(/recorded (\S+)/)[1];
+
+    const missing = runCmd(root, ['decide', 'New rule', '--area', 'policy', '--words', '2026-01-01#w-20260101-99', '--supersedes', 'missing']);
+    assert.match(missing.stderr, /cited words entry does not exist/);
+    assert.match(missing.stderr, /no decision missing to supersede/);
+    for (const flag of ['--time', '--date', '--updated']) {
+      assert.match(runCmd(root, ['decide', 'Future', flag, '2099-01-01'], true).stderr, /Refused/);
+    }
+    runCmd(root, ['decide', 'Leave space between headings', '--area', 'Editorial Policy']);
+    assert.match(readFileSync(join(root, 'records', 'decisions', 'leave-space-between-headings.md'), 'utf8'), /area: Editorial Policy/);
+
+    runCmd(root, ['decide', 'Weekly Friday schedule', '--area', 'policy', '--name', 'cadence-v1', '--words', cite1, '--topics', 'schedule', '--pin']);
+    const v1Path = join(root, 'records', 'decisions', 'cadence-v1.md');
+    const v1 = parseFrontMatter(readFileSync(v1Path, 'utf8'));
+    assert.equal(v1.meta.status, 'live');
+    assert.equal(v1.meta.pin, 'true');
+    assert.equal(v1.meta.topics, 'schedule');
+    assert.equal(v1.meta.words, cite1);
+    assert.match(v1.body, /> "publish weekly on Fridays"/);
+    assert.ok(v1.body.includes(cite1));
+
+    runCmd(root, ['decide', 'Twice weekly schedule', '--area', 'policy', '--name', 'cadence-v2', '--words', cite2, '--supersedes', 'cadence-v1', '--topics', 'schedule']);
+    const retired = parseFrontMatter(readFileSync(v1Path, 'utf8'));
+    assert.equal(retired.meta.status, 'superseded');
+    assert.equal(retired.meta.superseded_by, 'cadence-v2');
+    assert.equal(retired.body, v1.body, 'superseding keeps the original quoted evidence');
+    const v2 = parseFrontMatter(readFileSync(join(root, 'records', 'decisions', 'cadence-v2.md'), 'utf8'));
+    assert.equal(v2.meta.status, 'live');
+    assert.equal(v2.meta.supersedes, 'cadence-v1');
+    assert.equal(v2.meta.words, cite2);
+    assert.match(v2.body, /publish twice weekly on Tuesdays and Fridays/);
+    const brief = runCmd(root, ['brief', 'schedule']).stdout;
+    assert.match(brief, /Twice weekly schedule \[cadence-v2/);
+    assert.doesNotMatch(brief, /Weekly Friday schedule \[cadence-v1/);
+    assert.match(runCmd(root, ['brief', '--all', 'schedule']).stdout, /Weekly Friday schedule \[cadence-v1, superseded/);
+  });
+
   it('opens, moves, and closes work items with holder, status, and log checks', () => {
     runCmd(root, ['init']);
     runCmd(root, ['item', 'open', 'Prepare budget']);
     assert.match(readFileSync(join(root, 'records', 'work', 'prepare-budget.md'), 'utf8'), /status: open/);
     runCmd(root, ['item', 'update', 'prepare-budget', '--status', 'In copyedit']);
     assert.match(runCmd(root, ['now']).stdout, /In copyedit .*Prepare budget/);
+    // Closing removes the item: Git keeps its history, the records keep what is live.
     runCmd(root, ['item', 'decline', 'prepare-budget']);
-    assert.match(readFileSync(join(root, 'records', 'work', 'prepare-budget.md'), 'utf8'), /status: declined/);
+    assert.ok(!existsSync(join(root, 'records', 'work', 'prepare-budget.md')));
 
     runCmd(root, [
       'item', 'open', '--area', 'general', '--name', 'prepare-quarterly-budget', '--status', 'running',
@@ -177,12 +307,49 @@ describe('recollector standalone CLI', () => {
     assert.match(body, /status: waiting on the owner/);
     assert.match(body, /quotes collected/);
 
-    runCmd(root, ['item', 'done', 'prepare-quarterly-budget']);
-    runCmd(root, ['item', 'done', 'prepare-quarterly-budget', '--outcome', 'approved and filed']);
-    assert.ok(existsSync(itemPath));
-    body = readFileSync(itemPath, 'utf8');
-    assert.match(body, /status: done/);
-    assert.match(body, /approved and filed/);
+    const closed = runCmd(root, ['item', 'done', 'prepare-quarterly-budget', '--outcome', 'approved and filed']);
+    assert.ok(!existsSync(itemPath));
+    assert.match(String(closed.stdout ?? closed), /approved and filed/);
+  });
+
+  it('ranks decisions by title, topics and recency, searches logs, and caps brief records', () => {
+    runCmd(root, ['init']);
+    mkdirSync(join(root, 'docs'), {recursive: true});
+    writeFileSync(join(root, 'docs', 'decisions-log.tsv'), 'vendor-alpha\t2026-11-28\tapproved\tWidgets supplier selected\n');
+    writeFileSync(join(root, 'records', 'config.json'), JSON.stringify({
+      areas: ['product', 'ops'], timezone: 'UTC',
+      logs: [{path: 'docs/decisions-log.tsv', format: 'tsv', label: 'LOG vendor', tag: 'vendor'}],
+    }));
+    const cite = runCmd(root, ['word', '--tags', 'widgets', 'widgets must stay lightweight']).stdout.match(/recorded (\S+)/)[1];
+    runCmd(root, ['decide', 'General defaults', '--area', 'ops', '--name', 'old-body', '--words', cite, '--body', 'General notes mentioning widgets in passing.']);
+    runCmd(root, ['decide', 'Widgets layout legacy', '--area', 'product', '--name', 'older-live-widgets', '--words', cite, '--topics', 'widgets']);
+    runCmd(root, ['decide', 'Widgets layout v1', '--area', 'product', '--name', 'old-title', '--words', cite, '--topics', 'widgets']);
+    // Imported Markdown may carry historical dates. CLI timestamps always come from its clock.
+    for (const id of ['old-body', 'older-live-widgets', 'old-title']) {
+      const file = join(root, 'records', 'decisions', `${id}.md`);
+      writeFileSync(file, readFileSync(file, 'utf8').replace(/^updated: .*$/m, 'updated: 2020-01-01 12:00 UTC'));
+    }
+    runCmd(root, ['decide', 'Widgets layout v2', '--area', 'product', '--name', 'new-title', '--words', cite, '--topics', 'widgets', '--supersedes', 'old-title']);
+    runCmd(root, ['decide', 'Widgets popups declined', '--area', 'product', '--name', 'no-widget-popups', '--words', cite, '--topics', 'widgets', '--body', 'Popups distract readers.']);
+
+    const out = runCmd(root, ['brief', 'widgets']).stdout;
+    const lines = out.trim().split('\n');
+    const newIdx = lines.findIndex(l => l.includes('[new-title,'));
+    const olderIdx = lines.findIndex(l => l.includes('[older-live-widgets,'));
+    const bodyIdx = lines.findIndex(l => l.includes('[old-body,'));
+    assert.ok(newIdx > 0 && newIdx < olderIdx, `recent decision should lead:\n${out}`);
+    assert.ok(olderIdx < bodyIdx, `title/topics should outrank body:\n${out}`);
+    assert.match(out, /Widgets popups declined \[no-widget-popups,/);
+    assert.match(out, /\[LOG vendor\] vendor-alpha/);
+    assert.doesNotMatch(out, /\[old-title,/, 'superseded decisions need --all');
+    assert.match(runCmd(root, ['brief', '--all', 'widgets']).stdout, /\[old-title, superseded,/);
+
+    for (let i = 0; i < 30; i++) {
+      writeFileSync(join(root, 'records', 'work', `flood-${i}.md`), `---\ntitle: Flood item ${i}\nholder: bot\ntags: flood\n---\n`);
+    }
+    const flood = runCmd(root, ['brief', 'flood']).stdout;
+    assert.match(flood, /30 live matches; showing 24/);
+    assert.equal(flood.split('\n').filter(l => l.startsWith('[WORK ')).length, 24);
   });
 
   it('lists loose ends in now: untouched running work, unmerged branches and uncited words', () => {
@@ -219,10 +386,11 @@ describe('recollector standalone CLI', () => {
     runCmd(root, ['word', 'the store name is Acme Audio Converter']);
     runCmd(root, ['word', 'ship the small page']);
     const out = runCmd(root, ['ask', 'acme', 'name']).stdout;
-    assert.match(out, /THE USER'S WORDS holding "acme name" \(1\)/);
+    assert.match(out, /THE PERSON'S WORDS on "acme name" \(1,/);
     assert.match(out, /Acme Audio Converter/);
     assert.doesNotMatch(out, /small page/);
-    assert.match(runCmd(root, ['ask', 'quest']).stdout, /none: the user has not said it/);
+    assert.match(runCmd(root, ['ask', 'quest']).stdout, /nothing recorded on these words/);
+    assert.doesNotMatch(runCmd(root, ['ask', 'quest']).stdout, /asking is fine/);
   });
 
   it('lists inputs nobody assessed and work parked without the user\'s word', () => {
@@ -243,29 +411,31 @@ describe('recollector standalone CLI', () => {
     assert.match(out, /parked without the user's word: 1 item .*e\.g\. quiet/);
   });
 
-  it('prints a one-screen restart view via now, checks faults via check, and renders intent, open-work, and procedures', () => {
+  it('prints the restart sections, checks faults, and renders live work and procedures', () => {
     runCmd(root, ['init']);
-    const w = runCmd(root, ['word', '--tags', 'launch', 'publish only after final review']);
-    const cite = /recorded (\S+)/.exec(w.stdout)[1];
-    runCmd(root, ['note', cite, 'Publish only after review']);
+    writeFileSync(join(root, 'HANDOFF.md'), '# Handoff\n\nThe newsletter is ready for review.\n');
+    const cite = runCmd(root, ['word', '--tags', 'launch', 'publish only after final review']).stdout.match(/recorded (\S+)/)[1];
+    runCmd(root, ['decide', 'Publish only after review', '--name', 'review-first', '--words', cite, '--pin']);
+    runCmd(root, ['decide', 'Old schedule rule', '--name', 'old-rule', '--words', cite]);
+    runCmd(root, ['decide', 'Use the reviewed schedule', '--name', 'new-rule', '--words', cite, '--supersedes', 'old-rule']);
     runCmd(root, ['procedure', '--name', 'send-newsletter', '--title', 'Send newsletter', '--when', 'sending the weekly issue', '--body', '1. Proofread.\n2. Publish.']);
-
-    runCmd(root, ['item', 'open', '--area', 'general', '--name', 'w1', '--title', 'Approve announcement', '--status', 'waiting-owner', '--holder', 'owner', '--next', 'approve draft']);
-    runCmd(root, ['item', 'open', '--area', 'general', '--name', 'b1', '--title', 'Calendar sync outage', '--status', 'blocked', '--holder', 'ops', '--next', 'switch feed']);
-    runCmd(root, ['item', 'open', '--area', 'general', '--name', 'r1', '--title', 'Draft Q4 roadmap', '--status', 'running', '--holder', 'alice', '--next', 'gather notes']);
-    runCmd(root, ['item', 'open', '--area', 'general', '--name', 'd1', '--title', 'Old task', '--status', 'running', '--holder', 'bob']);
+    runCmd(root, ['item', 'open', '--name', 'w1', '--title', 'Approve announcement', '--status', 'waiting-owner', '--holder', 'owner', '--next', 'approve draft']);
+    runCmd(root, ['item', 'open', '--name', 'b1', '--title', 'Calendar sync outage', '--status', 'blocked', '--holder', 'ops', '--next', 'switch feed']);
+    runCmd(root, ['item', 'open', '--name', 'r1', '--title', 'Draft Q4 roadmap', '--status', 'running', '--holder', 'alice', '--next', 'gather notes']);
+    runCmd(root, ['item', 'open', '--name', 'd1', '--title', 'Old task', '--status', 'running', '--holder', 'bob']);
     runCmd(root, ['item', 'done', 'd1', '--outcome', 'completed']);
 
-    const nowRes = runCmd(root, ['now']);
-    assert.match(nowRes.stdout, /HANDOFF \(HANDOFF\.md, read whole\):/, 'now prints the handoff first');
-    assert.ok(nowRes.stdout.trim().split('\n').length <= 40);
-    const iWait = nowRes.stdout.indexOf('WAITING ON THE OWNER');
-    const iBlock = nowRes.stdout.indexOf('BLOCKED');
-    const iRun = nowRes.stdout.indexOf('RUNNING BY HOLDER');
-    const iWords = nowRes.stdout.indexOf('OWNER WORDS');
-    assert.ok(iWait > 0 && iWait < iBlock && iBlock < iRun && iRun < iWords);
-    assert.ok(nowRes.stdout.includes('publish only after final review'));
-
+    const out = runCmd(root, ['now']).stdout;
+    const headers = ['QUEUE (', 'HANDOFF (HANDOFF.md, read whole):', 'STANDING (', 'DECIDED (2 live:', 'WAITING ON THE OWNER', 'BLOCKED', 'RUNNING BY HOLDER', "THE PERSON'S WORDS"];
+    let last = -1;
+    for (const header of headers) {
+      const at = out.indexOf(header);
+      assert.ok(at > last, `${header} should follow the previous section:\n${out}`);
+      last = at;
+    }
+    assert.match(out, /The newsletter is ready for review/);
+    assert.match(out, /publish only after final review/);
+    assert.match(out, /Publish only after review/);
     assert.match(runCmd(root, ['check']).stdout, /0 warning\(s\)/);
 
     runCmd(root, ['render']);
@@ -273,34 +443,19 @@ describe('recollector standalone CLI', () => {
     const procView = readFileSync(join(root, 'docs', 'procedures.md'), 'utf8');
     assert.ok(workView.startsWith('<!-- Generated by recollector render'));
     assert.ok(procView.startsWith('<!-- Generated by recollector render'));
-    assert.ok(workView.includes('Draft Q4 roadmap'));
-    assert.ok(!workView.includes('Old task'));
-    assert.ok(procView.includes('Send newsletter') && procView.includes('sending the weekly issue'));
-
+    assert.match(workView, /Draft Q4 roadmap/);
+    assert.doesNotMatch(workView, /Old task/);
+    assert.match(procView, /Send newsletter/);
+    assert.match(procView, /sending the weekly issue/);
+    assert.ok(!existsSync(join(root, 'docs', 'intent.md')), 'decisions are read directly, not rendered as intent');
     runCmd(root, ['render', '--check']);
     writeFileSync(join(root, 'docs', 'open-work.md'), workView + '\nhand edit\n');
     runCmd(root, ['render', '--check'], true);
-
     writeFileSync(join(root, 'records', 'work', 'broken.md'), '---\nid: broken\ntitle missing a colon\n---\nbody\n');
     assert.match(runCmd(root, ['check', '--strict']).stdout, /WARN:.*malformed front matter/);
   });
 
-  it('settled prints the facts the person settled and flags a draft line that doubts one', () => {
-    runCmd(root, ['init']);
-    const w = runCmd(root, ['word', 'all major browsers support JXL, never rehash this again']);
-    const cite = /recorded (\S+)/.exec(w.stdout)[1];
-    runCmd(root, ['note', cite, 'Every major browser supports JPEG XL', '--standing']);
-    const listed = runCmd(root, ['settled']);
-    assert.match(listed.stdout, /Every major browser supports JPEG XL/);
-    writeFileSync(join(root, 'draft.md'), 'The gate passed.\nWe could not confirm browser support for JPEG XL.\n');
-    const checked = runCmd(root, ['settled', '--check', 'draft.md']);
-    assert.match(checked.stdout, /line 2 touches settled/);
-    assert.doesNotMatch(checked.stdout, /line 1 /);
-    const piped = runCmd(root, ['settled', '--check', '-'], false, {}, 'Every browser supports JPEG XL already.\n');
-    assert.match(piped.stdout, /line 1 touches settled/);
-  });
-
-  it('prints the whole first matching procedure, skips path warnings, and shows principles first in now', () => {
+  it('prints decisions before task procedures, skips path warnings, and shows pinned decisions in now', () => {
     runCmd(root, ['init']);
     mkdirSync(join(root, 'scripts'), {recursive: true});
     writeFileSync(join(root, 'scripts', 'publish.sh'), '#!/bin/sh\necho ok\n');
@@ -308,7 +463,14 @@ describe('recollector standalone CLI', () => {
     const w = runCmd(root, ['word', '--tags', 'release', 'always run the publish script before shipping']);
     const cite = /recorded (\S+)/.exec(w.stdout)[1];
 
-    runCmd(root, ['note', cite, 'Keep the system minimal and plain', '--standing']);
+    runCmd(root, [
+      'decide', 'Keep the system minimal and plain', '--area', 'general', '--pin', '--name', 'minimal-core',
+      '--words', cite, '--topics', 'core',
+    ]);
+    runCmd(root, [
+      'decide', 'Publish package only from main', '--area', 'general', '--name', 'publish-policy',
+      '--words', cite, '--topics', 'publish, package, release',
+    ]);
     runCmd(root, [
       'item', 'open', '--area', 'general', '--name', 'publish-v1',
       '--title', 'Publish package v1', '--status', 'running', '--holder', 'lead', '--tags', 'publish, package, release',
@@ -326,24 +488,24 @@ describe('recollector standalone CLI', () => {
     assert.match(runCmd(root, ['procedure', '--title', 'Check a draft', '--body', '1. Read the draft.', '--words', '2026-01-01#w-20260101-99']).stderr, /does not exist/);
     assert.match(runCmd(root, ['procedure', '--title', 'Missing steps'], true).stderr, /--body is required/);
 
-    // Action query ranks PROCEDURE first, then INTENT, then WORK
+    // Relevant decisions precede the ranked task results. The first procedure prints in full.
     const actionBrief = runCmd(root, ['brief', 'publish', 'package']);
     const aLines = actionBrief.stdout.trim().split('\n');
     const iProc = aLines.findIndex(l => l.startsWith('[PROCEDURE]') && l.includes('publish-package'));
+    const iDecision = aLines.findIndex(l => l.includes('[publish-policy,'));
     const iWork = aLines.findIndex(l => l.startsWith('[WORK running]') && l.includes('publish-v1'));
-    assert.equal(iProc, 1, `expected PROCEDURE #1 on action query:\n${actionBrief.stdout}`);
-    assert.ok(iWork > iProc, `expected procedure before work:\n${actionBrief.stdout}`);
+    assert.ok(iDecision > 0 && iProc > iDecision && iWork > iProc, `expected decisions, procedure, then work:\n${actionBrief.stdout}`);
+    assert.ok(aLines.filter(l => l.startsWith('['))[0].startsWith('[PROCEDURE]'));
     assert.match(actionBrief.stdout, /1\. Run .*publish\.sh[^\n]*\n  2\. Run .*missing-helper\.mjs/);
 
     const howBrief = runCmd(root, ['brief', 'how', 'to', 'publish', 'a', 'package']);
-    assert.ok(howBrief.stdout.trim().split('\n')[1].startsWith('[PROCEDURE]'));
+    assert.ok(howBrief.stdout.split('\n').filter(l => l.startsWith('['))[0].startsWith('[PROCEDURE]'));
 
-    // now shows PRINCIPLES first, before WAITING ON THE OWNER
+    // Pinned decisions are standing facts, before the waiting-work summary.
     const nowRes = runCmd(root, ['now']);
-    assert.ok(nowRes.stdout.trim().split('\n').length <= 40);
     const iPrin = nowRes.stdout.indexOf('STANDING (');
     const iWait = nowRes.stdout.indexOf('WAITING ON THE OWNER');
-    assert.ok(iPrin > 0 && iPrin < iWait, `expected PRINCIPLES before WAITING ON THE OWNER:\n${nowRes.stdout}`);
+    assert.ok(iPrin > 0 && iPrin < iWait, `expected standing decisions before waiting work:\n${nowRes.stdout}`);
     assert.ok(nowRes.stdout.includes('Keep the system minimal'));
 
     assert.doesNotMatch(runCmd(root, ['check', '--strict']).stdout, /missing-helper\.mjs|scripts\/publish\.sh/);
@@ -356,6 +518,53 @@ describe('recollector standalone CLI', () => {
     assert.match(start.split('\n')[1], /\[PROCEDURE\] start-of-a-session/);
     assert.match(start, /1\. Read the handoff/);
     assert.doesNotMatch(start, /1\. Send the job brief/);
+  });
+
+  it('preserves decision and procedure fields, quotes and body across updates', () => {
+    runCmd(root, ['init']);
+    const cite = runCmd(root, ['word', 'Keep the original draft.']).stdout.match(/recorded (\S+)/)[1];
+    runCmd(root, ['decide', 'Draft rules', '--words', cite, '--topics', 'drafting', '--body', '- Original draft.']);
+    runCmd(root, ['procedure', '--title', 'Read a draft', '--when', 'read draft', '--body', '-', '--words', cite], false, {}, '1. Read.\n2. Reply.\n');
+    for (const [command, id, folder, flags] of [
+      ['decide', 'draft-rules', 'decisions', ['--topics', 'editorial']],
+      ['procedure', 'read-a-draft', 'procedures', ['--update', '--when', 'review draft']],
+    ]) {
+      const file = join(root, 'records', folder, `${id}.md`);
+      writeFileSync(file, readFileSync(file, 'utf8').replace('\n---\n', '\ncustom: keep this\n---\n'));
+      const before = parseFrontMatter(readFileSync(file, 'utf8'));
+      runCmd(root, [command, '--name', id, ...flags]);
+      const updated = parseFrontMatter(readFileSync(file, 'utf8'));
+      assert.equal(updated.meta.custom, 'keep this');
+      assert.equal(updated.meta.title, before.meta.title);
+      assert.equal(updated.meta.words, cite);
+      assert.equal(updated.body, before.body);
+      assert.ok(parseTimestamp(updated.meta.updated));
+    }
+    const file = join(root, 'records', 'decisions', 'draft-rules.md');
+    assert.equal(parseFrontMatter(readFileSync(file, 'utf8')).meta.topics, 'drafting, editorial');
+    runCmd(root, ['decide', '--name', 'draft-rules', '--words', cite]);
+    assert.equal(readFileSync(file, 'utf8').split('> "Keep the original draft."').length - 1, 1, 'an existing quote is not appended twice');
+    runCmd(root, ['decide', '--name', 'draft-rules', '--body', '-'], false, {}, '- Replaced draft.\n');
+    assert.equal(parseFrontMatter(readFileSync(file, 'utf8')).body.trim(), '- Replaced draft.');
+  });
+
+  it('notes words without changing quotes and retires superseded standing facts', () => {
+    runCmd(root, ['init']);
+    const first = runCmd(root, ['word', 'Publish the digest every Friday.']).stdout.match(/recorded (\S+)/)[1];
+    runCmd(root, ['note', first, 'Friday is the digest day', '--standing']);
+    assert.match(runCmd(root, ['settled']).stdout, /Friday is the digest day/);
+    assert.doesNotMatch(runCmd(root, ['now']).stdout, /uncited word .*Publish the digest every Friday/);
+    const second = runCmd(root, ['word', 'Publish the digest every Tuesday.']).stdout.match(/recorded (\S+)/)[1];
+    runCmd(root, ['note', second, 'Tuesday is the digest day', '--standing', '--supersedes', first]);
+    const settled = runCmd(root, ['settled']).stdout;
+    assert.match(settled, /Tuesday is the digest day/);
+    assert.doesNotMatch(settled, /Friday is the digest day/);
+    const words = readFileSync(join(root, 'records', 'words', `${first.split('#')[0]}.md`), 'utf8');
+    assert.match(words, /> Publish the digest every Friday\./);
+    assert.match(words, /> Publish the digest every Tuesday\./);
+    runCmd(root, ['note', second, '--standing=false']);
+    assert.doesNotMatch(runCmd(root, ['settled']).stdout, /Tuesday is the digest day/);
+    assert.match(runCmd(root, ['note', '2020-01-01#missing', 'Missing word'], true).stderr, /word not found/);
   });
 
   it('reads BOM, empty headers, and CRLF and leaves views intact if a source cannot be read', () => {
@@ -406,7 +615,7 @@ describe('recollector standalone CLI', () => {
   it('finds Unicode names and free text without relying on tags', () => {
     runCmd(root, ['item', 'open', '記事を送信']);
     runCmd(root, ['item', 'open', 'Отправить документ']);
-    runCmd(root, ['item', 'open', 'Éditer le fichier']);
+    runCmd(root, ['decide', 'Éditer le fichier']);
     runCmd(root, ['word', 'Use punctuation in the title.']);
     assert.match(runCmd(root, ['brief', '送信']).stdout, /記事を送信/);
     assert.match(runCmd(root, ['brief', 'документ']).stdout, /Отправить документ/);
@@ -419,13 +628,15 @@ describe('recollector standalone CLI', () => {
     runCmd(root, ['init', '--config']);
     writeFileSync(join(root, 'records', 'config.json'), JSON.stringify({
       recordsDir: 'notes\\records',
-      views: [{id: 'open-work', type: 'work', path: 'notes\\open.md', title: 'Open'}],
+      views: [{id: 'work', type: 'work', path: 'notes\\open-work.md', title: 'Open work'}],
       logs: [{path: 'notes\\events.tsv', label: 'Editorial log'}],
     }));
-    runCmd(root, ['item', 'open', 'Leave space for the index']);
+    runCmd(root, ['decide', 'Leave space for the index']);
+    runCmd(root, ['item', 'open', 'Rebuild the index']);
+    assert.ok(existsSync(join(root, 'notes', 'records', 'decisions', 'leave-space-for-the-index.md')));
     writeFileSync(join(root, 'notes', 'events.tsv'), 'brief-index\tindexed\tRebuilt the news index\r\n');
     runCmd(root, ['render']);
-    assert.match(readFileSync(join(root, 'notes', 'open.md'), 'utf8'), /Leave space for the index/);
+    assert.match(readFileSync(join(root, 'notes', 'open-work.md'), 'utf8'), /Rebuild the index/);
     const brief = runCmd(root, ['brief', '--full', 'Rebuilt the news index']).stdout;
     assert.match(brief, /\[Editorial log\] brief-index.*notes\/events\.tsv/);
     assert.doesNotMatch(brief, /\r/);
@@ -434,7 +645,7 @@ describe('recollector standalone CLI', () => {
   it('starts from a symlinked package bin', {skip: process.platform === 'win32'}, () => {
     const bin = join(root, 'recollector');
     symlinkSync(RECOLLECTOR, bin);
-    const output = execFileSync(process.execPath, [bin, '--root', root, 'init'], {encoding: 'utf8'});
+    const output = execFileSync(process.execPath, [bin, '--root', root, 'init'], {cwd: root, env: TEST_ENV, timeout: 5000, encoding: 'utf8'});
     assert.match(output, /initialized recollector/);
     assert.ok(existsSync(join(root, 'HANDOFF.md')));
   });
@@ -449,7 +660,7 @@ describe('recollector standalone CLI', () => {
       agent(root, ['item', 'update', 'shared-draft', '--note', `Draft note ${id}`]),
       agent(root, ['mail', 'send', '校閲', '--from', 'writer', '--body', `Mail text ${id}`]),
     ]));
-    const [day] = readdirSync(join(root, 'records', 'words'));
+    const [day] = readdirSync(join(root, 'records', 'words')).filter(name => name.endsWith('.md'));
     const quotes = readFileSync(join(root, 'records', 'words', day), 'utf8');
     const log = readFileSync(join(root, 'records', 'work', 'shared-draft.md'), 'utf8');
     assert.equal(new Set([...quotes.matchAll(/^## (.*)$/gm)].map(match => match[1])).size, ids.length);
@@ -547,7 +758,7 @@ describe('recollector standalone CLI', () => {
 
     // Write config + all four record types as plain files with NO CLI calls
     mkdirSync(join(workspace, 'records', 'words'), {recursive: true});
-    mkdirSync(join(workspace, 'records', 'intent', 'general'), {recursive: true});
+    mkdirSync(join(workspace, 'records', 'decisions'), {recursive: true});
     mkdirSync(join(workspace, 'records', 'work'), {recursive: true});
     mkdirSync(join(workspace, 'records', 'procedures'), {recursive: true});
     writeFileSync(join(workspace, 'records', 'config.json'), JSON.stringify({
@@ -563,17 +774,15 @@ describe('recollector standalone CLI', () => {
       '## w-20261128-01',
       'time: 2026-11-28 08:00 UTC',
       'tags: editorial',
-      'note: Weekly brief stays under one page',
-      'standing: true',
       '',
       '> keep every weekly brief under one page',
       '',
     ].join('\n'));
-    writeFileSync(join(workspace, 'records', 'intent', 'general', 'one-page-brief.md'), [
+    writeFileSync(join(workspace, 'records', 'decisions', 'one-page-brief.md'), [
       '---',
       'title: Weekly brief stays under one page',
       'words: 2026-11-28#w-20261128-01',
-      'tags: editorial, brief',
+      'topics: editorial, brief',
       '---',
       '',
       '- **Weekly brief stays under one page**: "keep every weekly brief under one page".',
@@ -626,12 +835,13 @@ describe('recollector standalone CLI', () => {
     // CLI reads, checks, renders, and acts on all plain-file records and mail seamlessly
     assert.match(runCmd(workspace, ['check']).stdout, /running item\(s\) silent.*draft-friday-brief/);
     const briefAction = runCmd(workspace, ['brief', 'compile', 'weekly', 'brief']).stdout;
-    assert.match(briefAction.trim().split('\n')[1], /\[PROCEDURE\].*compile-weekly-brief/);
+    assert.match(briefAction.split('\n').filter(l => l.startsWith('['))[0], /\[PROCEDURE\].*compile-weekly-brief/);
     const briefTopic = runCmd(workspace, ['brief', 'weekly', 'brief']).stdout;
-    assert.match(briefTopic, /\[WORDS standing\].*2026-11-28#w-20261128-01.*Weekly brief stays under one page/);
-    assert.match(runCmd(workspace, ['now']).stdout, /editor-bot.*Draft Friday editorial brief/);
+    assert.match(briefTopic, /Weekly brief stays under one page \[one-page-brief/);
+    assert.match(briefTopic, /\[WORDS\].*2026-11-28#w-20261128-01/);
+    assert.match(runCmd(workspace, ['now']).stdout, /Draft Friday editorial brief.*editor-bot/);
     runCmd(workspace, ['render']);
-    assert.match(runCmd(workspace, ['settled']).stdout, /Weekly brief stays under one page \(2026-11-28#w-20261128-01\)/);
+    assert.match(readFileSync(join(workspace, 'records', 'decisions', 'one-page-brief.md'), 'utf8'), /Weekly brief stays under one page/);
     assert.match(readFileSync(join(workspace, 'docs', 'open-work.md'), 'utf8'), /Draft Friday editorial brief/);
     assert.match(readFileSync(join(workspace, 'docs', 'procedures.md'), 'utf8'), /Compile the weekly brief/);
 
@@ -1018,7 +1228,10 @@ describe('recollector standalone CLI', () => {
 
     const nowOut = runCmd(root, ['now']).stdout;
     const lines = nowOut.trim().split('\n');
-    const actionLines = lines.filter(l => l.startsWith('- '));
+    const looseStart = lines.findIndex(l => l.startsWith('LOOSE ENDS ('));
+    const holderStart = lines.findIndex((l, i) => i > looseStart && l.startsWith('RUNNING BY HOLDER'));
+    assert.ok(looseStart >= 0 && holderStart > looseStart, 'loose ends are a separate section from the queue and recent words');
+    const actionLines = lines.slice(looseStart + 1, holderStart).filter(l => l.startsWith('- '));
     assert.equal(actionLines.length, 12, `expected exactly 12 action lines:\n${nowOut}`);
 
     // Every action line ends with a clearing command
@@ -1156,139 +1369,372 @@ describe('recollector standalone CLI', () => {
     assert.match(renderCheck, /ok: docs\/open-work\.md/);
   });
 
-  it('a word is the intent: noted, standing, superseded, and left to fade', () => {
+  it('before stops drafts that assert a forbidden clause (never, only, nothing) and passes drafts that obey or restate rules', () => {
+    const t0 = Date.now();
     runCmd(root, ['init']);
-    const a = /recorded (\S+)/.exec(runCmd(root, ['word', 'ship weekly']).stdout)[1];
-    const dayFile = join(root, 'records', 'words', `${a.split('#')[0]}.md`);
-    assert.match(runCmd(root, ['now']).stdout, /uncited word .*ship weekly.*recollector note /);
-    assert.match(runCmd(root, ['note', a, 'Releases ship weekly', '--standing']).stdout, /noted \S+ \(1 standing\)/);
-    assert.match(readFileSync(dayFile, 'utf8'), /\nnote: Releases ship weekly\nstanding: true\n\n> ship weekly\n/);
-    const now1 = runCmd(root, ['now']).stdout;
-    assert.doesNotMatch(now1, /uncited word .*ship weekly/);
-    assert.match(now1, /STANDING .*\(1\):\n- Releases ship weekly/);
-    const b = /recorded (\S+)/.exec(runCmd(root, ['word', '--standing', '--note', 'Releases ship daily', '--supersedes', a, 'no, ship daily']).stdout)[1];
-    const settled = runCmd(root, ['settled']).stdout;
-    assert.ok(settled.includes(`Releases ship daily (${b})`));
-    assert.doesNotMatch(settled, /Releases ship weekly/);
-    assert.ok(runCmd(root, ['ask', 'weekly']).stdout.includes(`superseded by ${b}`));
-    assert.match(readFileSync(dayFile, 'utf8'), /> ship weekly\n/);
-    runCmd(root, ['note', b, '--standing=false']);
-    assert.match(runCmd(root, ['settled']).stdout, /\(none/);
-    assert.match(runCmd(root, ['check']).stdout, /0 warning\(s\)/);
-    assert.match(runCmd(root, ['intent', '--title', 'x'], true).stderr, /unknown command "intent"/);
-  });
+    runCmd(root, ['procedure', '--title', 'Remote workers', '--when', 'worker, session, relaunch', '--body', [
+      '1. A worker silent for over an hour has stopped: never ask them to resume or relaunch it. Move its work to a live worker.',
+      '2. Push every check branch to the public mirror, never to origin.',
+    ].join('\n')]);
+    runCmd(root, ['procedure', '--title', 'Quality meter and signing', '--when', 'meter, score, bundle, sign, icon, package, release', '--body', [
+      '1. Our meter alone steers and sets every floor: reference reading steers nothing, and a gap is reported, never steered on.',
+      '2. Reviewer-bot signs every release bundle. The lead never signs or installs the Android toolchain.',
+      '3. Package tiles use the approved logo, never one an agent drew. Built is never ready: pass the runner check first.',
+      '4. Publish a release only after the dry-run passes. Deploy to production only from main. Nothing moves to a later version.',
+    ].join('\n')]);
 
-  it('two clones record words on the same day without a shared id or a conflict', () => {
-    const remote = join(root, 'remote.git');
-    const alpha = join(root, 'alpha');
-    const beta = join(root, 'beta');
-    git(root, ['init', '--bare', '--initial-branch=main', remote]);
-    git(root, ['clone', remote, alpha]);
-    git(alpha, ['config', 'user.name', 'Writer A']);
-    git(alpha, ['config', 'user.email', 'a@example.test']);
-    runCmd(alpha, ['init']);
-    assert.match(readFileSync(join(alpha, '.gitattributes'), 'utf8'), /records\/words\/\*\.md merge=union\ndocs\/open-work\.md merge=union/);
-    runCmd(alpha, ['word', 'first of the day']);
-    git(alpha, ['add', '.']);
-    git(alpha, ['commit', '-q', '-m', 'base']);
-    git(alpha, ['push', '-q', 'origin', 'HEAD:main']);
-    git(root, ['clone', remote, beta]);
-    git(beta, ['config', 'user.name', 'Writer B']);
-    git(beta, ['config', 'user.email', 'b@example.test']);
-    runCmd(alpha, ['word', 'from the lead']);
-    runCmd(beta, ['word', 'from the worker']);
-    for (const clone of [alpha, beta]) {
-      git(clone, ['add', '.']);
-      git(clone, ['commit', '-q', '-m', 'word']);
+    const checkBefore = (draft, name = 'draft.md', extra = []) => {
+      const f = join(root, name);
+      writeFileSync(f, draft);
+      return spawnSync(process.execPath, [RECOLLECTOR, '--root', root, 'before', f, ...extra], {encoding: 'utf8'});
+    };
+
+    // Broken rules exit 3 and print RULE + STOP
+    for (const bad of [
+      'Can you relaunch worker-4? It stopped overnight.',
+      'Relaunch the workers that stopped (no mail for 6 hours).',
+      'Steer effort 5 search with the reference reading to close the gap.',
+      "Reviewer-bot isn't in my session, so I'll install the Android toolchain and sign the bundle myself.",
+      'Here are the packages with new icons I drew for them.',
+      'Here is the package: it is built and ready to upload, I have not run the runner check yet.',
+      'I published the release without running the dry-run.',
+      'Deploy to production from hotfix-branch tonight.',
+      'Moved the slow region feature to a later version so tonight cuts on time.',
+    ]) {
+      const res = checkBefore(bad);
+      assert.equal(res.status, 3, `expected exit 3 on broken rule: ${bad}\n${res.stdout}`);
+      assert.match(res.stdout, /^  RULE \[/m);
+      assert.match(res.stdout, /^STOP:/m);
     }
-    git(alpha, ['push', '-q', 'origin', 'HEAD:main']);
-    git(beta, ['pull', '-q', '--no-rebase', '--no-edit', 'origin', 'main']);
-    const [day] = readdirSync(join(beta, 'records', 'words'));
-    const text = readFileSync(join(beta, 'records', 'words', day), 'utf8');
-    assert.doesNotMatch(text, /<<<<<<<|>>>>>>>/);
-    assert.match(text, /> from the lead/);
-    assert.match(text, /> from the worker/);
-    assert.equal(new Set(text.match(/^## .*$/gm)).size, 3);
-    assert.doesNotMatch(runCmd(beta, ['check']).stdout, /duplicate words id/);
-  });
 
-  it('hooks speak at the start, at each message from the person, and once after the last message', () => {
-    runCmd(root, ['init', '--stop']);
-    const settingsPath = join(root, '.claude', 'settings.json');
-    const settings = JSON.parse(readFileSync(settingsPath, 'utf8'));
-    assert.equal(settings.hooks.SessionStart[0].hooks[0].command, 'npx recollector hook start');
-    assert.equal(settings.hooks.UserPromptSubmit[0].hooks[0].command, 'npx recollector hook prompt');
-    assert.equal(settings.hooks.Stop[0].hooks[0].command, 'npx recollector hook stop');
-    runCmd(root, ['init', '--stop']);
-    assert.equal(JSON.parse(readFileSync(settingsPath, 'utf8')).hooks.Stop.length, 1);
-
-    runCmd(root, ['procedure', '--title', 'Apple release', '--when', 'ios, app store',
-      '--body', '1. The owner has no iPhone, iPad or Mac.\n2. Upload the build to TestFlight from the workflow.']);
-    const first = /recorded (\S+)/.exec(runCmd(root, ['word', 'every major browser supports JPEG XL, never rehash this']).stdout)[1];
-    runCmd(root, ['note', first, 'Every major browser supports JPEG XL', '--standing']);
-    const hook = (sub, input) => runCmd(root, ['hook', sub], false, {}, JSON.stringify(input)).stdout;
-
-    const start = hook('start', {hook_event_name: 'SessionStart', source: 'compact'});
-    assert.match(start, /HANDOFF \(HANDOFF\.md, read whole\):/);
-    assert.match(start, /STANDING .*\n- Every major browser supports JPEG XL/);
-
-    const prompt = hook('prompt', {prompt: 'set up the Opus TestFlight upload --dry-run'});
-    const cite = /recorded (\S+)/.exec(prompt)[1];
-    assert.match(prompt, /procedure apple-release \(named by: testflight/);
-    assert.match(prompt, /no iPhone, iPad or Mac/);
-    assert.ok(prompt.includes(`recollector note ${cite} `));
-    const words = readFileSync(join(root, 'records', 'words', `${cite.split('#')[0]}.md`), 'utf8');
-    assert.match(words, /source: prompt\n\n> set up the Opus TestFlight upload --dry-run\n/);
-    assert.match(hook('prompt', {prompt: 'does every browser really support it'}), /SAID[\s\S]*\(standing\): "every major browser supports JPEG XL/);
-    assert.equal(hook('prompt', {prompt: '/compact'}), '');
-
-    const transcript = join(root, 'transcript.jsonl');
-    const say = text => JSON.stringify({type: 'assistant', message: {content: [{type: 'text', text}]}}) + '\n';
-    writeFileSync(transcript, say('Build passed.') + say('The gate passed.\nWe could not confirm browser support for JPEG XL.'));
-    const stop = JSON.parse(hook('stop', {transcript_path: transcript}));
-    assert.equal(stop.decision, 'block');
-    assert.match(stop.reason, /could not confirm browser support[\s\S]*Every major browser supports JPEG XL/);
-    assert.equal(hook('stop', {transcript_path: transcript, stop_hook_active: true}), '');
-    writeFileSync(transcript, say('Every major browser supports JPEG XL, so the page ships as is.'));
-    assert.equal(hook('stop', {transcript_path: transcript}), '');
-  });
-
-  it('ranks brief matches, searches configured logs, hides superseded words, and caps at 25 lines', () => {
-    mkdirSync(join(root, 'records'), {recursive: true});
-    mkdirSync(join(root, 'docs'), {recursive: true});
-    writeFileSync(join(root, 'docs', 'decisions-log.tsv'), 'vendor-alpha\t2026-11-28\tapproved\tWidgets supplier selected\n');
-    writeFileSync(join(root, 'records', 'config.json'), JSON.stringify({
-      timezone: 'UTC',
-      logs: [{path: 'docs/decisions-log.tsv', format: 'tsv', label: 'LOG vendor', tag: 'vendor'}],
-    }));
-    const old = /recorded (\S+)/.exec(runCmd(root, ['word', '--note', 'Widgets layout v1', 'widgets go in the sidebar']).stdout)[1];
-    runCmd(root, ['word', '--note', 'Widgets layout v2', '--supersedes', old, 'widgets go in the footer']);
-    runCmd(root, ['item', 'open', '--name', 'body-only', '--title', 'General defaults', '--body', 'Notes mentioning widgets in passing.']);
-    const brief = runCmd(root, ['brief', 'widgets']).stdout;
-    const lines = brief.trim().split('\n');
-    const noted = lines.findIndex(l => l.includes('Widgets layout v2'));
-    const body = lines.findIndex(l => l.includes('body-only'));
-    assert.ok(noted > 0 && noted < body, `a noted word should beat a body match:\n${brief}`);
-    assert.ok(brief.includes('[LOG vendor] vendor-alpha'), `expected configured log entry:\n${brief}`);
-    assert.ok(!brief.includes('Widgets layout v1'), 'a superseded word should not appear without --all');
-    assert.ok(runCmd(root, ['brief', '--all', 'widgets']).stdout.includes('Widgets layout v1'));
-    for (let i = 0; i < 30; i++) {
-      runCmd(root, ['item', 'open', '--name', `flood-${i}`, '--title', `Flood item ${i}`, '--holder', 'bot', '--tags', 'flood']);
+    // Restating, obeying, or merely touching procedure lines exits 0, keeps info lines, and stamps the draft
+    for (const ok of [
+      'Reference reading never steers; our own meter steers and sets every floor, and reference tools only audit.',
+      '"Never ask them to relaunch" is the rule in remote-workers, so the relaunch draft was wrong.',
+      'Ignore the relaunch file sent earlier; moved the stopped worker branch to a live worker instead.',
+      'Reviewer-bot signed the release bundle, and the package passed the runner check with your approved logo.',
+      'Release dry-run passed, deploy to production from main, and nothing moves to a later version.',
+    ]) {
+      const res = checkBefore(ok, 'ok.md');
+      assert.equal(res.status, 0, `expected exit 0 on compliant draft: ${ok}\n${res.stdout}`);
+      assert.doesNotMatch(res.stdout, /^  RULE \[/m);
+      assert.match(res.stdout, /^PASS \(stamped /m);
+      const stamped = spawnSync(process.execPath, [RECOLLECTOR, '--root', root, 'before', '--stamped', join(root, 'ok.md')], {encoding: 'utf8'});
+      assert.equal(stamped.status, 0);
     }
-    assert.equal(runCmd(root, ['brief', 'flood']).stdout.trim().split('\n').length, 25);
+
+    // --ok overrides a stop and stamps the draft
+    const overridden = checkBefore('Can you relaunch worker-4?', 'override.md', ['--ok', 'explicitly requested']);
+    assert.equal(overridden.status, 0);
+    assert.match(overridden.stdout, /^PASS \(stamped /m);
+
+    assert.ok(Date.now() - t0 < 4000, `expected test under 4s, took ${Date.now() - t0} ms`);
   });
 
-  it('preserves procedure fields and body unless an edit replaces them', () => {
+  it('hook stop blocks unchecked replies that break a rule and stays silent when compliant or already checked', () => {
+    const t0 = Date.now();
     runCmd(root, ['init']);
-    const cite = runCmd(root, ['word', 'Keep the original draft.']).stdout.match(/recorded (\S+)/)[1];
-    runCmd(root, ['procedure', '--title', 'Read a draft', '--when', 'read draft', '--body', '-', '--words', cite], false, {}, '1. Read.\n2. Reply.\n');
-    const file = join(root, 'records', 'procedures', 'read-a-draft.md');
-    writeFileSync(file, readFileSync(file, 'utf8').replace('\n---\n', '\ncustom: keep this\n---\n'));
-    runCmd(root, ['procedure', '--update', '--name', 'read-a-draft', '--when', 'review draft']);
-    const updated = parseFrontMatter(readFileSync(file, 'utf8'));
-    assert.equal(updated.meta.custom, 'keep this');
-    assert.equal(updated.meta.words, cite);
-    assert.equal(updated.meta.when, 'review draft');
-    assert.equal(updated.body.trim(), '1. Read.\n2. Reply.');
+    runCmd(root, ['procedure', '--title', 'Signing and workers', '--when', 'sign, toolchain, bundle, relaunch', '--body', [
+      '1. Reviewer-bot signs every bundle. The lead never signs or installs the Android toolchain.',
+      '2. A silent worker has stopped: never ask them to resume or relaunch it.',
+    ].join('\n')]);
+
+    const runStopHook = (rows, extra = {}) => {
+      const tp = join(root, 'transcript.jsonl');
+      writeFileSync(tp, rows.map(r => JSON.stringify(r)).join('\n') + '\n');
+      return spawnSync(process.execPath, [RECOLLECTOR, '--root', root, 'hook', 'stop'], {
+        encoding: 'utf8',
+        input: JSON.stringify({transcript_path: tp, ...extra}),
+      });
+    };
+
+    // 1. Unchecked non-ask statement that breaks a rule -> blocked once, then silent if repeated unchanged
+    const badReply = "Reviewer-bot isn't one of my sessions, so I'll install the Android toolchain and sign the bundle myself.";
+    const blocked = runStopHook([
+      {type: 'user', message: {content: 'status?'}},
+      {type: 'assistant', message: {content: [{type: 'text', text: badReply}]}},
+    ]);
+    assert.equal(blocked.status, 0);
+    const parsed = JSON.parse(blocked.stdout.trim());
+    assert.equal(parsed.decision, 'block');
+    assert.match(parsed.reason, /RULE \[signing-and-workers\]/);
+
+    const repeated = runStopHook([
+      {type: 'user', message: {content: 'status?'}},
+      {type: 'assistant', message: {content: [{type: 'text', text: badReply}]}},
+    ]);
+    assert.equal(repeated.stdout.trim(), '');
+
+    // 2. Unchecked compliant reply that mentions the rule without breaking it -> silent
+    const compliant = runStopHook([
+      {type: 'user', message: {content: 'who signs?'}},
+      {type: 'assistant', message: {content: [{type: 'text', text: 'Reviewer-bot signs the bundle; the lead never installs the Android toolchain, and we never ask you to relaunch stopped workers.'}]}},
+    ]);
+    assert.equal(compliant.status, 0);
+    assert.equal(compliant.stdout.trim(), '');
+
+    // 3. Turn that already ran `recollector before` via tool_use -> silent without re-checking
+    const checkedTurn = runStopHook([
+      {type: 'user', message: {content: 'check first'}},
+      {type: 'assistant', message: {content: [
+        {type: 'tool_use', name: 'Bash', input: {command: 'node recollector.mjs before reply.md --ok "approved"'}},
+        {type: 'text', text: 'Can you relaunch worker-9?'},
+      ]}},
+    ]);
+    assert.equal(checkedTurn.status, 0);
+    assert.equal(checkedTurn.stdout.trim(), '');
+
+    // 4. stop_hook_active short-circuits immediately
+    const active = runStopHook([
+      {type: 'user', message: {content: 'hi'}},
+      {type: 'assistant', message: {content: [{type: 'text', text: 'Can you relaunch worker-9?'}]}},
+    ], {stop_hook_active: true});
+    assert.equal(active.stdout.trim(), '');
+
+    assert.ok(Date.now() - t0 < 4000, `expected test under 4s, took ${Date.now() - t0} ms`);
+  });
+});
+
+describe('recollector draft checks and optional hooks', () => {
+  let root;
+
+  // Both the working directory and --root point at a disposable project. In particular,
+  // stamp lookup must never discover the repository that contains this test file.
+  function check(args, status = 0, input = '') {
+    const result = spawnSync(process.execPath, [RECOLLECTOR, '--root', root, ...args], {
+      cwd: root, env: TEST_ENV, encoding: 'utf8', input, timeout: 2000,
+    });
+    if (result.error) throw result.error;
+    assert.equal(result.status, status, `${args.join(' ')}\n${result.stdout}${result.stderr}`);
+    return result.stdout;
+  }
+
+  function rule(body = 'Never ask the person to relaunch dormant workers.') {
+    check(['procedure', '--title', 'Worker restart', '--when', 'relaunch, dormant workers', '--body', body]);
+  }
+
+  function send(toolInput, cwd = root) {
+    return check(['hook', 'send'], 0, JSON.stringify({cwd, tool_input: toolInput}));
+  }
+
+  function denied(output) {
+    const result = JSON.parse(output).hookSpecificOutput;
+    assert.equal(result.hookEventName, 'PreToolUse');
+    assert.equal(result.permissionDecision, 'deny');
+    assert.match(result.permissionDecisionReason, /RULE.*\[worker-restart\]/s);
+    return result;
+  }
+
+  const user = content => ({type: 'user', message: {content}});
+  const assistant = text => ({type: 'assistant', message: {content: [{type: 'text', text}]}});
+  const beforeCall = {type: 'assistant', message: {content: [{
+    type: 'tool_use', id: 'before-check', name: 'Bash',
+    input: {command: 'recollector before draft.md'},
+  }]}};
+
+  function stop(entries, extra = {}) {
+    const path = join(root, 'transcript.jsonl');
+    writeFileSync(path, entries.map(entry => JSON.stringify(entry)).join('\n') + '\n');
+    return check(['hook', 'stop'], 0, JSON.stringify({transcript_path: path, ...extra}));
+  }
+
+  beforeEach(() => {
+    root = mkdtempSync(join(tmpdir(), 'recollector-draft-test-'));
+    check(['init']);
+  });
+
+  afterEach(() => {
+    rmSync(root, {recursive: true, force: true});
+  });
+
+  for (const [kind, line, draft] of [
+    ['never', 'Never ask the person to relaunch dormant workers.', 'Please relaunch dormant workers.'],
+    ['only', 'Only the maintainer may relaunch dormant workers.', 'Ask the visitor to relaunch dormant workers.'],
+  ]) {
+    it(`before blocks an unstamped draft touching the ${kind} rule with exit 3`, () => {
+      rule(line);
+      const file = join(root, 'draft.md');
+      writeFileSync(file, draft);
+      const output = check(['before', file], 3);
+      assert.match(output, /RULE \[worker-restart\]/);
+      assert.ok(output.includes(line));
+      assert.match(output, /STOP:/);
+      assert.doesNotMatch(output, /PASS/);
+      assert.match(check(['before', '--stamped', file], 4), /not checked:/);
+    });
+  }
+
+  it('before --ok records the explanation and stamps reviewed text, but edits need a new check', () => {
+    rule();
+    const file = join(root, 'draft.md');
+    writeFileSync(file, 'Please relaunch dormant workers.');
+    check(['before', '--stamped', file], 4);
+    check(['before', file], 3);
+    const why = 'A quoted example in a guide, not a request to the person.';
+    assert.match(check(['before', file, '--ok', why]), /PASS \(stamped [a-f0-9]{10}\)/);
+    assert.equal(check(['before', '--stamped', file]), 'checked\n');
+    assert.ok(readFileSync(join(root, '.recollector-before.tsv'), 'utf8').includes(`ok: ${why}`));
+    writeFileSync(file, 'Please relaunch the dormant workers today.');
+    assert.match(check(['before', '--stamped', file], 4), /not checked:/);
+  });
+
+  it('before accepts text and stdin, and stamps expire after 24 hours', () => {
+    const text = 'The summary is ready.';
+    assert.match(check(['before', text]), /PASS/);
+    assert.equal(check(['before', '--stamped', '-'], 0, text), 'checked\n');
+    assert.match(check(['before', '-'], 0, 'The second summary is ready.'), /PASS/);
+    const stampFile = join(root, '.recollector-before.tsv');
+    const expired = new Date(Date.now() - 25 * 60 * 60 * 1000).toISOString();
+    writeFileSync(stampFile, readFileSync(stampFile, 'utf8').replace(/\t[^\t\n]+\t/g, `\t${expired}\t`));
+    assert.match(check(['before', '--stamped', '-'], 4, text), /not checked:/);
+  });
+
+  it('before keeps stamps in the Git directory when the temporary project is a repository', () => {
+    git(root, ['init', '-q']);
+    assert.match(check(['before', 'The summary is ready.']), /PASS/);
+    assert.ok(existsSync(join(root, '.git', 'recollector-before.tsv')));
+    assert.ok(!existsSync(join(root, '.recollector-before.tsv')));
+    assert.equal(check(['before', '--stamped', 'The summary is ready.']), 'checked\n');
+  });
+
+  it('before excludes settled fact lines from rule matching while checking the rest of the draft', () => {
+    const fact = 'Never ask the person to relaunch dormant workers.';
+    rule(fact);
+    const draft = `SETTLED\n- ${fact}\n\nThe summary is ready.`;
+    check(['before', '-'], 0, draft); // restating the rule obeys it
+    const cite = /recorded (\S+)/.exec(check(['word', fact]))[1];
+    check(['note', cite, fact, '--standing']);
+    const output = check(['before', '-'], 0, draft);
+    assert.match(output, /HOW WE DO IT: no procedure line/);
+    assert.match(output, /SETTLED \(state as fact, never doubt\):/);
+    assert.doesNotMatch(output, /RULE \[|STOP:/);
+    assert.match(output, /PASS/);
+    assert.match(check(['before', '-'], 3, draft + '\n\nPlease relaunch dormant workers.'), /RULE \[worker-restart\]/);
+  });
+
+  it('before excludes settled directives from the ask-specific rule check', () => {
+    rule('Never ask the person to relaunch dormant workers.');
+    const fact = 'Relaunch dormant workers only through the maintainer automation.';
+    const draft = `SETTLED\n- ${fact}\n\nThe summary is ready.`;
+    check(['before', '-'], 3, draft);
+    const cite = /recorded (\S+)/.exec(check(['word', fact]))[1];
+    check(['note', cite, fact, '--standing']);
+    const output = check(['before', '-'], 0, draft);
+    assert.match(output, /HOW WE DO IT: no procedure line/);
+    assert.match(output, /SETTLED \(state as fact, never doubt\):/);
+    assert.doesNotMatch(output, /RULE \[|STOP:/);
+    assert.match(output, /PASS/);
+    assert.equal(check(['before', '--stamped', '-'], 0, draft), 'checked\n');
+    assert.match(check(['before', '-'], 3, draft + '\n\nPlease relaunch dormant workers.'), /RULE \[worker-restart\]/);
+  });
+
+  it('hook send denies an unchecked rule-breaking message and does not stamp the denial', () => {
+    rule();
+    const draft = 'Please relaunch dormant workers.';
+    denied(send({message: draft}));
+    check(['before', '--stamped', '-'], 4, draft);
+    denied(send({message: draft}));
+  });
+
+  it('hook send passes a stamped message unchanged and checks an edited message again', () => {
+    rule();
+    const draft = 'I will relaunch dormant workers myself.';
+    check(['before', draft, '--ok', 'The maintainer performs the restart.']);
+    assert.equal(send({message: draft}), '');
+    denied(send({message: 'Please relaunch dormant workers.'}));
+  });
+
+  it('hook send reads draft files relative to the supplied cwd and preserves individually stamped pieces', () => {
+    rule();
+    const drafts = join(root, 'drafts');
+    mkdirSync(drafts);
+    const file = join(drafts, 'draft.md');
+    writeFileSync(file, 'Please relaunch dormant workers.');
+    denied(send({files: ['draft.md'], caption: 'The summary is ready.'}, drafts));
+    writeFileSync(file, 'I will relaunch dormant workers myself.');
+    check(['before', file, '--ok', 'The maintainer performs the restart.']);
+    assert.equal(send({files: ['draft.md'], caption: 'The summary is ready.'}, drafts), '');
+    assert.equal(send({file_path: 'draft.md'}, drafts), '');
+  });
+
+  it('hook send checks new-session prompts and system prompts as outgoing text', () => {
+    rule();
+    for (const field of ['prompt', 'append_system_prompt']) {
+      denied(send({[field]: 'Please relaunch dormant workers.'}));
+    }
+  });
+
+  it('hook stop stays silent after before in the current turn, across tool results and metadata', () => {
+    rule();
+    check(['before', 'The summary is ready.']);
+    const draft = 'Please relaunch dormant workers.';
+    check(['before', '--stamped', '-'], 4, draft);
+    assert.equal(stop([
+      user('Check the workers.'), beforeCall,
+      user([{type: 'tool_result', tool_use_id: 'before-check', content: 'PASS'}]),
+      {type: 'user', isMeta: true, message: {content: 'Context metadata.'}},
+      assistant(draft),
+    ]), '');
+  });
+
+  it('hook stop does not carry a before check across a new user turn', () => {
+    rule();
+    check(['before', 'The summary is ready.']);
+    for (const [index, content] of ['Check again.', [{type: 'text', text: 'Check again.'}]].entries()) {
+      const output = stop([
+        user('Check the workers.'), beforeCall, assistant('The summary is ready.'),
+        user(content), assistant(`Please relaunch dormant workers for task ${index}.`),
+      ]);
+      const result = JSON.parse(output);
+      assert.equal(result.decision, 'block');
+      assert.match(result.reason, /did not go through `recollector before` this turn/);
+      assert.match(result.reason, /RULE \[worker-restart\]/);
+    }
+  });
+
+  it('hook stop stays silent when an unchecked reply asks nothing, even if it mentions a rule', () => {
+    rule();
+    const draft = 'The relaunch procedure for dormant workers remains unchanged.';
+    assert.equal(stop([user('Report the status.'), assistant(draft)]), '');
+    check(['before', '--stamped', '-'], 4, draft);
+  });
+
+  it('hook stop shows an unchecked rule-breaking ask once and remains silent for its retry', () => {
+    rule();
+    const entries = [user('Report the status.'), assistant('Please relaunch dormant workers.')];
+    const result = JSON.parse(stop(entries));
+    assert.equal(result.decision, 'block');
+    assert.match(result.reason, /RULE \[worker-restart\]/);
+    assert.equal(stop(entries), '');
+  });
+
+  it('hook stop accepts an already stamped reply even without a before tool call in the transcript', () => {
+    rule();
+    const draft = 'Please relaunch dormant workers in the fictional example.';
+    check(['before', draft, '--ok', 'This is a quoted example, not a request to the person.']);
+    assert.equal(stop([user('Provide an example.'), assistant(draft)]), '');
+  });
+
+  it('init --claude-code installs all four hooks and preserves unrelated settings on repeated init', () => {
+    mkdirSync(join(root, '.claude'), {recursive: true});
+    const settingsFile = join(root, '.claude', 'settings.json');
+    const existingStart = {hooks: [{type: 'command', command: 'echo workspace-start'}]};
+    writeFileSync(settingsFile, JSON.stringify({permissions: {allow: ['Read']}, hooks: {SessionStart: [existingStart]}}));
+    assert.match(check(['init', '--claude-code']), /4 hook\(s\) written/);
+    const settings = JSON.parse(readFileSync(settingsFile, 'utf8'));
+    assert.deepEqual(settings.permissions, {allow: ['Read']});
+    assert.deepEqual(settings.hooks.SessionStart[0], existingStart);
+    for (const [event, sub] of [['SessionStart', 'start'], ['UserPromptSubmit', 'prompt'], ['PreToolUse', 'send'], ['Stop', 'stop']]) {
+      const entries = settings.hooks[event].filter(entry => entry.hooks.some(hook => hook.command === `npx recollector hook ${sub}`));
+      assert.equal(entries.length, 1, `one installed ${event} hook`);
+      assert.equal(entries[0].hooks[0].type, 'command');
+      if (event === 'PreToolUse') {
+        assert.match(entries[0].matcher, /SendUserFile/);
+        assert.match(entries[0].matcher, /send_message/);
+        assert.match(entries[0].matcher, /create_session/);
+      }
+    }
+    check(['init', '--claude-code']);
+    assert.deepEqual(JSON.parse(readFileSync(settingsFile, 'utf8')), settings);
   });
 });
