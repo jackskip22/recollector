@@ -302,7 +302,7 @@ describe('recollector standalone CLI', () => {
     assert.ok(existsSync(itemPath));
     assert.match(readFileSync(itemPath, 'utf8'), /status: running/);
 
-    runCmd(root, ['item', 'move', 'prepare-quarterly-budget', '--status', 'waiting-owner', '--next', 'owner approves budget', '--note', 'quotes collected']);
+    runCmd(root, ['item', 'move', 'prepare-quarterly-budget', '--status', 'waiting on the owner', '--next', 'owner approves budget', '--note', 'quotes collected']);
     let body = readFileSync(itemPath, 'utf8');
     assert.match(body, /status: waiting on the owner/);
     assert.match(body, /quotes collected/);
@@ -419,7 +419,7 @@ describe('recollector standalone CLI', () => {
     runCmd(root, ['decide', 'Old schedule rule', '--name', 'old-rule', '--words', cite]);
     runCmd(root, ['decide', 'Use the reviewed schedule', '--name', 'new-rule', '--words', cite, '--supersedes', 'old-rule']);
     runCmd(root, ['procedure', '--name', 'send-newsletter', '--title', 'Send newsletter', '--when', 'sending the weekly issue', '--body', '1. Proofread.\n2. Publish.']);
-    runCmd(root, ['item', 'open', '--name', 'w1', '--title', 'Approve announcement', '--status', 'waiting-owner', '--holder', 'owner', '--next', 'approve draft']);
+    runCmd(root, ['item', 'open', '--name', 'w1', '--title', 'Approve announcement', '--status', 'waiting on the owner', '--holder', 'owner', '--next', 'approve draft']);
     runCmd(root, ['item', 'open', '--name', 'b1', '--title', 'Calendar sync outage', '--status', 'blocked', '--holder', 'ops', '--next', 'switch feed']);
     runCmd(root, ['item', 'open', '--name', 'r1', '--title', 'Draft Q4 roadmap', '--status', 'running', '--holder', 'alice', '--next', 'gather notes']);
     runCmd(root, ['item', 'open', '--name', 'd1', '--title', 'Old task', '--status', 'running', '--holder', 'bob']);
@@ -1860,7 +1860,7 @@ describe('recollector team-on-track core acceptance tests', () => {
       '',
     ].join('\n'));
 
-    runCmd(root, ['decide', 'GOAL: Finish Android and iOS apps', '--name', 'old-mission', '--topics', 'goal', '--pin', '--words', '2026-12-01#w-20261201-090000aa']);
+    runCmd(root, ['decide', 'MISSION: Finish Android and iOS apps', '--name', 'old-mission', '--topics', 'mission', '--pin', '--words', '2026-12-01#w-20261201-090000aa']);
     const oldFile = join(root, 'records', 'decisions', 'old-mission.md');
     writeFileSync(oldFile, readFileSync(oldFile, 'utf8').replace(/^updated: .*$/m, 'updated: 2026-12-01 09:05 UTC'));
 

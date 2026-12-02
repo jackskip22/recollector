@@ -22,16 +22,6 @@ export const DEFAULT_STATUSES = [
 const CLOSED_STATUSES = new Set(['done', 'declined', 'superseded']);
 const CLOCK_GRACE_MS = 5 * 60 * 1000;
 
-const STATUS_ALIASES = new Map([
-  ['waiting', 'waiting on the owner'],
-  ['waiting-owner', 'waiting on the owner'],
-  ['waiting_owner', 'waiting on the owner'],
-  ['waiting-on-the-owner', 'waiting on the owner'],
-  ['waiting on owner', 'waiting on the owner'],
-  ['closed', 'done'],
-  ['ideas', 'idea'],
-]);
-
 export const WORK_KEY_ORDER = [
   'id', 'title', 'area', 'status', 'priority', 'holder', 'where', 'next', 'due', 'done_when',
   'updated', 'status_inferred', 'words', 'tags', 'view', 'section', 'order', 'branches', 'evidence',
@@ -183,17 +173,17 @@ function matchGlob(pattern, text) {
 
 function parseHoldersConfig(rawHolders) {
   if (!rawHolders || typeof rawHolders !== 'object' || Array.isArray(rawHolders)) return null;
-  const agentCadenceMs = parseDurationMs(rawHolders.cadence ?? rawHolders.cadenceHours ?? rawHolders.agentCadence, 2);
-  const peopleCadenceMs = parseDurationMs(rawHolders.peopleCadence ?? rawHolders.peopleCadenceHours, 24);
+  const agentCadenceMs = parseDurationMs(rawHolders.cadence, 2);
+  const peopleCadenceMs = parseDurationMs(rawHolders.peopleCadence, 24);
   const people = Array.isArray(rawHolders.people) ? rawHolders.people.map(s => String(s).trim()).filter(Boolean) : [];
   const branches = Array.isArray(rawHolders.branches) ? rawHolders.branches.map(s => String(s).trim()).filter(Boolean) : [];
   const patterns = [];
-  const rawPat = rawHolders.patterns ?? rawHolders.overrides;
+  const rawPat = rawHolders.patterns;
   if (Array.isArray(rawPat)) {
     for (const entry of rawPat) {
       if (!entry || typeof entry !== 'object') continue;
       const match = String(entry.match || entry.pattern || '').trim();
-      const cadenceMs = parseDurationMs(entry.cadence ?? entry.cadenceHours, null);
+      const cadenceMs = parseDurationMs(entry.cadence, null);
       if (match && cadenceMs) patterns.push({match, cadenceMs});
     }
   } else if (rawPat && typeof rawPat === 'object') {
@@ -473,7 +463,7 @@ export function formatList(arr) {
 export function normalizeStatus(raw, cfg) {
   const text = String(raw || '').trim();
   const lower = text.toLowerCase();
-  return STATUS_ALIASES.get(lower) || cfg?.statuses.find(s => s.toLowerCase() === lower) || text;
+  return cfg?.statuses.find(s => s.toLowerCase() === lower) || text;
 }
 
 // ── File loaders ─────────────────────────────────────────────────────────────
@@ -598,8 +588,8 @@ function hasPersonCite(d, wordsByCite = null) {
 
 function isMissionDecision(d) {
   return d.status === 'live' && d.pin && (
-    d.topics.some(t => /^(?:mission|goal)$/i.test(t)) ||
-    /^(?:MISSION|GOAL)\b/i.test(d.title)
+    d.topics.some(t => /^mission$/i.test(t)) ||
+    /^MISSION\b/i.test(d.title)
   );
 }
 

@@ -42,7 +42,7 @@ keeps four kinds of record and does the noticing:
 - **Work.** Every open thing has a holder and a clock.
 - **Procedures.** How to do a recurring task. A correction or mistake becomes a step that turn. Every message brings up the procedures it touches and the person's order, as information: the tool adds no blockers.
 
-`now` prints the clock, any pinned goal, the work queue, the hand-off and settled decisions. The queue lists untriaged
+`now` prints the clock, the pinned mission, the work queue, the hand-off and settled decisions. The queue lists untriaged
 items and P0/P1 work, and counts P2 work. Items become stale after 2 hours at P0, 8 hours at P1 and 72 hours at P2.
 Use `item update <id> --priority P0|P1|P2` to triage them. A new item tagged `promise` defaults to P0.
 
@@ -81,8 +81,8 @@ render | check | sync
 The tool writes ids and timestamps. `--body -` reads Markdown from stdin. A due date accepts `YYYY-MM-DD`, a clock time in
 the configured timezone or an offset such as `+2h`. Use `--root PATH` to select a project directory.
 
-`decide` writes a decision and copies its cited quotes. `--pin` makes it a settled decision. Add `--topics goal` to a pinned
-decision to show it as the goal in `now`. `note` annotates a recorded quote, including words that decide nothing new.
+`decide` writes a decision and copies its cited quotes. `--pin` makes it a settled decision. Add `--topics mission` to a pinned
+decision, or start its title with MISSION, to show it as the mission in `now`. `note` annotates a recorded quote, including words that decide nothing new.
 Adding `--standing` to `note` also marks that quote's note as a settled fact.
 
 `before` exits 3 when it finds a matching rule and no `--ok` explanation. A passing check exits 0 and stamps the draft.
