@@ -551,17 +551,23 @@ export function loadWords(root, cfg, onlyDate) {
 }
 
 // A standing word is one the person settled: its note is the fact. It stands until a newer word supersedes it.
-export function standingWords(root, cfg, decisions = null) {
-  const pinned = (decisions || loadDecisions(root, cfg).items).filter(d => d.status === 'live' && d.pin && d.id !== 'charter');
+export function standingWords(root, cfg, decisions = null, wordsData = null) {
+  const allDecs = decisions || loadDecisions(root, cfg).items;
+  const words = wordsData || loadWords(root, cfg);
+  const mission = activeMission(allDecs, words.byCite, cfg);
+  const pinned = allDecs
+    .filter(d => d.status === 'live' && d.pin && d.id !== 'charter' && (!isMissionDecision(d) || d.id === mission?.id))
+    .sort((a, b) => compareDecisionsNewestFirst(a, b, words.byCite, cfg));
   const covered = new Set(pinned.flatMap(d => d.words));
-  return [...pinned.map(d => ({cite: d.id, title: d.title, words: d.words})),
-    ...loadWords(root, cfg).allEntries.filter(w => w.standing && !w.supersededBy && !covered.has(w.cite))
-      .map(w => ({cite: w.cite, title: w.note || clip(w.quote, 140), words: [w.cite]}))];
+  return [...pinned.map(d => ({cite: d.id, title: d.title, words: d.words, date: decisionDate(d), isMission: isMissionDecision(d)})),
+    ...words.allEntries.filter(w => w.standing && !w.supersededBy && w.source !== 'relay' && !covered.has(w.cite))
+      .toReversed()
+      .map(w => ({cite: w.cite, title: w.note || clip(w.quote, 140), words: [w.cite], date: w.date, isMission: false}))];
 }
 
 // ── Decisions: the intent. One file per decision: the person's quotes and a small note. ──
 
-const DECISION_KEY_ORDER = ['id', 'title', 'area', 'status', 'pin', 'topics', 'words', 'supersedes', 'superseded_by', 'updated'];
+const DECISION_KEY_ORDER = ['id', 'title', 'area', 'status', 'pin', 'topics', 'words', 'supersedes', 'superseded_by', 'beside', 'updated'];
 
 export function loadDecisions(root, cfg) {
   const items = [];
@@ -569,15 +575,196 @@ export function loadDecisions(root, cfg) {
     const rawText = readFileSync(file, 'utf8');
     const {meta, body, error} = parseFrontMatter(rawText);
     if (error) continue;
+    let mtimeNs = 0n;
+    try { mtimeNs = statSync(file, {bigint: true}).mtimeNs; } catch {}
     items.push({absPath: file, file: posix(relative(root, file)), rawText, meta, body, id: meta.id || basename(file, '.md'),
       title: meta.title || '', area: meta.area || '', status: meta.status || 'live', pin: meta.pin === 'true',
-      topics: parseList(meta.topics), words: parseList(meta.words), updated: meta.updated || ''});
+      topics: parseList(meta.topics), words: parseList(meta.words),
+      supersedes: parseList(meta.supersedes), supersededBy: meta.superseded_by || '',
+      beside: parseList(meta.beside), updated: meta.updated || '', mtimeNs});
   }
   return {items};
 }
 
+function hasPersonCite(d, wordsByCite = null) {
+  const cites = d.words?.length ? d.words : [...extractCitedWordIds(d.body)];
+  if (!cites.length) return false;
+  if (!wordsByCite) return true;
+  return cites.some(c => {
+    const w = wordsByCite.get(c);
+    return !w || w.source !== 'relay';
+  });
+}
+
+function isMissionDecision(d) {
+  return d.status === 'live' && d.pin && (
+    d.topics.some(t => /^(?:mission|goal)$/i.test(t)) ||
+    /^(?:MISSION|GOAL)\b/i.test(d.title)
+  );
+}
+
+function citedWordsTime(d, wordsByCite = null, cfg = null) {
+  let best = null;
+  for (const c of d.words || []) {
+    const w = wordsByCite?.get(c);
+    if (!w || w.source === 'relay') continue;
+    const stamp = w.time || w.date;
+    const ts = parseTimestamp(stamp, 0, cfg?.timezone || '');
+    const ms = ts ? ts.epochMs : 0;
+    if (!best || ms >= best.ms) best = {ms, stamp};
+  }
+  return best ? best.stamp : '';
+}
+
+function activeMission(decisions, wordsByCite = null, cfg = null) {
+  const missions = decisions.filter(isMissionDecision);
+  if (!missions.length) return null;
+  missions.sort((a, b) =>
+    Number(hasPersonCite(b, wordsByCite)) - Number(hasPersonCite(a, wordsByCite)) ||
+    compareDecisionsNewestFirst(a, b, wordsByCite, cfg)
+  );
+  return missions[0];
+}
+
+const RELEASE_TAG_RE = /^(?:v?\d+\.\d+(?:\.\d+)*(?:-[\w.]+)?|release[-_][\w.]+)$/i;
+
+function matchesTagInText(tag, text) {
+  const esc = String(tag || '').replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+  return new RegExp(`(?:^|[^\\p{L}\\p{N}._-])${esc}(?=$|[^\\p{L}\\p{N}._-])`, 'iu').test(String(text || ''));
+}
+
+function isReleaseTag(tag, decisions) {
+  if (RELEASE_TAG_RE.test(String(tag || ''))) return true;
+  const low = String(tag || '').toLowerCase();
+  return decisions.some(d =>
+    d.status === 'live' && d.id !== 'charter' &&
+    d.topics.some(t => t.toLowerCase() === low) &&
+    (d.topics.some(t => t.toLowerCase() === 'scope') || /\bscope\b/i.test(d.title))
+  );
+}
+
+function releaseScopeDecisions(tag, decisions, wordsByCite = null, cfg = null) {
+  const low = String(tag || '').toLowerCase();
+  const matches = decisions.filter(d =>
+    d.status === 'live' && d.id !== 'charter' &&
+    (d.topics.some(t => t.toLowerCase() === low) || matchesTagInText(tag, d.title))
+  );
+  if (!matches.length) return [];
+  const isScope = d => d.topics.some(t => t.toLowerCase() === 'scope') || /\bscope\b/i.test(d.title);
+  const explicit = matches.filter(isScope);
+  return (explicit.length ? explicit : matches).sort((a, b) =>
+    Number(hasPersonCite(b, wordsByCite)) - Number(hasPersonCite(a, wordsByCite)) ||
+    Number(b.topics.some(t => t.toLowerCase() === low)) - Number(a.topics.some(t => t.toLowerCase() === low)) ||
+    compareDecisionsNewestFirst(a, b, wordsByCite, cfg)
+  );
+}
+
+function printReleaseScope(root, cfg, id, action, tags, updateCites) {
+  const decisions = loadDecisions(root, cfg).items;
+  const relTags = tags.filter(t => isReleaseTag(t, decisions));
+  if (!relTags.length) return;
+  const {byCite} = loadWords(root, cfg);
+  const personUpdateWords = updateCites.map(c => byCite.get(c)).filter(w => w && w.source !== 'relay');
+  for (const rel of relTags) {
+    const scopes = releaseScopeDecisions(rel, decisions, byCite, cfg);
+    console.log(`RELEASE SCOPE (${rel} — ${action} ${id}):`);
+    if (scopes.length) {
+      for (const d of scopes.slice(0, 3)) {
+        const date = decisionDate(d);
+        console.log(`- ${d.title} [${d.id}${date ? `, ${date}` : ''}]`);
+        const scopeWords = d.words.map(c => byCite.get(c)).filter(w => w && w.source !== 'relay');
+        if (scopeWords.length) {
+          for (const w of scopeWords) console.log(`    > "${w.quote}" (${w.cite}, ${w.time || w.date})`);
+        } else {
+          const quote = /^> ?(.+)$/m.exec(d.body)?.[1];
+          if (quote) console.log(`    > ${quote}`);
+          else console.log('    (scope decision: no words cited)');
+        }
+      }
+    } else {
+      console.log(`- no scope decision recorded for ${rel}`);
+    }
+    if (personUpdateWords.length) {
+      for (const w of personUpdateWords) console.log(`- words for ${action}: "${w.quote}" (${w.cite}, ${w.time || w.date})`);
+    } else {
+      console.log(`- words for ${action}: no words cited`);
+    }
+  }
+}
+
+function decisionDate(d) {
+  return (d.updated || '').slice(0, 10) || (d.words?.[0] || '').slice(0, 10) || '';
+}
+
+function decisionUpdatedMs(d, cfg = null) {
+  const stamp = d.updated || '';
+  if (!stamp) return null;
+  const ts = parseTimestamp(stamp, 0, cfg?.timezone || '');
+  return ts ? ts.epochMs : null;
+}
+
+function decisionCitedMs(d, wordsByCite = null, cfg = null) {
+  let best = null;
+  for (const c of d.words || []) {
+    const w = wordsByCite?.get(c);
+    if (!w || w.source === 'relay') continue;
+    const ts = parseTimestamp(w.time || w.date, 0, cfg?.timezone || '');
+    if (ts && (best === null || ts.epochMs > best)) best = ts.epochMs;
+  }
+  return best;
+}
+
+function compareDecisionsNewestFirst(a, b, wordsByCite = null, cfg = null) {
+  const au = decisionUpdatedMs(a, cfg), bu = decisionUpdatedMs(b, cfg);
+  if (au !== null && bu !== null && au !== bu) return bu - au;
+  if (au !== null && bu === null) return -1;
+  if (au === null && bu !== null) return 1;
+  const ac = decisionCitedMs(a, wordsByCite, cfg), bc = decisionCitedMs(b, wordsByCite, cfg);
+  if (ac !== null && bc !== null && ac !== bc) return bc - ac;
+  if (a.mtimeNs !== undefined && b.mtimeNs !== undefined && a.mtimeNs !== b.mtimeNs) {
+    return b.mtimeNs > a.mtimeNs ? 1 : -1;
+  }
+  return String(b.updated || '').localeCompare(String(a.updated || '')) || a.id.localeCompare(b.id);
+}
+
+function decisionsAreBeside(a, b) {
+  return a.beside.includes(b.id) || b.beside.includes(a.id) || a.beside.includes('true') || b.beside.includes('true');
+}
+
+function sameTopicConflicts(decisions, wordsByCite = null, cfg = null) {
+  const byTopic = new Map();
+  for (const d of decisions) {
+    if (d.status !== 'live' || d.id === 'charter') continue;
+    for (const raw of d.topics) {
+      const t = raw.toLowerCase();
+      if (!t) continue;
+      if (!byTopic.has(t)) byTopic.set(t, []);
+      byTopic.get(t).push(d);
+    }
+  }
+  const pairs = new Map();
+  for (const [topic, list] of byTopic) {
+    if (list.length < 2) continue;
+    for (let i = 0; i < list.length; i++) {
+      for (let j = i + 1; j < list.length; j++) {
+        const a = list[i], b = list[j];
+        if (decisionsAreBeside(a, b)) continue;
+        const key = a.id < b.id ? `${a.id}\0${b.id}` : `${b.id}\0${a.id}`;
+        let entry = pairs.get(key);
+        if (!entry) {
+          const [newer, older] = compareDecisionsNewestFirst(a, b, wordsByCite, cfg) <= 0 ? [a, b] : [b, a];
+          entry = {newer, older, topics: []};
+          pairs.set(key, entry);
+        }
+        if (!entry.topics.includes(topic)) entry.topics.push(topic);
+      }
+    }
+  }
+  return [...pairs.values()].sort((x, y) => compareDecisionsNewestFirst(x.newer, y.newer, wordsByCite, cfg));
+}
+
 const stemOf = w => (w.length > 3 ? w.replace(/(?:ing|ed|es|s|e)$/, '') : w);
-const topicTokens = text => { const s = String(text || ''); return (/[^\x00-\x7f]/.test(s) ? searchText(s).match(/[\p{L}\p{N}$]{2,}/gu) : s.toLowerCase().match(/[a-z0-9$]{2,}/g)) || []; };
+const topicTokens = text => { const s = String(text || ''); return (/[^\x00-\x7f]/.test(s) ? searchText(s).match(/\d+(?:\.\d+)+|[\p{L}\p{N}$]{2,}/gu) : s.toLowerCase().match(/\d+(?:\.\d+)+|[a-z0-9$]{2,}/g)) || []; };
 const textStems = text => new Set(topicTokens(text).map(stemOf));
 
 // Each term of a question becomes a group: the term and the other words the project uses for it (config `synonyms`).
@@ -598,27 +785,39 @@ function topicGroups(text, cfg) {
 
 const sharedGroups = (groups, text) => { const have = textStems(text); return groups.filter(g => g.some(s => have.has(s))).length; };
 
-export function findDecisions(root, cfg, text, {all = false, skip = [], decisions = null} = {}) {
+export function findDecisions(root, cfg, text, {all = false, skip = [], decisions = null, wordsByCite = null} = {}) {
   const groups = topicGroups(text, cfg);
+  if (!groups.length) return [];
+  const byCite = wordsByCite || loadWords(root, cfg).byCite;
   const out = [];
-  for (const d of groups.length ? (decisions || loadDecisions(root, cfg).items) : []) {
+  for (const d of (decisions || loadDecisions(root, cfg).items)) {
     if ((!all && d.status !== 'live') || skip.includes(d.id) || d.id === 'charter') continue;
     const head = textStems(`${d.title} ${d.topics.join(' ')} ${d.area}`);
     const body = textStems(d.body);
     let score = 0;
     for (const g of groups) score += g.some(s => head.has(s)) ? 3 : g.some(s => body.has(s)) ? 1 : 0;
-    if (score) out.push({d, score: score + (d.pin ? 3 : 0)}); // a pinned decision is settled: it leads whenever it matches
+    if (score) out.push({d, cited: hasPersonCite(d, byCite), score: score + (d.pin ? 3 : 0)}); // a pinned decision is settled: it leads whenever it matches
   }
-  return out.sort((a, b) => b.score - a.score || String(b.d.updated).localeCompare(String(a.d.updated))).map(x => x.d);
+  return out.sort((a, b) =>
+    Number(b.cited) - Number(a.cited) ||
+    b.score - a.score ||
+    compareDecisionsNewestFirst(a.d, b.d, byCite, cfg)
+  ).map(x => x.d);
 }
 
-function printDecided(root, cfg, text, {limit = 8, all = false, skip = [], head = "DECIDED (the person's live decisions on this, best match first. State them as facts and never re-ask)"} = {}) {
-  const found = findDecisions(root, cfg, text, {all, skip});
+function printDecided(root, cfg, text, {limit = 8, all = false, skip = [], decisions = null, wordsByCite = null, head = "DECIDED (the person's live decisions on this, best match first. State them as facts and never re-ask)"} = {}) {
+  const byCite = wordsByCite || loadWords(root, cfg).byCite;
+  const found = findDecisions(root, cfg, text, {all, skip, decisions, wordsByCite: byCite});
   if (!found.length) return 0;
   console.log(`${head}:`);
   for (const d of found.slice(0, limit)) {
     const quote = /^> ?(.+)$/m.exec(d.body)?.[1] || '';
-    console.log(`- ${d.title} [${d.id}${d.status !== 'live' ? `, ${d.status}` : ''}, ${d.updated.slice(0, 10)}]`);
+    const parts = [d.id];
+    if (d.status !== 'live') parts.push(d.status);
+    if (!hasPersonCite(d, byCite)) parts.push("lead's call");
+    const date = decisionDate(d);
+    if (date) parts.push(date);
+    console.log(`- ${d.title} [${parts.join(', ')}]`);
     if (quote) console.log(`    ${clip(quote, 200)}`);
   }
   if (found.length > limit) console.log(`  + ${found.length - limit} more: use fewer or rarer words`);
@@ -631,7 +830,7 @@ function cmdDecide(root, cfg, flags, pos) {
   const now = nowInZone(cfg);
   const title = pos.join(' ').replace(/\s+/g, ' ').trim();
   const name = optionText(flags.name);
-  if (!title && !name) fail('usage: recollector decide "<the decision in one line>" --words CITES [--topics a,b] [--area AREA] [--supersedes ID] [--pin] [--name ID] [--body -]');
+  if (!title && !name) fail('usage: recollector decide "<the decision in one line>" --words CITES [--topics a,b] [--area AREA] [--supersedes ID] [--beside [ID]] [--pin] [--name ID] [--body -]');
   const id = slugify(name || title);
   const dir = join(root, cfg.recordsDir, 'decisions');
   const file = join(dir, `${id}.md`);
@@ -639,15 +838,45 @@ function cmdDecide(root, cfg, flags, pos) {
   if (!prev && !title) fail(`decision not found: ${id}`);
   const cites = parseList(optionText(flags.words));
   const byCite = citedWords(root, cfg, cites);
+  const wordsMap = cites.length ? byCite : null;
+  const personCites = [];
+  for (const cite of cites) {
+    const w = byCite.get(cite);
+    if (w && w.source === 'relay') {
+      console.warn(`Warning: ${cite} is a relay (source: relay), not the person's words — not quoted`);
+      continue;
+    }
+    personCites.push(cite);
+  }
   const old = parseList(optionText(flags.supersedes)).map(o => slugify(o));
+  const topicsList = parseList(formatList([...parseList(prev?.meta.topics), ...parseList(optionText(flags.topics))]));
+  const topicSet = new Set(topicsList.map(t => t.toLowerCase()));
+  const existingLive = loadDecisions(root, cfg).items
+    .filter(d => d.status === 'live' && d.id !== id && !old.includes(d.id) && d.id !== 'charter');
+  const sameTopicBefore = topicSet.size
+    ? existingLive.filter(d => d.topics.some(t => topicSet.has(t.toLowerCase())))
+        .sort((a, b) => compareDecisionsNewestFirst(a, b, wordsMap, cfg))
+    : [];
+  const besideIds = [];
+  if (flags.beside !== undefined) {
+    if (flags.beside === true) besideIds.push(...sameTopicBefore.map(d => d.id));
+    else {
+      for (const b of parseList(optionText(flags.beside)).map(o => slugify(o))) {
+        if (!existsSync(join(dir, `${b}.md`))) console.warn(`Warning: no decision ${b} to sit beside`);
+        besideIds.push(b);
+      }
+    }
+  }
   const meta = {...prev?.meta, id, title: title || prev.meta.title, area: optionText(flags.area) || prev?.meta.area || cfg.areas[0], status: 'live',
-    topics: formatList([...parseList(prev?.meta.topics), ...parseList(optionText(flags.topics))]),
-    words: formatList([...parseList(prev?.meta.words), ...cites]),
-    supersedes: formatList([...parseList(prev?.meta.supersedes), ...old]), updated: now.stamp};
+    topics: formatList(topicsList),
+    words: formatList([...parseList(prev?.meta.words), ...personCites]),
+    supersedes: formatList([...parseList(prev?.meta.supersedes), ...old]),
+    beside: formatList([...parseList(prev?.meta.beside), ...besideIds]),
+    updated: now.stamp};
   if (flags.pin !== undefined) meta.pin = flags.pin === true || flags.pin === 'true' ? 'true' : '';
   delete meta.superseded_by;
   let body = flags.body !== undefined ? optionBody(flags.body) : (prev?.body.trim() || '');
-  for (const cite of cites) {
+  for (const cite of personCites) {
     const w = byCite.get(cite);
     if (w && !body.includes(cite)) body += `${body ? '\n\n' : ''}> "${clip(w.quote, 400)}" (${cite}, ${w.time || w.date})`;
   }
@@ -658,12 +887,28 @@ function cmdDecide(root, cfg, flags, pos) {
     const gone = parseFrontMatter(readFileSync(path, 'utf8'));
     writeFileAtomic(path, serializeFrontMatter({...gone.meta, status: 'superseded', superseded_by: id, updated: now.stamp}, gone.body, DECISION_KEY_ORDER));
   }
-  console.log(`decided ${id}${old.length ? ` (supersedes ${old.join(', ')})` : ''} (${now.stamp})`);
+  const rels = [
+    ...(old.length ? [`supersedes ${old.join(', ')}`] : []),
+    ...(besideIds.length ? [`beside ${besideIds.join(', ')}`] : []),
+  ];
+  console.log(`decided ${id}${rels.length ? ` (${rels.join('; ')})` : ''} (${now.stamp})`);
   // A reminder, never a hold: the agent puts the decision into the procedure for the work that could break it.
-  markLesson(root, {cite: cites[0] || id, decision: id});
+  markLesson(root, {cite: personCites[0] || id, decision: id});
   console.log(`PROCEDURE: put this decision into the procedure for the work that could break it, this turn (recollector procedure update <id> --body ...).`);
   if (meta.title.length > 140) console.warn('Warning: say the decision in under 140 characters. The quotes carry the rest.');
-  printDecided(root, cfg, meta.title, {limit: 5, skip: [id, ...old], head: `NEAR (still live. If ${id} replaces one: recollector decide --name ${id} --supersedes <id>)`});
+  const savedBeside = parseList(meta.beside);
+  if (sameTopicBefore.length) {
+    const settled = sameTopicBefore.every(d => savedBeside.includes(d.id) || d.beside.includes(id) || savedBeside.includes('true') || d.beside.includes('true'));
+    const shared = [...new Set(sameTopicBefore.flatMap(d => d.topics.filter(t => topicSet.has(t.toLowerCase()))))].join(', ');
+    console.log(settled
+      ? `SAME TOPIC (live beside ${id} on ${shared}):`
+      : `SAME TOPIC (still live on ${shared}; settle with: recollector decide --name ${id} --supersedes <id> or --beside <id>):`);
+    for (const d of sameTopicBefore) {
+      const date = decisionDate(d);
+      console.log(`- ${d.title} [${d.id}${date ? `, ${date}` : ''}]`);
+    }
+  }
+  printDecided(root, cfg, meta.title, {limit: 5, skip: [id, ...old, ...sameTopicBefore.map(d => d.id)], wordsByCite: wordsMap, head: `NEAR (still live. If ${id} replaces one: recollector decide --name ${id} --supersedes <id>)`});
 }
 
 // Keys never reach a record: known key shapes, and any long unbroken mixed token. Extend with config `secretPatterns`.
@@ -766,7 +1011,7 @@ function loadRecentWords(root, cfg, days) {
   if (entries.some(e => e.isDirectory() || (e.isFile() && e.name.endsWith('.md') && !/^\d{4}-\d{2}-\d{2}\.md$/.test(e.name)))) {
     const {byDay} = loadWords(root, cfg);
     const recentDates = [...byDay.keys()].sort().reverse().slice(0, days);
-    const recentWords = recentDates.flatMap(date => byDay.get(date).entries.toReversed());
+    const recentWords = recentDates.flatMap(date => byDay.get(date).entries.filter(w => w.source !== 'relay').toReversed());
     return {recentDates, recentWords};
   }
   const dates = entries
@@ -780,8 +1025,11 @@ function loadRecentWords(root, cfg, days) {
   for (const d of dates) {
     const dayData = loadWords(root, cfg, d).byDay.get(d);
     if (dayData) {
-      recentDates.push(d);
-      recentWords.push(...dayData.entries.toReversed());
+      const own = dayData.entries.filter(w => w.source !== 'relay');
+      if (own.length) {
+        recentDates.push(d);
+        recentWords.push(...own.toReversed());
+      }
     }
   }
   return {recentDates, recentWords};
@@ -1191,8 +1439,9 @@ function cmdBrief(root, cfg, flags, pos, hooks) {
   const limit = flags.limit === undefined ? 24 : Number(flags.limit);
   if (!Number.isInteger(limit) || limit < 1) fail('--limit must be a positive integer');
   const now = nowInZone(cfg);
+  const wordsData = loadWords(root, cfg);
   const candidates = [];
-  printDecided(root, cfg, query, {limit: 8, all: includeAll});
+  printDecided(root, cfg, query, {limit: 8, all: includeAll, wordsByCite: wordsData.byCite});
 
   for (const p of loadProcedures(root, cfg).items) {
     candidates.push({...p, kind: 'procedure', label: 'PROCEDURE', date: p.updated.slice(0, 10)});
@@ -1208,9 +1457,9 @@ function cmdBrief(root, cfg, flags, pos, hooks) {
       date: w.updated.slice(0, 10),
     });
   }
-  for (const w of loadWords(root, cfg).allEntries) {
-    if (w.supersededBy && !includeAll) continue;
-    candidates.push({...w, id: w.cite, kind: 'words', title: w.note, label: w.standing ? 'WORDS standing' : 'WORDS', body: [w.context, w.quote].join('\n')});
+  for (const w of wordsData.allEntries) {
+    if ((w.supersededBy || w.source === 'relay') && !includeAll) continue;
+    candidates.push({...w, id: w.cite, kind: 'words', title: w.note, label: w.source === 'relay' ? 'RELAY' : w.standing ? 'WORDS standing' : 'WORDS', body: [w.context, w.quote].join('\n')});
   }
   candidates.push(...loadConfiguredLogs(root, cfg, {includeAll, now}));
   candidates.push(...(hooks?.extraBrief?.(root, cfg, {includeAll, now}) || []));
@@ -1671,6 +1920,8 @@ export function looseEnds(root, cfg, now, items, words, preloaded = null) {
   }
 
   const procedureItems = preloaded?.procedureItems || loadProcedures(root, cfg).items;
+  const decisions = preloaded?.decisions || loadDecisions(root, cfg).items;
+  const wordsByCite = preloaded?.wordsByCite || null;
   const workById = new Map(items.map(w => [w.id, w]));
   const lastDay = words.length ? words[0].date : '';
   const wordDays = [...new Set(words.flatMap(w => [w.date, w.date.replaceAll('-', '')]))];
@@ -1687,14 +1938,14 @@ export function looseEnds(root, cfg, now, items, words, preloaded = null) {
     };
     for (const w of items) collectRecord(w, 'work');
     for (const p of procedureItems) collectRecord(p, 'procedure');
-    for (const d of loadDecisions(root, cfg).items) collectRecord(d, 'decision');
+    for (const d of decisions) collectRecord(d, 'decision');
   }
 
   const uncited = words
     .map((w, idx) => ({w, idx}))
     // A word the prompt hook recorded was answered as it landed (the hook prints DECIDED and asks for the decision then).
     // Listing it again buried the real loose ends. Words recorded by hand still wait for a note.
-    .filter(({w}) => !w.note && !cited.has(w.cite) && w.source !== 'prompt')
+    .filter(({w}) => !w.note && !cited.has(w.cite) && w.source !== 'prompt' && w.source !== 'relay')
     .map(({w, idx}) => {
       const ts = parseTimestamp(w.time || w.date, now.offsetMs, cfg.timezone);
       return {
@@ -1841,6 +2092,15 @@ export function looseEnds(root, cfg, now, items, words, preloaded = null) {
   arrivalEnds.sort((a, b) => a.epochMs - b.epochMs || a.text.localeCompare(b.text));
   ends.push(...arrivalEnds);
 
+  // Unsettled same-topic live decisions: two live decisions on the same topic without --supersedes or --beside.
+  for (const {newer, older, topics} of sameTopicConflicts(decisions, wordsByCite, cfg)) {
+    const nd = decisionDate(newer), od = decisionDate(older);
+    ends.push({
+      kind: 'conflict',
+      text: `two live decisions on ${topics.join(', ')}: ${newer.id}${nd ? ` (${nd})` : ''} and ${older.id}${od ? ` (${od})` : ''}: recollector decide --name ${newer.id} --supersedes ${older.id} (or --beside ${older.id})`,
+    });
+  }
+
   // Parked without the user's word: a parked item whose record cites none of the user's words. Only the user's parks are deliberate.
   const parked = items.filter(w => w.status === 'parked' && !/\d{4}-\d{2}-\d{2}#w-|\bw-\d{8}-\d+/.test(w.rawText || `${w.body || ''}\n${Object.values(w.meta || {}).join('\n')}`));
   if (parked.length) {
@@ -1849,7 +2109,7 @@ export function looseEnds(root, cfg, now, items, words, preloaded = null) {
       text: `parked without the user's word: ${parked.length} item${parked.length === 1 ? '' : 's'} (e.g. ${parked.slice(0, 3).map(w => w.id).join(', ')}): recollector item update ${parked[0].id} --words <cite>`,
     });
   }
-  const rank = {uncited: 0, silent: 1, unassessed: 2, overdue: 3, untouched: 4, unmerged: 5, parked: 6};
+  const rank = {conflict: 0, uncited: 1, silent: 2, unassessed: 3, overdue: 4, untouched: 5, unmerged: 6, parked: 7};
   ends.sort((a, b) => (rank[a.kind] ?? 9) - (rank[b.kind] ?? 9));
   return ends;
 }
@@ -1859,10 +2119,10 @@ export function looseEnds(root, cfg, now, items, words, preloaded = null) {
 function cmdAsk(root, cfg, flags, rest) {
   const terms = rest.join(' ').toLowerCase().split(/\s+/).filter(Boolean);
   if (!terms.length) fail('ask needs words: recollector ask <what you would ask the user>');
-  const {allEntries} = loadWords(root, cfg);
-  const decided = printDecided(root, cfg, rest.join(' '), {limit: 8});
+  const {allEntries, byCite} = loadWords(root, cfg);
+  const decided = printDecided(root, cfg, rest.join(' '), {limit: 8, wordsByCite: byCite});
   const groups = topicGroups(rest.join(' '), cfg);
-  const words = allEntries.filter(w => !w.supersededBy)
+  const words = allEntries.filter(w => !w.supersededBy && w.source !== 'relay')
     .map(w => ({w, n: sharedGroups(groups, `${w.quote}\n${w.context}\n${w.note}`)})).filter(x => x.n > 0)
     .sort((a, b) => b.n - a.n || `${b.w.date} ${b.w.time}`.localeCompare(`${a.w.date} ${a.w.time}`)).map(x => x.w);
   const limit = Number(flags.limit) || 12;
@@ -1898,7 +2158,9 @@ async function cmdNow(root, cfg, flags) {
 
   const workItems = loadWork(root, cfg).items;
   const procedureItems = loadProcedures(root, cfg).items;
-  const standing = standingWords(root, cfg);
+  const allDecisions = loadDecisions(root, cfg).items;
+  const wordsData = loadWords(root, cfg);
+  const standing = standingWords(root, cfg, allDecisions, wordsData).filter(s => !s.isMission);
   const byStatus = Map.groupBy(workItems.filter(w => isLiveWork(w, cfg)), w => w.status);
   const waiting = byStatus.get('waiting on the owner') || [];
   const blocked = byStatus.get('blocked') || [];
@@ -1916,12 +2178,44 @@ async function cmdNow(root, cfg, flags) {
   const task = w => `${w.title}${w.next ? ` -> ${w.next}` : ''}`;
 
   console.log(`recollector now — ${now.stamp}`);
-  // The person's goal before anything else: a live pinned decision with the topic `goal` ("if you didn't know that's
-  // the goal then our open work and intent system isn't working"). Every turn works toward it and every message reports on it.
-  const goals = loadDecisions(root, cfg).items.filter(d => d.status === 'live' && d.pin && d.topics.includes('goal'));
-  if (goals.length) {
-    console.log("GOAL (the person's, in force: work toward it every turn and report against it in every message):");
-    for (const g of goals) console.log(`  ${g.title} [${g.id}, ${g.words.join(', ')}]`);
+  // Exactly one pinned MISSION prints, the newest, with the time of its cited words.
+  const mission = activeMission(allDecisions, wordsData.byCite, cfg);
+  if (mission) {
+    const wordTime = citedWordsTime(mission, wordsData.byCite, cfg);
+    const parts = [mission.id, wordTime || mission.updated || 'undated'];
+    if (mission.words.length) parts.push(mission.words.join(', '));
+    console.log(`MISSION (${wordTime ? `words ${wordTime}` : 'no words cited'}):`);
+    console.log(`  ${mission.title} [${parts.join(', ')}]`);
+  }
+  const parkedItems = workItems.filter(w => isLiveWork(w, cfg) && w.status === 'parked');
+  if (parkedItems.length) {
+    const sortedParked = [...parkedItems].sort((a, b) =>
+      (latestItemTimestamp(b, now, cfg)?.epochMs ?? 0) - (latestItemTimestamp(a, now, cfg)?.epochMs ?? 0) ||
+      a.id.localeCompare(b.id)
+    );
+    console.log(`WAITS (${sortedParked.length} parked):`);
+    for (const w of sortedParked) {
+      const ts = latestItemTimestamp(w, now, cfg);
+      const date = ts ? ts.stamp.slice(0, 10) : (w.updated || '').slice(0, 10);
+      console.log(`- ${date ? `${date} ` : ''}${w.title} [${w.id}]${w.next ? ` -> ${w.next}` : ''}`);
+    }
+  }
+  {
+    const releaseCounts = new Map();
+    for (const w of workItems) {
+      if (['declined', 'superseded'].includes(w.status)) continue;
+      for (const t of w.tags) {
+        if (!isReleaseTag(t, allDecisions)) continue;
+        const key = t.toLowerCase();
+        if (!releaseCounts.has(key)) releaseCounts.set(key, {label: t, total: 0, notDone: 0});
+        const rec = releaseCounts.get(key);
+        rec.total++;
+        if (w.status !== 'done') rec.notDone++;
+      }
+    }
+    for (const {label, total, notDone} of [...releaseCounts.values()].sort((a, b) => b.label.localeCompare(a.label))) {
+      console.log(`${label}: ${total} in scope, ${notDone} not done`);
+    }
   }
   { const owed = lessonOwed(root, cfg); if (owed) console.log(owedLine(owed)); }
   { const tally = beforeTally(root); if (tally.passed + tally.stopped + tally.waved) console.log(`BEFORE (24h): ${tally.passed} passed, ${tally.stopped} stopped, ${tally.waved} waved through with --ok${tally.by.size ? `. Stops by procedure: ${[...tally.by].sort((a, b) => b[1] - a[1]).map(([id, n]) => `${id} ${n}`).join(', ')}` : ''}`); }
@@ -1935,7 +2229,7 @@ async function cmdNow(root, cfg, flags) {
   // The triage queue: every live item has a priority, a holder and a last-touched
   // time. Untriaged and stale items lead. A promise to the person (tag `promise`) closes only when they have it.
   {
-    const live = loadWork(root, cfg).items.filter(w => isLiveWork(w, cfg) && !['parked', 'idea'].includes(w.status));
+    const live = workItems.filter(w => isLiveWork(w, cfg) && !['parked', 'idea'].includes(w.status));
     const hoursSince = w => { const ts = latestItemTimestamp(w, now, cfg); return ts ? (now.epochMs - ts.epochMs) / 3600000 : Infinity; };
     const stamp = now.stamp.slice(0, 16);
     const line = w => {
@@ -1968,16 +2262,64 @@ async function cmdNow(root, cfg, flags) {
     for (const line of lines.slice(0, 150)) console.log(`  ${line}`);
     if (lines.length > 150) console.log(`  ... (${lines.length - 150} more lines in ${cfg.handoff})`);
   }
-  const decisions = loadDecisions(root, cfg).items.filter(d => d.status === 'live');
-  const charter = decisions.find(d => d.id === 'charter');
+  const nonCharter = allDecisions.filter(d => d.id !== 'charter');
+  const liveDecisions = nonCharter.filter(d => d.status === 'live');
+  const charter = allDecisions.find(d => d.status === 'live' && d.id === 'charter');
   if (charter) {
     console.log(`WHAT WE ARE BUILDING (${charter.file}, read whole):`);
     for (const line of charter.body.trim().split('\n').slice(0, 40)) console.log(`  ${line}`);
   }
-  if (standing.length) printList('STANDING (the person settled these: state them as facts, never doubt or re-ask them)', standing, 25, s => `- ${s.title} (${s.cite})`);
-  if (decisions.length) {
-    const areas = [...Map.groupBy(decisions, d => d.area || 'general')].map(([area, list]) => `${area} ${list.length}`).join(', ');
-    console.log(`DECIDED (${decisions.length} live: ${areas}). Before you touch a topic or speak to the person about it: recollector brief <topic>`);
+  if (standing.length) printList('STANDING (the person settled these: state them as facts, never doubt or re-ask them)', standing, 25, s => `- ${s.date ? `${s.date} ` : ''}${s.title} (${s.cite})`);
+
+  // Decisions: made or retired since the caller's last `now` (default 24h), plus live decisions sharing a tag with
+  // items the caller holds. Everything else is a count reached by `brief`. Newest first, dated.
+  const caller = optionText(flags.holder) || optionText(flags.as) || String(process.env.RECOLLECTOR_HOLDER || cfg.raw.holder || '').trim();
+  const callerKey = caller ? slugify(caller, 48) : 'default';
+  const callerLow = caller.toLowerCase();
+  const lastNowMs = readLastNowMs(root, callerKey);
+  const sinceMs = lastNowMs ?? (now.epochMs - 24 * 3600000);
+  const heldItems = workItems.filter(w => {
+    if (!isLiveWork(w, cfg) || ['parked', 'idea'].includes(w.status)) return false;
+    const rawH = String(w.holder || '').trim();
+    if (!caller) return Boolean(rawH);
+    const pH = primaryHolder(rawH, cfg);
+    return rawH.toLowerCase() === callerLow || pH.toLowerCase() === callerLow || slugify(pH, 48) === callerKey;
+  });
+  const heldTags = new Set(heldItems.flatMap(w => w.tags.map(t => t.toLowerCase())).filter(Boolean));
+  const isChangedSince = d => {
+    if (isMissionDecision(d)) return false;
+    const uMs = decisionUpdatedMs(d, cfg);
+    if (uMs !== null) {
+      const uMin = Math.floor(uMs / 60000), sMin = Math.floor(sinceMs / 60000);
+      if (uMin !== sMin) return uMin > sMin;
+      return lastNowMs !== null ? Number(d.mtimeNs / 1000000n) > lastNowMs : uMs >= sinceMs;
+    }
+    const cMs = decisionCitedMs(d, wordsData.byCite, cfg);
+    if (cMs !== null) return cMs >= sinceMs;
+    return lastNowMs !== null && Number(d.mtimeNs / 1000000n) > lastNowMs;
+  };
+  const otherLive = liveDecisions.filter(d => !isMissionDecision(d));
+  const changedDecs = nonCharter.filter(isChangedSince);
+  const changedIds = new Set(changedDecs.map(d => d.id));
+  const heldDecs = otherLive.filter(d => !changedIds.has(d.id) && [...d.topics, ...parseList(d.meta?.tags)].some(t => heldTags.has(t.toLowerCase())));
+  const heldIds = new Set(heldDecs.map(d => d.id));
+  const shownDecs = [...changedDecs, ...heldDecs].sort((a, b) => compareDecisionsNewestFirst(a, b, wordsData.byCite, cfg));
+  const shownIds = new Set(shownDecs.map(d => d.id));
+  const moreDecs = otherLive.filter(d => !shownIds.has(d.id)).length;
+  if (liveDecisions.length || shownDecs.length) {
+    const areas = [...Map.groupBy(liveDecisions, d => d.area || 'general')].map(([area, list]) => `${area} ${list.length}`).join(', ');
+    console.log(`DECIDED (${liveDecisions.length} live${areas ? `: ${areas}` : ''}):`);
+    for (const d of shownDecs) {
+      const tags = [];
+      if (d.status !== 'live') tags.push(d.supersededBy ? `retired by ${d.supersededBy}` : d.status);
+      else if (changedIds.has(d.id)) tags.push('new');
+      if (heldIds.has(d.id)) tags.push('held');
+      if (!hasPersonCite(d, wordsData.byCite)) tags.push("lead's call");
+      const date = decisionDate(d);
+      console.log(`- ${date ? `${date} ` : ''}${d.title} [${d.id}${tags.length ? `, ${tags.join(', ')}` : ''}]`);
+    }
+    if (moreDecs > 0) console.log(`  + ${moreDecs} more: recollector brief <topic>`);
+    else if (!shownDecs.length) console.log('  (none changed; recollector brief <topic>)');
   }
 
   if (full) {
@@ -1988,7 +2330,7 @@ async function cmdNow(root, cfg, flags) {
     console.log(`BLOCKED (${blocked.length}): ${blocked.length ? 'recollector now --full' : 'none'}`);
   }
 
-  const ends = looseEnds(root, cfg, now, workItems, recentWords, {procedureItems, gitState});
+  const ends = looseEnds(root, cfg, now, workItems, recentWords, {procedureItems, gitState, decisions: allDecisions, wordsByCite: wordsData.byCite});
   if (ends.length) {
     console.log(`LOOSE ENDS (${ends.length}):`);
     if (full) {
@@ -2027,7 +2369,7 @@ async function cmdNow(root, cfg, flags) {
   }
 
   const ideas = byStatus.get('idea') || [];
-  for (const status of ['waiting on the owner', 'blocked', 'running', 'idea']) byStatus.delete(status);
+  for (const status of ['waiting on the owner', 'blocked', 'running', 'idea', 'parked']) byStatus.delete(status);
   if (ideas.length) {
     let oldestAgeMs = 0;
     for (const w of ideas) {
@@ -2072,6 +2414,7 @@ async function cmdNow(root, cfg, flags) {
     console.log(`THE PERSON'S WORDS (last 6h, ${fresh.length} of ${recentWords.length} on ${recentDates.join(', ')}; older: recollector now --full):`);
     for (const w of fresh.toReversed()) console.log(`- ${String(w.time || w.date).slice(11, 16)}: ${clip(w.quote, 400)}`);
   }
+  writeLastNowMs(root, callerKey, now.epochMs);
 }
 
 function cmdWho(root, cfg, flags) {
@@ -2323,11 +2666,11 @@ export function procedureMatches(root, cfg, text) {
 // words fall away in any language without a word list.
 export function saidAbout(root, cfg, text, {cites = [], skip = [], limit = 3} = {}) {
   const {allEntries, byCite} = loadWords(root, cfg);
-  const cited = cites.map(cite => byCite.get(cite)).filter(Boolean);
+  const cited = cites.map(cite => byCite.get(cite)).filter(w => w && w.source !== 'relay');
   const hidden = new Set([...cites, ...skip]);
   const docs = [];
   for (const w of allEntries) {
-    if (!hidden.has(w.cite) && !w.supersededBy) docs.push({kind: 'words', id: w.cite, at: w.time || w.date, show: w.quote, note: w.note, standing: w.standing, text: searchText(`${w.quote}\n${w.context}\n${w.note}`)});
+    if (!hidden.has(w.cite) && !w.supersededBy && w.source !== 'relay') docs.push({kind: 'words', id: w.cite, at: w.time || w.date, show: w.quote, note: w.note, standing: w.standing, text: searchText(`${w.quote}\n${w.context}\n${w.note}`)});
   }
   const scores = new Map();
   for (const match of searchTerms(searchText(text))) {
@@ -2501,9 +2844,32 @@ function cmdItem(root, cfg, flags, pos) {
     entry.meta.words = formatList([...parseList(entry.meta.words), ...wordCites]);
     changes.push(`words -> ${entry.meta.words}`);
   }
+  const prevTags = parseList(entry.meta.tags);
+  let nextTags = [...prevTags];
   if (flags.tags !== undefined) {
-    entry.meta.tags = formatList([...parseList(entry.meta.tags), ...parseList(flags.tags)]);
-    changes.push(`tags -> ${entry.meta.tags}`);
+    const raw = String(flags.tags === true ? '' : flags.tags).trim();
+    if (!raw || /^(?:none|clear|-)$/i.test(raw)) nextTags = [];
+    else {
+      for (const t of parseList(raw)) {
+        if (t.startsWith('-') && t.length > 1) {
+          const rem = t.slice(1).toLowerCase();
+          nextTags = nextTags.filter(x => x.toLowerCase() !== rem);
+        } else if (!nextTags.some(x => x.toLowerCase() === t.toLowerCase())) {
+          nextTags.push(t);
+        }
+      }
+    }
+  }
+  if (flags.untag !== undefined) {
+    const toRemove = new Set(parseList(optionText(flags.untag)).map(t => t.toLowerCase()));
+    nextTags = nextTags.filter(x => !toRemove.has(x.toLowerCase()));
+  }
+  const removedTags = prevTags.filter(t => !nextTags.some(x => x.toLowerCase() === t.toLowerCase()));
+  if (formatList(nextTags) !== formatList(prevTags)) {
+    const formatted = formatList(nextTags);
+    if (formatted) entry.meta.tags = formatted;
+    else delete entry.meta.tags;
+    changes.push(`tags -> ${formatted || 'none'}`);
   }
   if (flags.view !== undefined) { entry.meta.view = String(flags.view).trim(); changes.push(`view -> ${entry.meta.view}`); }
   if (flags.branch !== undefined) {
@@ -2533,11 +2899,16 @@ function cmdItem(root, cfg, flags, pos) {
   if (note) logParts.push(note);
   const logLine = `- ${now.stamp}: ${logParts.join(' — ') || 'updated'}`;
 
+  const updateCites = [...parseList(flags.words), ...extractCitedWordIds(note), ...extractCitedWordIds(outcome)];
+
   // A closed item leaves the records the moment it closes: Git keeps its history, the records keep only what is live.
   if (CLOSED_STATUSES.has(newStatus)) {
     keepAssessed(root, cfg, [readFileSync(entry.absPath, 'utf8')]);
     unlinkSync(entry.absPath);
     console.log(`closed work item ${id} (${newStatus}${outcome ? `: ${outcome}` : ''}): removed, Git keeps it`);
+    if (newStatus === 'declined' && prevTags.length) {
+      printReleaseScope(root, cfg, id, 'declining', prevTags, updateCites);
+    }
     return;
   }
   let body = entry.body.trim();
@@ -2546,6 +2917,11 @@ function cmdItem(root, cfg, flags, pos) {
   console.log(`updated work item ${id} (${newStatus}, holder: ${newHolder || 'none'}, ${now.stamp})`);
   const cites = parseList(entry.meta.words);
   printSaid(root, cfg, [entry.meta.title, entry.meta.next, note, outcome].join('\n'), {cites});
+  if (newStatus === 'parked' && (newStatus !== prevStatus || flags.status !== undefined) && prevTags.length) {
+    printReleaseScope(root, cfg, id, 'parking', prevTags, updateCites);
+  } else if (removedTags.length) {
+    printReleaseScope(root, cfg, id, 'untagging', removedTags, updateCites);
+  }
   if (newStatus !== prevStatus && ['parked', 'idea'].includes(newStatus) && !cites.length && !extractCitedWordIds(note).size) {
     console.log(`No word of the person's is cited for moving ${id} to ${newStatus}. Only their words defer work: recollector item update ${id} --words <cite>`);
   }
@@ -2951,9 +3327,9 @@ function usage(command) {
   init [--config] [--mail] [--claude-code] [--starter]   (mail, hooks and starter procedures are optional add-ons)
   ${word}
   note <cite> <what it decides> [--standing] [--supersedes CITE]
-  decide <the decision in one line> --words CITES [--topics a,b] [--area AREA] [--supersedes ID] [--pin]
+  decide <the decision in one line> --words CITES [--topics a,b] [--area AREA] [--supersedes ID] [--beside [ID]] [--pin]
   item open|idea <title> [--status TEXT] [--holder TEXT] [--words CITES] [--evidence]
-  item update|done|decline <id> [--next TEXT] [--due WHEN] [--note TEXT] [--outcome TEXT]  (done and decline remove the item)
+  item update|done|decline <id> [--next TEXT] [--due WHEN] [--note TEXT] [--outcome TEXT] [--untag a,b]  (done and decline remove the item)
   tidy [--days N]   remove closed items, move items untouched for N days (3) to records/backlog.md
   move <from> <to> [--note TEXT]
   who [--all]
@@ -2964,7 +3340,7 @@ function usage(command) {
   brief [--all] [--limit N] [--full] <words...>
   ask [--limit N] <words...>   (the user's past words on it: run before asking the user anything)
   settled [--check FILE|-]      (the facts the user settled: paste into every packet, and check a draft before it reaches them)
-  now [--days N] [--full]
+  now [--days N] [--holder NAME] [--full]
   check
   render [--check]
   sync [--remote NAME] [--branch NAME]
@@ -3347,6 +3723,22 @@ function isStamped(root, text, hours = 24) {
 }
 // An owed lesson, shown as one line in now and before until a procedure changes. It never holds a turn.
 function lessonFile(root) { return beforeStampFile(root).replace(/recollector-before\.tsv$/, 'recollector-lesson.json'); }
+function nowStateFile(root) { return beforeStampFile(root).replace(/recollector-before\.tsv$/, 'recollector-now.json'); }
+function readLastNowMs(root, callerKey) {
+  try {
+    const val = JSON.parse(readFileSync(nowStateFile(root), 'utf8'))?.[callerKey];
+    return Number.isFinite(val) ? val : null;
+  } catch { return null; }
+}
+function writeLastNowMs(root, callerKey, epochMs) {
+  try {
+    const file = nowStateFile(root);
+    let data = {};
+    try { data = JSON.parse(readFileSync(file, 'utf8')) || {}; } catch {}
+    data[callerKey] = epochMs;
+    writeFileAtomic(file, JSON.stringify(data));
+  } catch {}
+}
 function markLesson(root, lesson) { try { writeFileSync(lessonFile(root), JSON.stringify({...lesson, at: Date.now()})); } catch {} }
 function clearLesson(root) { try { unlinkSync(lessonFile(root)); } catch {} }
 function lessonOwed(root, cfg) {
@@ -3474,12 +3866,17 @@ export function beforeReport(root, cfg, text) {
   } else {
     out.push('HOW WE DO IT: no procedure line touches this draft. If it does something the project does often, the procedure is missing: write it.');
   }
-  const decided = findDecisions(root, cfg, text, {decisions});
+  const wordsByCite = loadWords(root, cfg).byCite;
+  const decided = findDecisions(root, cfg, text, {decisions, wordsByCite});
   if (decided.length) {
     out.push("DECIDED (the person's live decisions it touches: the draft must agree with each):");
     for (const d of decided.slice(0, 6)) {
       const quote = /^> ?(.+)$/m.exec(d.body)?.[1] || '';
-      out.push(`- ${d.title} [${d.id}]${quote ? `\n    ${clip(quote, 180)}` : ''}`);
+      const parts = [d.id];
+      if (!hasPersonCite(d, wordsByCite)) parts.push("lead's call");
+      const date = decisionDate(d);
+      if (date) parts.push(date);
+      out.push(`- ${d.title} [${parts.join(', ')}]${quote ? `\n    ${clip(quote, 180)}` : ''}`);
     }
   }
   const facts = standing.map(f => ({f, keys: settledKeys(f.title)}));
@@ -3587,9 +3984,12 @@ function isDirectEntry() {
 // The person rejects automatic blockers that trip agents up ("how about the lead just reads what the goals of the project
 // are??"): the hooks show the goal, the order, the procedure and the person's words at the moment they matter, and the agent acts.
 const CORRECTION_RE = /\b(?:why\s+(?:is|are|did|didn't|does|doesn't|do|would|isn't|aren't|wasn't|haven't|hasn't)|you\s+(?:didn't|did\s+not|forgot|keep|still|said|missed|broke|made|never)|still\s+(?:not|isn't|doesn't|broken|wrong)|not\s+what\s+i\s+asked|wrong|broken|failure|mistakes?|should\s+have|shouldn't\s+have|told\s+you|how\s+many\s+times|stop\s+(?:doing|saying)|don't\s+say|f+u+c+k\w*|shit|garbage)\b/i;
+export function isRelayPrompt(text) {
+  return /^@["“]/.test(String(text || '').trim());
+}
 export function isCorrection(text) {
   const t = String(text || '').trim();
-  if (!t || /^@"/.test(t)) return false; // a pasted return or an attachment reports work, it does not correct the agent
+  if (!t || isRelayPrompt(t)) return false; // a pasted return or an attachment reports work, it does not correct the agent
   return CORRECTION_RE.test(t.slice(0, 2000));
 }
 // The procedures a message touches, by their `when` triggers: printed whole so the agent follows them before it acts.
@@ -3625,11 +4025,15 @@ async function cmdHook(root, cfg, sub) {
     const text = String(input.prompt ?? '').trim();
     const skipped = [].concat(cfg.raw.hookSkip || []).some(pattern => new RegExp(pattern, 'i').test(text));
     if (!text || text.startsWith('/') || skipped) return;
-    const cite = withRecordsLock(root, () => cmdWord(root, cfg, {source: 'prompt', ...(isCorrection(text) ? {tags: 'correction'} : {})}, [text], true));
-    printDecided(root, cfg, text, {limit: 5});
+    const relay = isRelayPrompt(text);
+    const cite = withRecordsLock(root, () => cmdWord(root, cfg, {source: relay ? 'relay' : 'prompt', ...(isCorrection(text) ? {tags: 'correction'} : {})}, [text], true));
+    const allDecs = loadDecisions(root, cfg).items;
+    const wordsByCite = loadWords(root, cfg).byCite;
+    const workItems = loadWork(root, cfg).items;
+    printDecided(root, cfg, text, {limit: 5, decisions: allDecs, wordsByCite});
     // What the person is owed, at the moment the lead answers them ("I was told I would be sent a new one and it wasn't done").
     const nowZ = nowInZone(cfg);
-    const owed = loadWork(root, cfg).items.filter(w => isLiveWork(w, cfg) && w.tags.includes('promise'));
+    const owed = workItems.filter(w => isLiveWork(w, cfg) && w.tags.includes('promise'));
     if (owed.length) {
       console.log(`PROMISED TO THEM (${owed.length}; this reply says where each stands, or sends it):`);
       for (const w of owed) {
@@ -3644,17 +4048,21 @@ async function cmdHook(root, cfg, sub) {
       markLesson(root, {cite});
       console.log(`CORRECTION: this message corrects you. First find the procedure the mistake belongs to (\`recollector brief <topic>\`) and add or fix the line that would have prevented it, with today's date and what happened (\`recollector procedure update <id> --body ...\`, or a new procedure with --title, --body and --when). Then fix the thing itself that way.`);
     }
-    // The person's order, every turn, as information: the goal, and what waits for it. The agent keeps to it by reading it,
-    // never by a check that refuses ("how about the lead just reads what the goals of the project are??").
-    const goals = loadDecisions(root, cfg).items.filter(d => d.status === 'live' && d.pin && d.topics.includes('goal'));
-    const waiting = loadWork(root, cfg).items.filter(w => isLiveWork(w, cfg) && w.status === 'parked' && w.words?.length);
-    if (goals.length || waiting.length) {
-      console.log('ORDER (the person\'s plan: work toward the goal, start nothing that waits):');
-      for (const g of goals) console.log(`  GOAL: ${clip(g.title, 200)}`);
+    // The person's order, every turn, as information: the newest pinned MISSION and what waits for it.
+    const mission = activeMission(allDecs, wordsByCite, cfg);
+    const waiting = workItems.filter(w => isLiveWork(w, cfg) && w.status === 'parked');
+    if (mission || waiting.length) {
+      console.log("ORDER (the person's plan: work toward the mission, start nothing that waits):");
+      if (mission) {
+        const wordTime = citedWordsTime(mission, wordsByCite, cfg);
+        console.log(`  MISSION (${wordTime || mission.updated || 'no words cited'}): ${clip(mission.title, 200)}`);
+      }
       for (const w of waiting.slice(0, 8)) console.log(`  WAITS: ${clip(w.title, 90)}${w.next ? ` -> ${clip(w.next, 110)}` : ''}`);
     }
     console.log('Before you answer: anything your reply sends, asks or promises goes through `recollector before` (AGENTS.md).');
-    console.log(`If these words decide or change something, record it this turn: recollector decide "<the decision in one line>" --words ${cite} [--supersedes <id above>]. If they decide nothing: recollector note ${cite} "<what they were>"`);
+    if (!relay) {
+      console.log(`If these words decide or change something, record it this turn: recollector decide "<the decision in one line>" --words ${cite} [--supersedes <id above>]. If they decide nothing: recollector note ${cite} "<what they were>"`);
+    }
     return;
   }
   if (sub === 'send') return hookSend(root, cfg, input);
