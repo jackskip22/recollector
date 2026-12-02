@@ -66,10 +66,10 @@ ask <words...>                      what the person already said about it
 before <draft file...|-|text> [--ok WHY]   check a draft before it leaves you
 before --stamped <file|->           check whether the draft has a current stamp
 word [--context TEXT] <quote>       keep the person's exact words, prints a cite
-decide "<one line>" --words CITES [--topics a,b] [--pin]
+decide "<one line>" --words CITES [--topics a,b] [--pin] [--supersedes ID | --beside ID]
 note <cite> "<what those words mean>" [--standing]
 item open|idea <title> [--holder X] [--words CITES] [--tags promise]
-item update|done|decline <id> [--next TEXT] [--due 17:30|+2h|DATE] [--note TEXT] [--priority P0|P1|P2]
+item update|done|decline <id> [--next TEXT] [--due 17:30|+2h|DATE] [--note TEXT] [--priority P0|P1|P2] [--untag TAG]
 tidy                                remove closed records, move idle ones to the backlog
 who                                 each holder, last seen, what it holds
 move <from> <to>                    hand over active work, leaving ideas and parked items

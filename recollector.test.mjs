@@ -1376,8 +1376,8 @@ describe('recollector standalone CLI', () => {
       '1. A worker silent for over an hour has stopped: never ask them to resume or relaunch it. Move its work to a live worker.',
       '2. Push every check branch to the public mirror, never to origin.',
     ].join('\n')]);
-    runCmd(root, ['procedure', '--title', 'Quality meter and signing', '--when', 'meter, score, bundle, sign, icon, package, release', '--body', [
-      '1. Our meter alone steers and sets every floor: reference reading steers nothing, and a gap is reported, never steered on.',
+    runCmd(root, ['procedure', '--title', 'Quality search and signing', '--when', 'search, score, bundle, sign, icon, package, release', '--body', [
+      '1. Our search alone steers and sets every floor: reference reading steers nothing, and a gap is reported, never steered on.',
       '2. Reviewer-bot signs every release bundle. The lead never signs or installs the Android toolchain.',
       '3. Package tiles use the approved logo, never one an agent drew. Built is never ready: pass the runner check first.',
       '4. Publish a release only after the dry-run passes. Deploy to production only from main. Nothing moves to a later version.',
@@ -1409,7 +1409,7 @@ describe('recollector standalone CLI', () => {
 
     // Restating, obeying, or merely touching procedure lines exits 0, keeps info lines, and stamps the draft
     for (const ok of [
-      'Reference reading never steers; our own meter steers and sets every floor, and reference tools only audit.',
+      'Reference reading never steers; our own search steers and sets every floor, and reference tools only audit.',
       '"Never ask them to relaunch" is the rule in remote-workers, so the relaunch draft was wrong.',
       'Ignore the relaunch file sent earlier; moved the stopped worker branch to a live worker instead.',
       'Reviewer-bot signed the release bundle, and the package passed the runner check with your approved logo.',
@@ -1789,5 +1789,264 @@ describe('recollector draft checks and optional hooks', () => {
     }
     check(['init', '--claude-code']);
     assert.deepEqual(JSON.parse(readFileSync(settingsFile, 'utf8')), settings);
+  });
+});
+
+describe('recollector team-on-track core acceptance tests', () => {
+  let root;
+
+  beforeEach(() => {
+    root = mkdtempSync(join(tmpdir(), 'recollector-track-test-'));
+    runCmd(root, ['init', '--config']);
+    writeFileSync(join(root, 'records', 'config.json'), JSON.stringify({timezone: 'UTC'}, null, 2));
+  });
+
+  afterEach(() => {
+    rmSync(root, {recursive: true, force: true});
+  });
+
+  it('1. flags two live decisions on the same topic in decide and now LOOSE ENDS until settled with --supersedes or --beside', () => {
+    const c1 = runCmd(root, ['word', 'Hold mobile submission until desktop ships']).stdout.match(/recorded (\S+)/)[1];
+    const c2 = runCmd(root, ['word', 'Submit Android bundle today']).stdout.match(/recorded (\S+)/)[1];
+
+    runCmd(root, ['decide', 'Hold mobile submission until desktop ships', '--name', 'play-parked', '--topics', 'play', '--words', c1]);
+    const oldFile = join(root, 'records', 'decisions', 'play-parked.md');
+    writeFileSync(oldFile, readFileSync(oldFile, 'utf8').replace(/^updated: .*$/m, 'updated: 2026-12-01 09:00 UTC'));
+
+    const secondOut = runCmd(root, ['decide', 'Submit Android bundle today', '--name', 'play-unparked', '--topics', 'play', '--words', c2]).stdout;
+    assert.match(secondOut, /play-parked/, 'decide names the existing live decision id on the same topic');
+    assert.match(secondOut, /2026-12-01/, 'decide names the existing live decision date');
+
+    const briefBefore = runCmd(root, ['brief', 'play']).stdout;
+    const lines = briefBefore.split('\n');
+    const newerIdx = lines.findIndex(l => l.includes('play-unparked'));
+    const olderIdx = lines.findIndex(l => l.includes('play-parked'));
+    assert.ok(newerIdx >= 0 && olderIdx > newerIdx, `brief play should print newer first:\n${briefBefore}`);
+    assert.match(lines[newerIdx], /\d{4}-\d{2}-\d{2}/, 'newer decision includes date');
+    assert.match(lines[olderIdx], /2026-12-01/, 'older decision includes date');
+
+    const nowBefore = runCmd(root, ['now']).stdout;
+    assert.match(nowBefore, /LOOSE ENDS/, 'unsettled pair appears under LOOSE ENDS');
+    const looseSection = nowBefore.slice(nowBefore.indexOf('LOOSE ENDS'));
+    assert.match(looseSection, /play-parked/, 'LOOSE ENDS names first decision id');
+    assert.match(looseSection, /play-unparked/, 'LOOSE ENDS names second decision id');
+
+    runCmd(root, ['decide', '--name', 'play-unparked', '--supersedes', 'play-parked']);
+    const briefAfter = runCmd(root, ['brief', 'play']).stdout;
+    assert.match(briefAfter, /play-unparked/);
+    assert.doesNotMatch(briefAfter, /play-parked/);
+    assert.doesNotMatch(runCmd(root, ['now']).stdout, /LOOSE ENDS/, 'LOOSE ENDS is empty after --supersedes');
+
+    const c3 = runCmd(root, ['word', 'Keep store screenshots current']).stdout.match(/recorded (\S+)/)[1];
+    runCmd(root, ['decide', 'Store screenshots stay current', '--name', 'play-shots', '--topics', 'play', '--words', c3, '--beside', 'play-unparked']);
+    assert.doesNotMatch(runCmd(root, ['now']).stdout, /LOOSE ENDS/, '--beside settles a second live decision on the same topic');
+  });
+
+  it('2. prints exactly one pinned MISSION in now and ORDER, the newest, with the time of its cited words', () => {
+    writeFileSync(join(root, 'records', 'words', '2026-12-01.md'), [
+      '---',
+      'date: 2026-12-01',
+      '---',
+      '',
+      '## w-20261201-090000aa',
+      'time: 2026-12-01 09:00 UTC',
+      '',
+      '> Finish Android and iOS apps first.',
+      '',
+      '## w-20261201-143000bb',
+      'time: 2026-12-01 14:30 UTC',
+      '',
+      '> Ship desktop 2.4.0 first and park mobile.',
+      '',
+    ].join('\n'));
+
+    runCmd(root, ['decide', 'GOAL: Finish Android and iOS apps', '--name', 'old-mission', '--topics', 'goal', '--pin', '--words', '2026-12-01#w-20261201-090000aa']);
+    const oldFile = join(root, 'records', 'decisions', 'old-mission.md');
+    writeFileSync(oldFile, readFileSync(oldFile, 'utf8').replace(/^updated: .*$/m, 'updated: 2026-12-01 09:05 UTC'));
+
+    runCmd(root, ['decide', 'MISSION: Ship desktop 2.4.0 first', '--name', 'new-mission', '--topics', 'mission', '--pin', '--words', '2026-12-01#w-20261201-143000bb']);
+
+    const nowOut = runCmd(root, ['now']).stdout;
+    assert.match(nowOut, /MISSION/);
+    assert.match(nowOut, /Ship desktop 2\.4\.0 first/);
+    assert.match(nowOut, /2026-12-01 14:30 UTC/, 'now prints the time of the cited words');
+    assert.doesNotMatch(nowOut, /Finish Android and iOS apps/, 'older pinned mission must not print in now');
+
+    const promptOut = runCmd(root, ['hook', 'prompt'], false, {}, JSON.stringify({prompt: 'status update?'})).stdout;
+    assert.match(promptOut, /ORDER/);
+    assert.match(promptOut, /MISSION[^\n]*2026-12-01 14:30 UTC[^\n]*Ship desktop 2\.4\.0 first/);
+    assert.doesNotMatch(promptOut, /Finish Android and iOS apps/, 'older pinned mission must not print in ORDER');
+  });
+
+  it("3. ranks a cited decision above an uncited one and marks the uncited one lead's call in brief", () => {
+    const cite = runCmd(root, ['word', 'Search switched on is in 2.4.0']).stdout.match(/recorded (\S+)/)[1];
+    runCmd(root, ['decide', 'Search switched on is in 2.4.0', '--name', 'search-cited', '--topics', 'search', '--words', cite]);
+    const citedFile = join(root, 'records', 'decisions', 'search-cited.md');
+    writeFileSync(citedFile, readFileSync(citedFile, 'utf8').replace(/^updated: .*$/m, 'updated: 2026-12-01 08:00 UTC'));
+
+    // Newer and even pinned, but with no owner cite: must NEVER outrank the cited decision
+    runCmd(root, ['decide', 'Search stays off for now', '--name', 'search-uncited', '--topics', 'search', '--pin']);
+
+    const out = runCmd(root, ['brief', 'search']).stdout;
+    const lines = out.split('\n');
+    const citedIdx = lines.findIndex(l => l.includes('search-cited'));
+    const uncitedIdx = lines.findIndex(l => l.includes('search-uncited'));
+    assert.ok(citedIdx >= 0 && uncitedIdx > citedIdx, `cited decision must print before uncited:\n${out}`);
+    assert.match(lines[uncitedIdx], /lead's call/i, "uncited decision must be marked lead's call");
+    assert.doesNotMatch(lines[citedIdx], /lead's call/i);
+  });
+
+  it('4. prints WAITS, changed/retired decisions since last now, held-tag decisions, and a count of the rest', () => {
+    const cite = runCmd(root, ['word', 'Keep records short']).stdout.match(/recorded (\S+)/)[1];
+    const decDir = join(root, 'records', 'decisions');
+    mkdirSync(decDir, {recursive: true});
+
+    const oldStamp = new Date(Date.now() - 5 * 86400000).toISOString().slice(0, 16).replace('T', ' ') + ' UTC';
+    for (let i = 1; i <= 235; i++) {
+      writeFileSync(join(decDir, `old-${i}.md`), [
+        '---',
+        `id: old-${i}`,
+        `title: Historical decision ${i}`,
+        'area: general',
+        'status: live',
+        `topics: archive-${i}`,
+        `words: ${cite}`,
+        `updated: ${oldStamp}`,
+        '---',
+        '',
+      ].join('\n'));
+    }
+
+    // 2 older decisions sharing a tag with a held item
+    for (let i = 1; i <= 2; i++) {
+      writeFileSync(join(decDir, `held-dec-${i}.md`), [
+        '---',
+        `id: held-dec-${i}`,
+        `title: Held topic decision ${i}`,
+        'area: general',
+        'status: live',
+        'topics: encoder',
+        `words: ${cite}`,
+        `updated: ${oldStamp}`,
+        '---',
+        '',
+      ].join('\n'));
+    }
+
+    // 3 decisions changed in the last day
+    for (let i = 1; i <= 3; i++) {
+      const recentStamp = new Date(Date.now() - (4 - i) * 3600000).toISOString().slice(0, 16).replace('T', ' ') + ' UTC';
+      writeFileSync(join(decDir, `recent-dec-${i}.md`), [
+        '---',
+        `id: recent-dec-${i}`,
+        `title: Recent decision ${i}`,
+        'area: general',
+        'status: live',
+        `topics: recent-${i}`,
+        `words: ${cite}`,
+        `updated: ${recentStamp}`,
+        '---',
+        '',
+      ].join('\n'));
+    }
+
+    runCmd(root, ['item', 'open', '--name', 'enc-task', '--title', 'Tune encoder speed', '--status', 'running', '--holder', 'alice', '--tags', 'encoder']);
+    runCmd(root, ['item', 'open', '--name', 'wait-task', '--title', 'Mobile port', '--status', 'parked', '--next', 'after desktop 2.4.0', '--words', cite]);
+
+    const out = runCmd(root, ['now', '--holder', 'alice']).stdout;
+    assert.match(out, /WAITS[\s\S]*Mobile port/, 'now prints WAITS from parked items');
+    assert.match(out, /235 more/, `expected "235 more" in now:\n${out}`);
+    assert.match(out, /brief/, 'count points to brief');
+
+    const decidedStart = out.indexOf('DECIDED (');
+    const decidedEnd = out.indexOf('WAITING ON THE OWNER');
+    const decidedBlock = out.slice(decidedStart, decidedEnd);
+    const titleLines = decidedBlock.split('\n').filter(l => l.startsWith('- '));
+    assert.equal(titleLines.length, 5, `expected exactly 5 decision titles:\n${decidedBlock}`);
+    for (const l of titleLines) assert.match(l, /\d{4}-\d{2}-\d{2}/, `each line is dated: ${l}`);
+    assert.ok(titleLines[0].includes('Recent decision 3'), `newest first:\n${decidedBlock}`);
+    assert.ok(titleLines[1].includes('Recent decision 2'), `newest first:\n${decidedBlock}`);
+    assert.ok(titleLines[2].includes('Recent decision 1'), `newest first:\n${decidedBlock}`);
+    assert.match(decidedBlock, /Held topic decision 1/);
+    assert.match(decidedBlock, /Held topic decision 2/);
+    assert.doesNotMatch(decidedBlock, /Historical decision 1\b/);
+
+    // Subsequent now for alice shows only decisions made or retired since her last now (+ her held-tag decisions)
+    runCmd(root, ['decide', 'Replaced recent 1', '--name', 'recent-dec-1-v2', '--topics', 'recent-1', '--words', cite, '--supersedes', 'recent-dec-1']);
+    const out2 = runCmd(root, ['now', '--holder', 'alice']).stdout;
+    const block2 = out2.slice(out2.indexOf('DECIDED ('), out2.indexOf('WAITING ON THE OWNER'));
+    assert.match(block2, /Replaced recent 1/, 'newly made decision shows after last now');
+    assert.match(block2, /Recent decision 1/, 'newly retired decision shows after last now');
+    assert.doesNotMatch(block2, /Recent decision 2/, 'unchanged decision since last now is counted, not repeated');
+    assert.match(block2, /Held topic decision 1/, 'held-tag decisions still print');
+
+    // Another holder who holds nothing on encoder does not see alice's held-tag decisions
+    const bobOut = runCmd(root, ['now', '--holder', 'bob']).stdout;
+    const bobBlock = bobOut.slice(bobOut.indexOf('DECIDED ('), bobOut.indexOf('WAITING ON THE OWNER'));
+    assert.doesNotMatch(bobBlock, /Held topic decision 1/, 'other caller does not see another holder\'s tag decisions');
+  });
+
+  it('5. prints the release scope decision and cited words or "no words cited" when parking, declining, or untagging a release item', () => {
+    const scopeCite = runCmd(root, ['word', '2.4.0 ships with the search switched on']).stdout.match(/recorded (\S+)/)[1];
+    const parkCite = runCmd(root, ['word', 'Okay, defer the search to 8.7.0']).stdout.match(/recorded (\S+)/)[1];
+    runCmd(root, ['decide', '2.4.0 scope: search switched on', '--name', 'scope-2-4-0', '--topics', '2.4.0, scope', '--words', scopeCite]);
+    runCmd(root, ['item', 'open', '--name', 'search-item', '--title', 'Switch search on', '--status', 'running', '--holder', 'lead', '--tags', '2.4.0, search']);
+    runCmd(root, ['item', 'open', '--name', 'docs-item', '--title', 'Release notes', '--status', 'running', '--holder', 'lead', '--tags', '2.4.0']);
+
+    assert.match(runCmd(root, ['brief', '2.4.0']).stdout, /2\.4\.0 scope: search switched on/);
+    const nowOut = runCmd(root, ['now']).stdout;
+    assert.match(nowOut, /2\.4\.0: 2 in scope, 2 not done/, `now should print release scope summary:\n${nowOut}`);
+
+    // Parking without words prints scope decision title, scope words verbatim, and "no words cited"
+    const parkOut = runCmd(root, ['item', 'update', 'search-item', '--status', 'parked']).stdout;
+    assert.match(parkOut, /2\.4\.0 scope: search switched on/);
+    assert.match(parkOut, /2\.4\.0 ships with the search switched on/);
+    assert.match(parkOut, /no words cited/i);
+
+    // Parking WITH words prints the cited words verbatim instead of "no words cited"
+    runCmd(root, ['item', 'update', 'search-item', '--status', 'running']);
+    const parkCitedOut = runCmd(root, ['item', 'update', 'search-item', '--status', 'parked', '--words', parkCite]).stdout;
+    assert.match(parkCitedOut, /2\.4\.0 scope: search switched on/);
+    assert.match(parkCitedOut, /Okay, defer the search to 8\.7\.0/);
+    assert.doesNotMatch(parkCitedOut, /no words cited/i);
+
+    // Untagging 2.4.0 prints scope decision and "no words cited"
+    const untagOut = runCmd(root, ['item', 'update', 'docs-item', '--untag', '2.4.0']).stdout;
+    assert.match(untagOut, /2\.4\.0 scope: search switched on/);
+    assert.match(untagOut, /no words cited/i);
+
+    // Declining an item tagged 2.4.0 prints scope decision and "no words cited"
+    runCmd(root, ['item', 'update', 'docs-item', '--tags', '2.4.0']);
+    const declineOut = runCmd(root, ['item', 'decline', 'docs-item']).stdout;
+    assert.match(declineOut, /2\.4\.0 scope: search switched on/);
+    assert.match(declineOut, /no words cited/i);
+  });
+
+  it('6. stores prompts starting with @"..." as source: relay and never quotes them as the person\'s words', () => {
+    const relayText = '@"/uploads/agent-return.zip" benchmark xyzzy-relay-marker passed on all cells';
+    runCmd(root, ['hook', 'prompt'], false, {}, JSON.stringify({prompt: relayText}));
+
+    const wordsDir = join(root, 'records', 'words');
+    const [dayFile] = readdirSync(wordsDir).filter(f => f.endsWith('.md'));
+    const rawWords = readFileSync(join(wordsDir, dayFile), 'utf8');
+    assert.match(rawWords, /^source: relay$/m, `relay prompt must be stored with source: relay:\n${rawWords}`);
+    const idMatch = /^## (w-\S+)$/m.exec(rawWords);
+    assert.ok(idMatch);
+    const relayCite = `${dayFile.replace(/\.md$/, '')}#${idMatch[1]}`;
+
+    // Never quoted as the person's words in ask, now, now --full, brief, item SAID, or decide
+    const askOut = runCmd(root, ['ask', 'xyzzy-relay-marker']).stdout;
+    assert.match(askOut, /nothing recorded/);
+    assert.doesNotMatch(askOut, /agent-return\.zip|passed on all cells/);
+    assert.doesNotMatch(runCmd(root, ['now']).stdout, /xyzzy-relay-marker/);
+    assert.doesNotMatch(runCmd(root, ['now', '--full']).stdout, /xyzzy-relay-marker/);
+    assert.doesNotMatch(runCmd(root, ['brief', 'xyzzy-relay-marker']).stdout, /\[WORDS\][^\n]*xyzzy-relay-marker/);
+    assert.doesNotMatch(runCmd(root, ['item', 'open', 'Review benchmark results']).stdout, /xyzzy-relay-marker|passed on all cells/);
+
+    const decRes = runCmd(root, ['decide', 'Relay benchmark rule', '--name', 'relay-dec', '--topics', 'benchmark', '--words', relayCite]);
+    assert.match(decRes.stderr, /relay/i, 'decide warns when citing a relay entry');
+    const decBody = readFileSync(join(root, 'records', 'decisions', 'relay-dec.md'), 'utf8');
+    assert.doesNotMatch(decBody, /xyzzy-relay-marker/, 'decide must never quote relay text as owner words');
+    assert.match(runCmd(root, ['brief', 'benchmark']).stdout, /lead's call/i, 'decision citing only a relay is still marked lead\'s call');
   });
 });
