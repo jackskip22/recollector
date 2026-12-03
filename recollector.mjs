@@ -9,6 +9,10 @@ import {appendFileSync, constants, copyFileSync, existsSync, mkdirSync, readdirS
 import {basename, dirname, join, relative, resolve} from 'node:path';
 import {fileURLToPath} from 'node:url';
 
+
+// Known API key and token shapes. The words keep his message, with the key itself replaced.
+export const redactKeys = text => text.replace(/\b(?:re_[A-Za-z0-9]{6,}_[A-Za-z0-9]{16,}|sk-(?:ant-|proj-)?[A-Za-z0-9_-]{20,}|gh[pousr]_[A-Za-z0-9]{30,}|github_pat_[A-Za-z0-9_]{40,}|AKIA[0-9A-Z]{16}|xox[abprs]-[A-Za-z0-9-]{10,}|AIza[0-9A-Za-z_-]{35}|glpat-[A-Za-z0-9_-]{20,})\b/g, '[key removed]');
+
 export const DEFAULT_STATUSES = [
   'running',
   'waiting on the owner',
@@ -214,9 +218,12 @@ export function loadConfig(root) {
     catch (err) { fail(`invalid JSON in ${configPath}: ${err.message}`); }
     if (!raw || typeof raw !== 'object' || Array.isArray(raw)) fail('records/config.json must be a JSON object');
   }
-  const timezone = raw.timezone || systemTimezone();
-  try { new Intl.DateTimeFormat('en', {timeZone: timezone}); }
-  catch { fail(`invalid IANA timezone: ${timezone}`); }
+  let timezoneVal = raw.timezone || '';
+  if (timezoneVal) {
+    try { new Intl.DateTimeFormat('en', {timeZone: timezoneVal}); }
+    catch { fail(`invalid IANA timezone: ${timezoneVal}`); }
+  }
+  let tzLabelVal = raw.tzLabel || '';
   const areas = Array.isArray(raw.areas) && raw.areas.length ? raw.areas : ['general'];
   const statuses = Array.isArray(raw.statuses) && raw.statuses.length ? raw.statuses : DEFAULT_STATUSES;
   const views = Array.isArray(raw.views) ? raw.views : [
@@ -237,8 +244,8 @@ export function loadConfig(root) {
     : null;
   return {
     recordsDir: repoPath(raw.recordsDir || 'records'),
-    timezone,
-    tzLabel: raw.tzLabel || defaultTzLabel(timezone),
+    get timezone() { return timezoneVal || (timezoneVal = systemTimezone()); },
+    get tzLabel() { return tzLabelVal || (tzLabelVal = defaultTzLabel(this.timezone)); },
     areas,
     statuses,
     views: views.map(view => ({...view, path: repoPath(view.path)})),
@@ -513,7 +520,7 @@ export function loadWords(root, cfg, onlyDate) {
       const line = lines[i];
       if (line.startsWith('## ')) {
         flush();
-        cur = {id: line.slice(3).trim(), date, time: '', tags: [], source: '', context: '', note: '', standing: false, supersedes: [], quoteLines: [], quote: '', file: rel, line: i + 1};
+        cur = {id: line.slice(3).trim(), date, time: '', tags: [], source: '', context: '', note: '', supersedes: [], quoteLines: [], quote: '', file: rel, line: i + 1};
         continue;
       }
       if (!cur) {
@@ -526,7 +533,6 @@ export function loadWords(root, cfg, onlyDate) {
         if (line.startsWith('source:')) { cur.source = line.slice(7).trim(); continue; }
         if (line.startsWith('context:')) { cur.context = line.slice(8).trim(); continue; }
         if (line.startsWith('note:')) { cur.note = line.slice(5).trim(); continue; }
-        if (line.startsWith('standing:')) { cur.standing = line.slice(9).trim() === 'true'; continue; }
         if (line.startsWith('supersedes:')) { cur.supersedes = parseList(line.slice(11)); continue; }
         if (!line.trim()) continue;
       }
@@ -540,24 +546,20 @@ export function loadWords(root, cfg, onlyDate) {
   return {byDay, byCite, allEntries, parseErrors};
 }
 
-// A standing word is one the person settled: its note is the fact. It stands until a newer word supersedes it.
+// What the person settled: the pinned decisions, the newest MISSION among them. Fundamentals print beside them.
 export function standingWords(root, cfg, decisions = null, wordsData = null) {
   const allDecs = decisions || loadDecisions(root, cfg).items;
   const words = wordsData || loadWords(root, cfg);
   const mission = activeMission(allDecs, words.byCite, cfg);
-  const pinned = allDecs
+  return allDecs
     .filter(d => d.status === 'live' && d.pin && d.id !== 'charter' && (!isMissionDecision(d) || d.id === mission?.id))
-    .sort((a, b) => compareDecisionsNewestFirst(a, b, words.byCite, cfg));
-  const covered = new Set(pinned.flatMap(d => d.words));
-  return [...pinned.map(d => ({cite: d.id, title: d.title, words: d.words, date: decisionDate(d), isMission: isMissionDecision(d)})),
-    ...words.allEntries.filter(w => w.standing && !w.supersededBy && w.source !== 'relay' && !covered.has(w.cite))
-      .toReversed()
-      .map(w => ({cite: w.cite, title: w.note || clip(w.quote, 140), words: [w.cite], date: w.date, isMission: false}))];
+    .sort((a, b) => compareDecisionsNewestFirst(a, b, words.byCite, cfg))
+    .map(d => ({cite: d.id, title: d.title, words: d.words, date: decisionDate(d), isMission: isMissionDecision(d)}));
 }
 
 // ── Decisions: the intent. One file per decision: the person's quotes and a small note. ──
 
-const DECISION_KEY_ORDER = ['id', 'title', 'area', 'status', 'pin', 'topics', 'words', 'supersedes', 'superseded_by', 'beside', 'updated'];
+const DECISION_KEY_ORDER = ['id', 'title', 'area', 'status', 'pin', 'once', 'topics', 'words', 'supersedes', 'superseded_by', 'beside', 'updated'];
 
 export function loadDecisions(root, cfg) {
   const items = [];
@@ -568,7 +570,7 @@ export function loadDecisions(root, cfg) {
     let mtimeNs = 0n;
     try { mtimeNs = statSync(file, {bigint: true}).mtimeNs; } catch {}
     items.push({absPath: file, file: posix(relative(root, file)), rawText, meta, body, id: meta.id || basename(file, '.md'),
-      title: meta.title || '', area: meta.area || '', status: meta.status || 'live', pin: meta.pin === 'true',
+      title: meta.title || '', area: meta.area || '', status: meta.status || 'live', pin: meta.pin === 'true', once: meta.once || '',
       topics: parseList(meta.topics), words: parseList(meta.words),
       supersedes: parseList(meta.supersedes), supersededBy: meta.superseded_by || '',
       beside: parseList(meta.beside), updated: meta.updated || '', mtimeNs});
@@ -775,32 +777,58 @@ function topicGroups(text, cfg) {
 
 const sharedGroups = (groups, text) => { const have = textStems(text); return groups.filter(g => g.some(s => have.has(s))).length; };
 
-export function findDecisions(root, cfg, text, {all = false, skip = [], decisions = null, wordsByCite = null} = {}) {
-  const groups = topicGroups(text, cfg);
+export function findDecisions(root, cfg, text, {all = false, skip = [], decisions = null, wordsByCite = null, minScore = 0, narrow = false, narrowLimit = 8, withMeta = false} = {}) {
+  let groups = topicGroups(text, cfg);
   if (!groups.length) return [];
   const byCite = wordsByCite || loadWords(root, cfg).byCite;
-  const out = [];
-  for (const d of (decisions || loadDecisions(root, cfg).items)) {
-    if ((!all && d.status !== 'live') || skip.includes(d.id) || d.id === 'charter') continue;
-    const head = textStems(`${d.title} ${d.topics.join(' ')} ${d.area}`);
-    const body = textStems(d.body);
-    let score = 0;
-    for (const g of groups) score += g.some(s => head.has(s)) ? 3 : g.some(s => body.has(s)) ? 1 : 0;
-    if (score) out.push({d, cited: hasPersonCite(d, byCite), score: score + (d.pin ? 3 : 0)}); // a pinned decision is settled: it leads whenever it matches
+  const pool = (decisions || loadDecisions(root, cfg).items).filter(d => (all || d.status === 'live') && !skip.includes(d.id) && d.id !== 'charter');
+  const stems = pool.map(d => ({d, head: textStems(`${d.title} ${d.topics.join(' ')} ${d.area}`), body: textStems(d.body)}));
+  // With a threshold, a word that sits in more than one decision in five is filler and counts for nothing.
+  if (minScore) groups = groups.filter(g => stems.filter(x => g.some(s => x.head.has(s) || x.body.has(s))).length <= Math.max(3, stems.length / 5));
+  const groupDf = groups.map(g => stems.filter(x => g.some(s => x.head.has(s) || x.body.has(s))).length);
+  const rareCut = Math.max(4, stems.length * 0.35);
+  const hasRareGroup = groups.length >= 2 && groupDf.some(n => n > 0 && n <= rareCut);
+  let out = [];
+  for (const {d, head, body} of stems) {
+    let score = 0, headHits = 0, totalHits = 0, rareHits = 0;
+    for (let i = 0; i < groups.length; i++) {
+      const g = groups[i];
+      if (g.some(s => head.has(s))) { score += 3; headHits++; totalHits++; if (groupDf[i] <= rareCut) rareHits++; }
+      else if (g.some(s => body.has(s))) { score += 1; totalHits++; if (groupDf[i] <= rareCut) rareHits++; }
+    }
+    // A pinned decision is settled: it leads whenever it matches. minScore keeps filler out: one word in a title is 3.
+    if (score && score + (d.pin ? 3 : 0) >= minScore) {
+      out.push({d, cited: hasPersonCite(d, byCite), score: score + (d.pin ? 3 : 0), headHits, totalHits, rareHits});
+    }
   }
-  return out.sort((a, b) =>
+  if (narrow && out.length > narrowLimit) {
+    if (hasRareGroup && out.some(x => x.rareHits > 0)) out = out.filter(x => x.rareHits > 0);
+    if (groups.length >= 2) {
+      const multiHead = out.filter(x => x.totalHits >= 2 && x.headHits >= 1);
+      if (multiHead.length) out = multiHead;
+      else if (out.some(x => x.headHits >= 1)) out = out.filter(x => x.headHits >= 1);
+      else if (out.some(x => x.totalHits >= 2)) out = out.filter(x => x.totalHits >= 2);
+    } else if (out.some(x => x.headHits >= 1)) {
+      out = out.filter(x => x.headHits >= 1);
+    }
+  }
+  out.sort((a, b) =>
+    Number(b.totalHits >= 2) - Number(a.totalHits >= 2) ||
+    Number(b.headHits >= 1) - Number(a.headHits >= 1) ||
     Number(b.cited) - Number(a.cited) ||
+    b.headHits - a.headHits ||
     b.score - a.score ||
     compareDecisionsNewestFirst(a.d, b.d, byCite, cfg)
-  ).map(x => x.d);
+  );
+  return withMeta ? out : out.map(x => x.d);
 }
 
-function printDecided(root, cfg, text, {limit = 8, all = false, skip = [], decisions = null, wordsByCite = null, head = "DECIDED (the person's live decisions on this, best match first. State them as facts and never re-ask)"} = {}) {
+function printDecided(root, cfg, text, {limit = 8, all = false, skip = [], decisions = null, wordsByCite = null, showMore = true, head = "DECIDED (the person's live decisions on this, best match first. State them as facts and never re-ask)"} = {}) {
   const byCite = wordsByCite || loadWords(root, cfg).byCite;
-  const found = findDecisions(root, cfg, text, {all, skip, decisions, wordsByCite: byCite});
+  const found = findDecisions(root, cfg, text, {all, skip, decisions, wordsByCite: byCite, narrow: true, narrowLimit: limit, withMeta: true});
   if (!found.length) return 0;
   console.log(`${head}:`);
-  for (const d of found.slice(0, limit)) {
+  for (const {d} of found.slice(0, limit)) {
     const quote = /^> ?(.+)$/m.exec(d.body)?.[1] || '';
     const parts = [d.id];
     if (d.status !== 'live') parts.push(d.status);
@@ -810,7 +838,10 @@ function printDecided(root, cfg, text, {limit = 8, all = false, skip = [], decis
     console.log(`- ${d.title} [${parts.join(', ')}]`);
     if (quote) console.log(`    ${clip(quote, 200)}`);
   }
-  if (found.length > limit) console.log(`  + ${found.length - limit} more: use fewer or rarer words`);
+  if (showMore) {
+    const restActionable = found.slice(limit).filter(x => x.headHits >= 1).length;
+    if (restActionable > 0) console.log(`  + ${restActionable} more matching decisions: narrow with a rarer word (or --full)`);
+  }
   return found.length;
 }
 
@@ -820,7 +851,7 @@ function cmdDecide(root, cfg, flags, pos) {
   const now = nowInZone(cfg);
   const title = pos.join(' ').replace(/\s+/g, ' ').trim();
   const name = optionText(flags.name);
-  if (!title && !name) fail('usage: recollector decide "<the decision in one line>" --words CITES [--topics a,b] [--area AREA] [--supersedes ID] [--beside [ID]] [--pin] [--name ID] [--body -]');
+  if (!title && !name) fail('usage: recollector decide "<the decision in one line>" --words CITES [--topics a,b] [--area AREA] [--supersedes ID] [--beside [ID]] [--pin] [--once WORK] [--name ID] [--body -]');
   const id = slugify(name || title);
   const dir = join(root, cfg.recordsDir, 'decisions');
   const file = join(dir, `${id}.md`);
@@ -864,6 +895,8 @@ function cmdDecide(root, cfg, flags, pos) {
     beside: formatList([...parseList(prev?.meta.beside), ...besideIds]),
     updated: now.stamp};
   if (flags.pin !== undefined) meta.pin = flags.pin === true || flags.pin === 'true' ? 'true' : '';
+  // A one-off decision about one piece of work: tidy archives it once that item or tag has no live work.
+  if (flags.once !== undefined) meta.once = optionText(flags.once);
   delete meta.superseded_by;
   let body = flags.body !== undefined ? optionBody(flags.body) : (prev?.body.trim() || '');
   for (const cite of personCites) {
@@ -881,10 +914,8 @@ function cmdDecide(root, cfg, flags, pos) {
     ...(old.length ? [`supersedes ${old.join(', ')}`] : []),
     ...(besideIds.length ? [`beside ${besideIds.join(', ')}`] : []),
   ];
-  console.log(`decided ${id}${rels.length ? ` (${rels.join('; ')})` : ''} (${now.stamp})`);
   // A reminder, never a hold: the agent puts the decision into the procedure for the work that could break it.
   markLesson(root, {cite: personCites[0] || id, decision: id});
-  console.log(`PROCEDURE: put this decision into the procedure for the work that could break it, this turn (recollector procedure update <id> --body ...).`);
   if (meta.title.length > 140) console.warn('Warning: say the decision in under 140 characters. The quotes carry the rest.');
   const savedBeside = parseList(meta.beside);
   if (sameTopicBefore.length) {
@@ -898,7 +929,9 @@ function cmdDecide(root, cfg, flags, pos) {
       console.log(`- ${d.title} [${d.id}${date ? `, ${date}` : ''}]`);
     }
   }
-  printDecided(root, cfg, meta.title, {limit: 5, skip: [id, ...old, ...sameTopicBefore.map(d => d.id)], wordsByCite: wordsMap, head: `NEAR (still live. If ${id} replaces one: recollector decide --name ${id} --supersedes <id>)`});
+  printDecided(root, cfg, meta.title, {limit: 5, skip: [id, ...old, ...sameTopicBefore.map(d => d.id)], wordsByCite: wordsMap, showMore: false, head: `NEAR (still live. If ${id} replaces one: recollector decide --name ${id} --supersedes <id>)`});
+  console.log(`PROCEDURE: put this decision into the procedure for the work that could break it, this turn (recollector procedure update <id> --body ...).`);
+  console.log(`decided ${id}${rels.length ? ` (${rels.join('; ')})` : ''} (${now.stamp})`);
 }
 
 // Keys never reach a record: known key shapes, and any long unbroken mixed token. Extend with config `secretPatterns`.
@@ -1068,9 +1101,9 @@ export function extractLatestDateFromText(text, fallbackYear = new Date().getUTC
 // ── CLI option parsing ───────────────────────────────────────────────────────
 
 const TIME_FLAGS = new Set(['time', 'date', 'updated', 'timestamp', 'at']);
-const WORD_FLAGS = new Set(['tags', 'context', 'source', 'note', 'standing', 'supersedes', 'help', 'root', ...TIME_FLAGS]);
+const WORD_FLAGS = new Set(['tags', 'context', 'source', 'note', 'supersedes', 'help', 'root', ...TIME_FLAGS]);
 const BRIEF_FLAGS = new Set(['all', 'limit', 'full', 'help', 'root']);
-const BOOL_FLAGS = new Set(['all', 'full', 'strict', 'check', 'update', 'help', 'mail', 'config', 'evidence', 'standing', 'stop', 'pin', 'fetch', 'claude-code', 'starter', 'no-lesson']);
+const BOOL_FLAGS = new Set(['all', 'full', 'strict', 'check', 'update', 'help', 'mail', 'config', 'evidence', 'show', 'stop', 'pin', 'fetch', 'claude-code', 'starter', 'no-lesson']);
 
 function parseCli(argv) {
   const flags = Object.create(null);
@@ -1184,8 +1217,8 @@ function buildAgentsSection(withMail) {
     "",
     "Your memory for this project is plain Markdown in this repository: `HANDOFF.md` and `records/`. Read and write it with the `recollector` command or as ordinary files.",
     "- When you start, and after any reset of your context, run `recollector now` and read it whole.",
-    "- Before a task, run `recollector brief <the task>` and follow what it prints. Before you ask the user anything, run `recollector ask <your question>`, and if they already answered, use that answer.",
-    "- Nothing leaves you unchecked: write anything going to the user or another agent (a message, a mail, a prompt, a file) as a draft and run `recollector before <draft>`. Obey every procedure line and decision it prints. It stops on a line that says never, only or nothing: change the draft, or rerun with `--ok \"<why it obeys>\"`. Send exactly what passed. Where the harness has hooks, `recollector hook send` and `hook stop` run the same check.",
+    "- Before a task, run `recollector brief <the task>` and follow what it prints. Before you ask the user anything, run `recollector brief <your question>`, and if they already answered, use that answer.",
+    "- Nothing leaves you unchecked: write anything going to the user or another agent (a message, a mail, a prompt, a file) as a draft and run `recollector before <draft>`. It stops only when the draft breaks a rule (a leaked key, a forbidden command or phrase, a public-text rule, a question a live decision already answers, or a positively asserted procedure prohibition) and shows other related rules as non-blocking reminders. Change a violating draft, or rerun with `--ok \"<why it obeys>\"` for a real exception. Send exactly what passed. Where the harness has hooks, `recollector hook send` and `hook stop` run the same check.",
     "- The user's messages are recorded as they arrive where the hooks are installed. Otherwise record their exact words yourself (`word`). Say in one line what a word decides (`note`), and open anything to do (`item`, with who does it and when it is done). Treat ideas and findings from anywhere, other agents and reports included, the same way: work, a note, or a recorded decision not to, with the reason.",
     "- When the user corrects you or something goes wrong, the lesson goes into the how-to it came from (`procedure`) that turn, before you fix the thing itself, so no agent repeats it. When the lesson forbids something, write it as a never or only line: `before` then shows it beside every draft it touches. Add no check that refuses: the hooks show the goal, the procedures a message touches and the person's words, and you act on them.",
     "- A note, title or summary an agent writes is never the user's words. Quote them verbatim and never attribute to them a figure or rule they did not say.",
@@ -1431,7 +1464,7 @@ function cmdBrief(root, cfg, flags, pos, hooks) {
   const now = nowInZone(cfg);
   const wordsData = loadWords(root, cfg);
   const candidates = [];
-  printDecided(root, cfg, query, {limit: 8, all: includeAll, wordsByCite: wordsData.byCite});
+  printDecided(root, cfg, query, {limit: full ? 24 : 8, all: includeAll, wordsByCite: wordsData.byCite});
 
   for (const p of loadProcedures(root, cfg).items) {
     candidates.push({...p, kind: 'procedure', label: 'PROCEDURE', date: p.updated.slice(0, 10)});
@@ -1449,7 +1482,7 @@ function cmdBrief(root, cfg, flags, pos, hooks) {
   }
   for (const w of wordsData.allEntries) {
     if ((w.supersededBy || w.source === 'relay') && !includeAll) continue;
-    candidates.push({...w, id: w.cite, kind: 'words', title: w.note, label: w.source === 'relay' ? 'RELAY' : w.standing ? 'WORDS standing' : 'WORDS', body: [w.context, w.quote].join('\n')});
+    candidates.push({...w, id: w.cite, kind: 'words', title: w.note, label: w.source === 'relay' ? 'RELAY' : 'WORDS', body: [w.context, w.quote].join('\n')});
   }
   candidates.push(...loadConfiguredLogs(root, cfg, {includeAll, now}));
   candidates.push(...(hooks?.extraBrief?.(root, cfg, {includeAll, now}) || []));
@@ -1462,7 +1495,12 @@ function cmdBrief(root, cfg, flags, pos, hooks) {
     matches.push(match);
   }
   const exactCount = matches.filter(match => match.matched === terms.length).length;
-  const ranked = exactCount ? matches.filter(match => match.matched === terms.length) : matches;
+  const multiCount = !exactCount && terms.length >= 2 ? matches.filter(match => match.matched >= 2).length : 0;
+  const ranked = exactCount
+    ? matches.filter(match => match.matched === terms.length)
+    : multiCount
+      ? matches.filter(match => match.matched >= 2)
+      : matches;
   ranked.sort((a, b) =>
     Number(b.exactProcedure) - Number(a.exactProcedure) ||
     b.matched - a.matched ||
@@ -1804,7 +1842,7 @@ export function looseEnds(root, cfg, now, items, words, preloaded = null) {
       ends.push({
         kind: 'silent',
         ageMs: h.ageMs,
-        text: `${h.name} silent ${ageText}, holds ${h.openItems.length}: recollector move ${shellArg(h.name)} <to>`,
+        text: `${h.name} silent ${ageText}, holds ${h.openItems.length}: reassign its items with recollector item update <id> --holder <to>`,
       });
     }
   }
@@ -2104,25 +2142,6 @@ export function looseEnds(root, cfg, now, items, words, preloaded = null) {
   return ends;
 }
 
-// ask: before asking the user anything, print what they already said about it. Every word that holds all the terms,
-// newest first, each with its note. If this prints the answer, use it and don't ask.
-function cmdAsk(root, cfg, flags, rest) {
-  const terms = rest.join(' ').toLowerCase().split(/\s+/).filter(Boolean);
-  if (!terms.length) fail('ask needs words: recollector ask <what you would ask the user>');
-  const {allEntries, byCite} = loadWords(root, cfg);
-  const decided = printDecided(root, cfg, rest.join(' '), {limit: 8, wordsByCite: byCite});
-  const groups = topicGroups(rest.join(' '), cfg);
-  const words = allEntries.filter(w => !w.supersededBy && w.source !== 'relay')
-    .map(w => ({w, n: sharedGroups(groups, `${w.quote}\n${w.context}\n${w.note}`)})).filter(x => x.n > 0)
-    .sort((a, b) => b.n - a.n || `${b.w.date} ${b.w.time}`.localeCompare(`${a.w.date} ${a.w.time}`)).map(x => x.w);
-  const limit = Number(flags.limit) || 12;
-  console.log(`THE PERSON'S WORDS on "${terms.join(' ')}" (${words.length}, most terms first, then newest):`);
-  if (!words.length && !decided) console.log('  (nothing recorded on these words. Try the other words they use for it before you ask.)');
-  for (const w of words.slice(0, limit)) {
-    const mark = w.supersededBy ? ` (superseded by ${w.supersededBy})` : w.standing ? ' (standing)' : '';
-    console.log(`- ${w.cite} ${w.time || w.date}${mark}: "${clip(w.quote.replace(/\s+/g, ' '), 220)}"${w.note ? ` — lead's note, not the person's words: ${w.note}` : ''}`);
-  }
-}
 
 async function cmdNow(root, cfg, flags) {
   const now = nowInZone(cfg);
@@ -2167,7 +2186,51 @@ async function cmdNow(root, cfg, flags) {
   };
   const task = w => `${w.title}${w.next ? ` -> ${w.next}` : ''}`;
 
+  if (!full) {
+    // About 6 KB: what a frontier agent needs to act, one line each. --full prints everything else.
+    console.log(`recollector now — ${now.stamp}`);
+    printFundamentals(root, cfg);
+    const mission = activeMission(allDecisions, wordsData.byCite, cfg);
+    if (mission) console.log(clip(mission.title.replace(/^MISSION:?\s*/i, `MISSION (words ${citedWordsTime(mission, wordsData.byCite, cfg) || 'not cited'}): `), 400));
+    const parked = workItems.filter(w => isLiveWork(w, cfg) && w.status === 'parked');
+    if (parked.length) {
+      console.log(`WAITS (${parked.length}):`);
+      for (const w of parked.slice(0, 12)) console.log(`- ${clip(w.title, 90)}`);
+      if (parked.length > 12) console.log(`  + ${parked.length - 12} more: recollector now --full`);
+    }
+    const live = workItems.filter(w => isLiveWork(w, cfg) && !['parked', 'idea'].includes(w.status));
+    const hoursSince = w => { const ts = latestItemTimestamp(w, now, cfg); return ts ? (now.epochMs - ts.epochMs) / 3600000 : Infinity; };
+    const stamp = now.stamp.slice(0, 16);
+    const late = w => Boolean(w.due && w.due.slice(0, 16) < stamp);
+    const promises = live.filter(w => w.tags.includes('promise'));
+    if (promises.length) {
+      console.log(`PROMISED (${promises.length}):`);
+      for (const w of promises.slice(0, 8)) console.log(`- ${clip(w.title, 90)}${w.due ? ` due ${w.due.slice(5, 16)}` : ''}${late(w) ? ' OVERDUE' : ''}`);
+      if (promises.length > 8) console.log(`  + ${promises.length - 8} more: recollector now --full`);
+    }
+    { const owed = lessonOwed(root, cfg); if (owed) console.log(clip(owedLine(owed), 220)); }
+    const ends = looseEnds(root, cfg, now, workItems, recentWords, {procedureItems, gitState, decisions: allDecisions, wordsByCite: wordsData.byCite});
+    if (ends.length) {
+      console.log(`LOOSE ENDS (${ends.length}):`);
+      // The owner's words nobody cited come first (the newest three), then the first others.
+      const shown = [...ends.filter(e => e.kind === 'uncited').slice(-3), ...ends.filter(e => e.kind !== 'uncited').slice(0, 3)];
+      for (const e of shown) console.log(`- ${clip(e.text, 120)}`);
+      if (ends.length > shown.length) console.log(`  + ${ends.length - shown.length} more: recollector now --full`);
+    }
+    const rank = w => (late(w) ? 0 : 1) + (hoursSince(w) > TRIAGE_STALE_HOURS[w.priority || 'P2'] ? 0 : 2);
+    const order = [...live].sort((a, b) => String(a.priority || 'P3').localeCompare(String(b.priority || 'P3')) || rank(a) - rank(b) || hoursSince(b) - hoursSince(a));
+    console.log(`OPEN (${live.length}):`);
+    for (const w of order.slice(0, 20)) {
+      const h = hoursSince(w);
+      console.log(clip(`${w.priority || '--'}${h > TRIAGE_STALE_HOURS[w.priority || 'P2'] ? ' STALE' : ''}${late(w) ? ' OVERDUE' : ''} ${w.title} [${w.holder || 'nobody'}]`, 110));
+    }
+    if (live.length > 20) console.log(`  + ${live.length - 20} more: recollector now --full`);
+    console.log('More: recollector now --full (decisions, hand-off, words, ideas), recollector brief <topic>.');
+    return;
+  }
+
   console.log(`recollector now — ${now.stamp}`);
+  printFundamentals(root, cfg);
   // Exactly one pinned MISSION prints, the newest, with the time of its cited words.
   const mission = activeMission(allDecisions, wordsData.byCite, cfg);
   if (mission) {
@@ -2208,7 +2271,7 @@ async function cmdNow(root, cfg, flags) {
     }
   }
   { const owed = lessonOwed(root, cfg); if (owed) console.log(owedLine(owed)); }
-  { const tally = beforeTally(root); if (tally.passed + tally.stopped + tally.waved) console.log(`BEFORE (24h): ${tally.passed} passed, ${tally.stopped} stopped, ${tally.waved} waved through with --ok${tally.by.size ? `. Stops by procedure: ${[...tally.by].sort((a, b) => b[1] - a[1]).map(([id, n]) => `${id} ${n}`).join(', ')}` : ''}`); }
+  { const tally = beforeTally(root); if (tally.passed + tally.stopped + tally.waved) console.log(`BEFORE (24h): ${tally.passed} passed, ${tally.stopped} stopped, ${tally.waved} waved through with --ok${tally.by.size ? `. Stops by procedure: ${[...tally.by].sort((a, b) => b[1] - a[1]).map(([id, n]) => `${id} ${n}`).join(', ')}` : ''}${tally.wavedBy.size ? `. Waved with --ok: ${[...tally.wavedBy].sort((a, b) => b[1] - a[1]).map(([id, n]) => `${id} ${n}`).join(', ')}` : ''}`); }
   // The state, computed from the sources each time (config `state`: a command, run from the records root), so it cannot go
   // stale the way hand-written facts do.
   if (cfg.state && !flags.nostate) {
@@ -2355,7 +2418,7 @@ async function cmdNow(root, cfg, flags) {
   } else if (running.length === 1) {
     console.log(`RUNNING BY HOLDER (1): ${byHolder[0][0]} (1): ${clip(running[0].title, 54)} — recollector now --full`);
   } else {
-    console.log(`RUNNING BY HOLDER (${running.length} across ${byHolder.length} holders): recollector who | recollector now --full`);
+    console.log(`RUNNING BY HOLDER (${running.length} across ${byHolder.length} holders): recollector now --full`);
   }
 
   const ideas = byStatus.get('idea') || [];
@@ -2407,79 +2470,6 @@ async function cmdNow(root, cfg, flags) {
   writeLastNowMs(root, callerKey, now.epochMs);
 }
 
-function cmdWho(root, cfg, flags) {
-  const now = nowInZone(cfg);
-  const showAll = Boolean(flags.all);
-  const work = loadWork(root, cfg);
-  const holders = [...collectHolders(root, cfg, now, work.items).values()]
-    .filter(h => showAll ? (h.openItems.length > 0 || h.lastSeen) : h.openItems.length > 0)
-    .sort((a, b) =>
-      Number(b.silent) - Number(a.silent) ||
-      (b.silent ? b.ageMs - a.ageMs : b.openItems.length - a.openItems.length) ||
-      a.name.localeCompare(b.name));
-
-  console.log(`recollector who — ${now.stamp} (${holders.length} holder${holders.length === 1 ? '' : 's'})`);
-  if (!holders.length) {
-    console.log('  (none)');
-    return;
-  }
-  for (const h of holders) {
-    const seenText = h.lastSeen
-      ? `${formatAge(h.ageMs)} ago (${h.lastSeen.stamp}, ${h.lastSeen.source.split(':')[0]})`
-      : 'never';
-    const cadenceText = formatAge(h.cadenceMs);
-    const bySt = Map.groupBy(h.openItems, w => w.status);
-    const breakdown = [...bySt].map(([s, list]) => `${list.length} ${s}`).join(', ');
-    const sample = h.openItems.slice(0, 3).map(w => w.id).join(', ') + (h.openItems.length > 3 ? ` (+${h.openItems.length - 3})` : '');
-    const flag = h.silent ? 'SILENT ' : '';
-    const holdsText = h.openItems.length ? `holds ${h.openItems.length} (${breakdown}): ${sample}` : 'holds 0';
-    console.log(`- ${h.name}: ${flag}last seen ${seenText}, cadence ${cadenceText}, ${holdsText}`);
-  }
-}
-
-function cmdMove(root, cfg, flags, pos) {
-  rejectInventedTimeFlags(flags);
-  const [fromRaw, toRaw] = pos;
-  const from = String(fromRaw || '').trim();
-  const to = String(toRaw || '').trim();
-  if (!from || !to) fail('usage: recollector move <from> <to> [--note TEXT]');
-
-  const now = nowInZone(cfg);
-  const fromSlug = slugify(from, 48);
-  const fromLower = from.toLowerCase();
-  const note = flags.note ? String(flags.note).trim() : '';
-  const work = loadWork(root, cfg);
-  const moved = [];
-
-  for (const w of work.items) {
-    if (!isLiveWork(w, cfg) || ['parked', 'idea'].includes(w.status)) continue;
-    const rawHolder = String(w.holder || '').trim();
-    const pHolder = primaryHolder(rawHolder, cfg);
-    const matches = rawHolder.toLowerCase() === fromLower ||
-      pHolder.toLowerCase() === fromLower ||
-      slugify(pHolder, 48) === fromSlug;
-    if (!matches) continue;
-
-    const prevHolder = w.meta.holder || 'none';
-    noteClock(now, cfg, w.meta.updated, w.id);
-    w.meta.holder = to;
-    w.meta.updated = now.stamp;
-    delete w.meta.status_inferred;
-
-    const logParts = [`holder ${prevHolder} -> ${to}`];
-    if (note) logParts.push(note);
-    const logLine = `- ${now.stamp}: ${logParts.join(' — ')}`;
-    let body = w.body.trim();
-    body = /^## Log\b/m.test(body) ? `${body}\n${logLine}` : `${body}\n\n## Log\n\n${logLine}`;
-    writeFileAtomic(w.absPath, serializeFrontMatter(w.meta, body, WORK_KEY_ORDER));
-    moved.push(w.id);
-  }
-  console.log(`moved ${moved.length} open item(s) from ${from} to ${to} (${now.stamp})${moved.length ? ': ' + moved.join(', ') : ''}`);
-  const named = new RegExp(`(^|[^\\p{L}\\p{N}])${from.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')}([^\\p{L}\\p{N}]|$)`, 'iu');
-  const stale = loadProcedures(root, cfg).items.flatMap(p => p.body.split('\n').filter(l => named.test(l)).map(l => `  [${p.id}] ${clip(l, 200)}`));
-  if (stale.length) console.log(`PROCEDURES still naming ${from} (fix each this turn: recollector procedure update <id> --body -):\n${stale.join('\n')}`);
-}
-
 // ── Command: word ────────────────────────────────────────────────────────────
 
 function cmdWord(root, cfg, flags, pos, quiet = false) {
@@ -2518,7 +2508,6 @@ function cmdWord(root, cfg, flags, pos, quiet = false) {
   if (context) blockLines.push(`context: ${context}`);
   if (flags.source) blockLines.push(`source: ${String(flags.source).replace(/[\r\n]+/g, ' ').trim()}`);
   if (optionText(flags.note)) blockLines.push(`note: ${optionText(flags.note).replace(/\s+/g, ' ')}`);
-  if (flags.standing === true) blockLines.push('standing: true');
   if (optionText(flags.supersedes)) blockLines.push(`supersedes: ${formatList(parseList(flags.supersedes))}`);
   blockLines.push('');
   for (const line of text.replace(/\r\n/g, '\n').split('\n')) blockLines.push(line ? `> ${line}` : '>');
@@ -2535,11 +2524,11 @@ function cmdWord(root, cfg, flags, pos, quiet = false) {
 
 // ── Command: note ────────────────────────────────────────────────────────────
 
-// A word is noted in one line: what it decides. --standing settles it, and --supersedes retires an older word
+// A word is noted in one line: what it decides. --supersedes retires an older word
 // without touching it. Header lines sit above the quote, and the quote is never edited.
 function cmdNote(root, cfg, flags, pos) {
   rejectInventedTimeFlags(flags);
-  const help = 'usage: recollector note <cite> <what it decides> [--standing] [--supersedes CITE]';
+  const help = 'usage: recollector note <cite> <what it decides> [--supersedes CITE]';
   const cite = pos[0] || '';
   const [day, id] = cite.split('#');
   if (!id || !isValidYmd(day)) fail(help);
@@ -2557,20 +2546,17 @@ function cmdNote(root, cfg, flags, pos) {
     else if (value) lines.splice(end++, 0, `${key}: ${value}`);
   };
   const note = pos.slice(1).join(' ').replace(/\s+/g, ' ').trim();
-  if (!note && flags.standing === undefined && flags.supersedes === undefined) fail(help);
+  if (!note && flags.supersedes === undefined) fail(help);
   if (note) set('note', note);
-  if (flags.standing !== undefined) set('standing', flags.standing === true || flags.standing === 'true' ? 'true' : '');
   if (flags.supersedes !== undefined) {
     const old = parseList(optionText(flags.supersedes));
     citedWords(root, cfg, old);
     set('supersedes', formatList(old));
   }
   writeFileAtomic(file, lines.join('\n'));
-  const count = standingWords(root, cfg).length;
   if (flags['no-lesson']) clearLesson(root);
-  console.log(`noted ${cite} (${count} standing)`);
+  console.log(`noted ${cite}`);
   if (note.length > 90) console.warn('Warning: now clips a note over 90 characters. Say it in fewer words.');
-  if (count > 20) console.warn(`Warning: ${count} standing words and now prints 20. Retire one: recollector note <cite> --standing=false`);
 }
 
 // The names in what the user just said (a tool, a person, a lane, a product) are looked up across every record before the
@@ -2652,7 +2638,7 @@ export function procedureMatches(root, cfg, text) {
 }
 
 // One recall for every command that writes or asks. A record's cited words print whole. Then the person's other words and
-// that share its rarest terms, standing words first. Each shared term counts 1 over the number of records that hold it, so common
+// that share its rarest terms. Each shared term counts 1 over the number of records that hold it, so common
 // words fall away in any language without a word list.
 export function saidAbout(root, cfg, text, {cites = [], skip = [], limit = 3} = {}) {
   const {allEntries, byCite} = loadWords(root, cfg);
@@ -2660,20 +2646,18 @@ export function saidAbout(root, cfg, text, {cites = [], skip = [], limit = 3} = 
   const hidden = new Set([...cites, ...skip]);
   const docs = [];
   for (const w of allEntries) {
-    if (!hidden.has(w.cite) && !w.supersededBy && w.source !== 'relay') docs.push({kind: 'words', id: w.cite, at: w.time || w.date, show: w.quote, note: w.note, standing: w.standing, text: searchText(`${w.quote}\n${w.context}\n${w.note}`)});
+    if (!hidden.has(w.cite) && !w.supersededBy && w.source !== 'relay') docs.push({kind: 'words', id: w.cite, at: w.time || w.date, show: w.quote, note: w.note, text: searchText(`${w.quote}\n${w.context}\n${w.note}`)});
   }
   const scores = new Map();
   for (const match of searchTerms(searchText(text))) {
     const hits = docs.filter(doc => match(doc.text));
     for (const doc of hits) scores.set(doc, (scores.get(doc) || 0) + 1 / hits.length);
   }
-  const have = new Set(settledKeys(text));
-  const touched = docs.filter(doc => doc.standing && touches(settledKeys(doc.note), have));
-  const related = [...touched, ...[...scores]
-    .filter(([doc, score]) => score >= 0.25 && !touched.includes(doc))
+  const related = [...scores]
+    .filter(([, score]) => score >= 0.25)
     .sort((a, b) => b[1] - a[1] || String(b[0].at).localeCompare(String(a[0].at)))
     .slice(0, limit)
-    .map(([doc]) => doc)];
+    .map(([doc]) => doc);
   return {cited, related};
 }
 
@@ -2683,7 +2667,7 @@ function printSaid(root, cfg, text, opts) {
   console.log("SAID (the person's own words on this. Act and ask from these, never from memory):");
   for (const w of cited) console.log(`- cited ${w.cite} ${w.time || w.date}: "${clip(w.quote, 220)}"`);
   for (const doc of related) {
-    console.log(`- ${doc.id} ${doc.at}${doc.standing ? ' (standing)' : ''}: "${clip(doc.show, 220)}"${doc.note ? ` — lead's note, not the person's words: ${doc.note}` : ''}`);
+    console.log(`- ${doc.id} ${doc.at}: "${clip(doc.show, 220)}"${doc.note ? ` — lead's note, not the person's words: ${doc.note}` : ''}`);
   }
   return true;
 }
@@ -2904,9 +2888,9 @@ function cmdItem(root, cfg, flags, pos) {
   let body = entry.body.trim();
   body = /^## Log\b/m.test(body) ? `${body}\n${logLine}` : `${body}\n\n## Log\n\n${logLine}`;
   writeFileAtomic(entry.absPath, serializeFrontMatter(entry.meta, body, WORK_KEY_ORDER));
-  console.log(`updated work item ${id} (${newStatus}, holder: ${newHolder || 'none'}, ${now.stamp})`);
+  const summary = [...changes, ...(outcome ? [`outcome: ${outcome}`] : []), ...(note ? [clip(note, 80)] : [])].join('; ') || `${newStatus}, holder: ${newHolder || 'none'}`;
+  console.log(`updated work item ${id}: ${summary} (${now.stamp})`);
   const cites = parseList(entry.meta.words);
-  printSaid(root, cfg, [entry.meta.title, entry.meta.next, note, outcome].join('\n'), {cites});
   if (newStatus === 'parked' && (newStatus !== prevStatus || flags.status !== undefined) && prevTags.length) {
     printReleaseScope(root, cfg, id, 'parking', prevTags, updateCites);
   } else if (removedTags.length) {
@@ -2959,7 +2943,19 @@ function cmdTidy(root, cfg, flags) {
       : '# Backlog\n\nOne line per item nobody is working on. Open one again with `recollector item open`. Git keeps each item\'s history.\n\n';
     writeFileAtomic(backlogPath, head + moved.map(l => clip(l, 220)).join('\n') + '\n');
   }
-  console.log(`tidy: removed ${removed} closed, moved ${moved.length} untouched for ${days}+ days to ${cfg.recordsDir}/backlog.md, ${items.length - removed - moved.length} live`);
+  // Decisions leave the matching set when they stop deciding anything: a superseded one, and a one-off (--once <work id or tag>)
+  // whose work has no live item left. They move to <records>/archive/decisions/.
+  const liveWork = loadWork(root, cfg).items;
+  const named = new Set(liveWork.flatMap(w => [w.id, ...w.tags].map(x => String(x).toLowerCase())));
+  const archived = [];
+  for (const d of loadDecisions(root, cfg).items) {
+    if (d.status === 'live' && !(d.once && !named.has(d.once.toLowerCase()))) continue;
+    const target = join(root, cfg.recordsDir, 'archive', 'decisions', basename(d.absPath));
+    mkdirSync(dirname(target), {recursive: true});
+    renameSync(d.absPath, target);
+    archived.push(d.id);
+  }
+  console.log(`tidy: removed ${removed} closed, moved ${moved.length} untouched for ${days}+ days to ${cfg.recordsDir}/backlog.md, ${items.length - removed - moved.length} live; archived ${archived.length} decisions (superseded or finished)`);
 }
 
 // ── Command: procedure ───────────────────────────────────────────────────────
@@ -3023,6 +3019,11 @@ function cmdCheck(root, cfg, flags, hooks) {
   const procedures = loadProcedures(root, cfg);
   const warnings = words.parseErrors.map(({file, error}) => `${file}: ${error}`);
   for (const records of [work, procedures]) warnings.push(...recordProblems(records));
+  const fundamentals = loadFundamentals(root, cfg);
+  if (fundamentals.length > FUNDAMENTALS_MAX) warnings.push(`fundamentals: ${fundamentals.length} lines, keep ${FUNDAMENTALS_MAX} or fewer`);
+  for (const line of fundamentals) {
+    if (line.split(/\s+/).length > FUNDAMENTAL_WORDS) warnings.push(`fundamentals: over ${FUNDAMENTAL_WORDS} words: ${line.slice(0, 60)}`);
+  }
   const cutOff = now.epochMs + CLOCK_GRACE_MS;
   const checkTime = (stamp, subject) => {
     if (!stamp) return null;
@@ -3230,80 +3231,6 @@ function cmdRender(root, cfg, flags, hooks) {
   return Object.keys(views);
 }
 
-function cmdSync(root, cfg, flags, hooks) {
-  const git = (...args) => execFileSync('git', ['-C', root, ...args], {
-    encoding: 'utf8', stdio: ['ignore', 'pipe', 'pipe'], maxBuffer: 32 * 1024 * 1024,
-  });
-  const probe = (status, ...args) => {
-    try { return git(...args).trim(); }
-    catch (err) { if (err.status === status) return null; throw err; }
-  };
-  const branch = probe(1, 'symbolic-ref', '--quiet', '--short', 'HEAD');
-  if (!branch) fail('Check out a Git branch before syncing.');
-  if (probe(1, 'rev-parse', '--verify', '--quiet', 'MERGE_HEAD')) fail('Finish the Git merge before syncing.');
-  const remote = optionText(flags.remote) || probe(1, 'config', '--get', `branch.${branch}.remote`) || 'origin';
-  const target = optionText(flags.branch) || probe(1, 'config', '--get', `branch.${branch}.merge`) || branch;
-  const ref = target.startsWith('refs/heads/') ? target : `refs/heads/${target}`;
-  git('check-ref-format', ref);
-  const prefix = git('rev-parse', '--show-prefix').trimEnd();
-  const withoutLock = ':(exclude,glob)**/.recollector-lock/**';
-  const literal = path => `:(literal)${path}`;
-
-  function fetchTip() {
-    if (!git('ls-remote', '--heads', '--', remote, ref).trim()) return null;
-    git('fetch', '--no-tags', '--no-recurse-submodules', '--', remote, ref);
-    return git('rev-parse', 'FETCH_HEAD').trim();
-  }
-
-  let tip = fetchTip();
-  const views = cmdRender(root, cfg, {}, hooks);
-  const paths = [cfg.recordsDir, 'records/config.json', ...views].filter(path =>
-    existsSync(join(root, path)) || git('ls-files', '--', literal(path)).trim()).map(literal);
-  if (paths.length) {
-    git('add', '-A', '--', ...paths, withoutLock);
-    if (probe(1, 'diff', '--cached', '--quiet', '--', ...paths, withoutLock) === null) {
-      git('commit', '--only', '-m', 'Update Recollector records', '--', ...paths, withoutLock);
-    }
-  }
-
-  for (let attempt = 0; attempt < 8; attempt++) {
-    if (tip && probe(1, 'merge-base', '--is-ancestor', tip, 'HEAD') === null) {
-      const localViews = new Set(cfg.views.map(view => prefix + view.path));
-      try { git('merge', '--no-ff', '--no-commit', '--no-edit', tip); }
-      catch (err) {
-        if (!probe(1, 'rev-parse', '--verify', '--quiet', 'MERGE_HEAD')) throw err;
-      }
-      const conflicts = git('diff', '--name-only', '--diff-filter=U', '-z').split('\0').filter(Boolean);
-      const viewConflicts = conflicts.filter(path => localViews.has(path));
-      if (viewConflicts.length) {
-        git('restore', '--source=HEAD', '--staged', '--worktree', '--', ...viewConflicts.map(path => `:(top,literal)${path}`));
-      }
-      const sourceConflicts = conflicts.filter(path => !localViews.has(path));
-      if (sourceConflicts.length) fail(`Resolve Git conflicts at ${sourceConflicts.join(', ')} and finish the merge. Then run sync again.`);
-
-      try {
-        cfg = loadConfig(root);
-        const mergedViews = cmdRender(root, cfg, {}, hooks);
-        if (mergedViews.length) git('add', '-A', '--', ...mergedViews.map(literal));
-        git('commit', '-m', 'Merge Recollector records');
-      } catch (err) {
-        git('merge', '--abort');
-        throw err;
-      }
-    }
-    try {
-      git('push', '--', remote, `HEAD:${ref}`);
-      console.log(`synced ${remote}/${ref.slice('refs/heads/'.length)}`);
-      return;
-    } catch (err) {
-      const latest = fetchTip();
-      if (latest === tip) throw err;
-      tip = latest;
-    }
-  }
-  fail('The remote kept changing. Run sync again to push the local commits.');
-}
-
 // ── Usage and entrypoint ─────────────────────────────────────────────────────
 
 function usage(command) {
@@ -3316,46 +3243,61 @@ function usage(command) {
 
   init [--config] [--mail] [--claude-code] [--starter]   (mail, hooks and starter procedures are optional add-ons)
   ${word}
-  note <cite> <what it decides> [--standing] [--supersedes CITE]
-  decide <the decision in one line> --words CITES [--topics a,b] [--area AREA] [--supersedes ID] [--beside [ID]] [--pin]
+  note <cite> <what it decides> [--supersedes CITE]
+  decide <the decision in one line> --words CITES [--topics a,b] [--area AREA] [--supersedes ID] [--beside [ID]] [--pin] [--once WORK]
   item open|idea <title> [--status TEXT] [--holder TEXT] [--words CITES] [--evidence]
   item update|done|decline <id> [--next TEXT] [--due WHEN] [--note TEXT] [--outcome TEXT] [--untag a,b]  (done and decline remove the item)
   tidy [--days N]   remove closed items, move items untouched for N days (3) to records/backlog.md
-  move <from> <to> [--note TEXT]
-  who [--all]
   procedure --title TEXT --body TEXT [--when TEXT]
   procedure update <id> [--title TEXT] [--body TEXT]
-  before <draft file...|-|text> [--ok WHY]   (run on anything before it leaves you: prints how we do it, the person's decisions, the rules)
+  before <draft file...|-|text> [--kind KIND] [--ok WHY] [--show]   (check a draft before it leaves you: stops only on a broken rule, shows related rules as reminders; --show prints all it checked)
   before --stamped <file|->     (exit 0 if that exact text passed before in the last 24 hours, else 4)
-  brief [--all] [--limit N] [--full] <words...>
-  ask [--limit N] <words...>   (the user's past words on it: run before asking the user anything)
-  settled [--check FILE|-]      (the facts the user settled: paste into every packet, and check a draft before it reaches them)
-  now [--days N] [--holder NAME] [--full]
+  brief [--all] [--limit N] [--full] <words...>   (decisions, procedures, work and the person's words on it: run before a task and before asking the person anything)
+  settled [--check FILE|-]      (fundamentals and pinned decisions: paste into every packet, and check a draft before it reaches them)
+  now [--days N] [--holder NAME] [--full]   (about 6 KB: --full prints everything)
   check
   render [--check]
-  sync [--remote NAME] [--branch NAME]
   hook start|prompt|send|stop   (a harness calls these: each start, each message from the person, each send, the last message)
   mail <send|list|read|done|clean|check|restore>
 
 Use --root PATH to select the project directory. Use --body - to read Markdown from stdin.`);
 }
 
-// Settled facts are the notes of the standing words. `settled` prints them for any packet sent to another agent or lab, and
+// Settled facts are the pinned decisions. `settled` prints them for any packet sent to another agent or lab, and
 // `settled --check FILE` (or stdin) flags each line of a draft that touches one, before the text reaches the person. A worker's
 // doubt about a settled fact is never relayed: a packet carries the facts, and the lead's own message is checked.
 const SETTLED_STOP = new Set('about after again also always being every from have into just more most never only other over same should since some than that their them then there these they this those very what when where which while will with would your'.split(' '));
 const settledKeys = text => [...new Set(String(text || '').toLowerCase().match(/[a-z][a-z0-9-]{3,}/g) || [])]
   .filter(w => !SETTLED_STOP.has(w)).map(w => w.slice(0, 6));
 // Two shared stems, or one distinctive one (a word of six letters or more, kept as a six-letter stem): "iPhone" alone must
-// reach a standing word about having no iPhone.
+// reach a pinned decision about having no iPhone.
 const touches = (keys, have) => { const shared = keys.filter(k => have.has(k)); return keys.length > 0 && (shared.length >= Math.min(2, keys.length) || shared.some(k => k.length >= 6)); };
+// ── Add-on: fundamentals ────────────────────────────────────────────────────────
+// A project's few fundamentals, one short line each, in <records>/fundamentals.md ("- " or "1. " lines). Written for
+// frontier agents: no explanation. Agents see them at start (now), in every packet (settled) and on every prompt.
+const FUNDAMENTALS_MAX = 12;
+const FUNDAMENTAL_WORDS = 20;
+function loadFundamentals(root, cfg) {
+  const path = join(root, cfg.recordsDir, 'fundamentals.md');
+  if (!existsSync(path)) return [];
+  return readFileSync(path, 'utf8').split('\n').map(line => line.trim())
+    .filter(line => /^(?:[-*]|\d+\.)\s+\S/.test(line)).map(line => line.replace(/^(?:[-*]|\d+\.)\s+/, ''));
+}
+function printFundamentals(root, cfg) {
+  const items = loadFundamentals(root, cfg);
+  if (!items.length) return;
+  console.log('FUNDAMENTALS:');
+  items.forEach((line, i) => console.log(`${i + 1}. ${line}`));
+}
+
 function cmdSettled(root, cfg, flags, rest = []) {
   const facts = standingWords(root, cfg);
   const check = flags.check === true && rest[0] ? rest[0] : flags.check;
   if (check === undefined) {
-    console.log('SETTLED (the person settled these: state them as facts, never doubt or re-check them):');
-    if (!facts.length) console.log('  (none: settle one with note <cite> <the fact> --standing)');
-    for (const f of facts) console.log(`- ${f.title}${f.words?.length ? ` (${[].concat(f.words).join(', ')})` : ''}`);
+    printFundamentals(root, cfg);
+    console.log('SETTLED (state as facts, never doubt):');
+    if (!facts.length) console.log('  (none: settle one with decide "<the fact>" --words <cite> --pin)');
+    for (const f of facts) console.log(`- ${f.title}`);
     return;
   }
   const text = check === true || check === '-' ? readFileSync(0, 'utf8') : readFileSync(resolve(root, check), 'utf8');
@@ -3374,15 +3316,20 @@ function cmdSettled(root, cfg, flags, rest = []) {
 }
 
 // ── Command: before ──────────────────────────────────────────────────────────
-// Everything that leaves an agent goes through `before` first: a message to the person, a mail, a packet, a new session's
-// prompt, a file. Any agent in any environment runs it as a command; a harness with hooks calls the same check (hook send,
-// hook stop). It prints the procedure lines the draft touches (how this project does that thing), the person's decisions
-// on it and the settled facts it touches. A touched procedure line that says never, only or nothing is a rule: the draft
-// fails (exit 3) until it obeys, or `--ok "<why it obeys>"` records why it already does. A draft that passes is stamped by
-// its SHA-256 in the checkout's git directory, so a channel the project owns refuses unchecked text (`before --stamped`).
+// Everything that leaves an agent goes through `before` first: a message to the person, a mail, a packet, a brief, a new
+// session's prompt, a public doc or a file. Any agent in any environment runs it as a command; a harness with hooks calls
+// the same check (hook send, hook stop). It stops (exit 3) only when the draft actually does what a rule forbids:
+//   1. Known secret/API-key or private-key shapes in the draft text.
+//   2. Literal forbidden commands, paths or quoted phrases extracted from procedures (or `before.forbid` in config.json).
+//   3. Semicolons in public text when a public-text rule forbids them.
+//   4. Questions directed to the person that a live cited/pinned decision already answers.
+//   5. Scoped prose rules (`never`, `only`, `nothing`) whose forbidden action the draft positively asserts.
+// Other related rule lines show as a short non-blocking reminder (`--show` prints the full check).
 const BEFORE_HIT = 5.5;
-// A request to the person: a question or an imperative they would act on.
-const BEFORE_ASK = /\b(?:please|can you|could you|would you|you(?:'ll| will)? need to|send me|tell me)\b|(?:(?:^|\n)\s*(?:[-*]\s+)?|[.!?:]\s+)(?:launch|relaunch|resume|paste|upload|submit|install|tap|approve|reply|choose|pick)\b/i;
+// A decision reaches the prompt hook only when its title matches two of the message's words, or a pinned one matches one.
+const HOOK_DECISION_SCORE = 6;
+const DRAFT_KINDS = new Set(['message', 'mail', 'packet', 'brief', 'public', 'general']);
+const SECRET_SHAPE_RE = /\b(?:re_[A-Za-z0-9]{6,}_[A-Za-z0-9]{16,}|sk-(?:ant-|proj-)?[A-Za-z0-9_-]{20,}|gh[pousr]_[A-Za-z0-9]{30,}|github_pat_[A-Za-z0-9_]{40,}|AKIA[0-9A-Z]{16}|xox[abprs]-[A-Za-z0-9-]{10,}|AIza[0-9A-Za-z_-]{35}|glpat-[A-Za-z0-9_-]{20,})\b|-----BEGIN (?:[A-Z0-9 ]+ )?PRIVATE KEY-----/g;
 const RULE_STOP = new Set((
   'a about above after again against all almost alone along already also although always am among an and another any anybody anyone anything anywhere ' +
   'are around as at back be became because become becomes been before being below beside besides between both but by ' +
@@ -3392,7 +3339,7 @@ const RULE_STOP = new Set((
   'last least less let lets like likely make makes making many may maybe me might mine more most mostly much must mustnt my myself ' +
   'near nearly need needed needing needs neither never next no nobody none noone nor not nothing now nowhere ' +
   'of off often ok okay on once one ones only onto or other others otherwise our ours ourselves out outside over own owner ' +
-  'part per person please plus put puts rather really right ' +
+  'part per person please plus rather really right ' +
   'said same saw say saying says see seeing seen several shall she should shouldnt since so some somebody someone something sometime sometimes somewhere still such ' +
   'take taken takes taking tell telling tells than that the their theirs them themselves then there therefore these they thing things think thinks this those though through throughout thus to today together tonight too toward towards ' +
   'under unless until up upon us use used uses using user users usually very via want wanted wants was wasnt way ways we well were werent what whatever when whenever where wherever whether which while who whoever whole whom whose why will with within without wont would wouldnt ' +
@@ -3434,6 +3381,67 @@ function ruleTokens(text, keepOurs = false) {
   }
   return [...new Set(out)];
 }
+function escRegex(s) {
+  return String(s).replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+}
+export function detectDraftKind(text, paths = [], explicit = '') {
+  const forced = String(explicit || '').trim().toLowerCase();
+  if (forced) {
+    if (!DRAFT_KINDS.has(forced)) fail(`--kind must be one of: ${[...DRAFT_KINDS].join(', ')}`);
+    return forced;
+  }
+  const normPaths = (paths || []).map(p => posix(String(p || '')));
+  const bases = normPaths.map(p => basename(p));
+  const raw = String(text || '').trim();
+  const lines = raw.split(/\r?\n/);
+  const head = lines.slice(0, 8).join('\n');
+  const firstLine = lines.find(l => l.trim())?.trim() || '';
+
+  if (
+    (/^(?:From|To):/m.test(head) && /^(?:To|Subject):/m.test(head)) ||
+    normPaths.some(p => /(?:^|\/)mail\//i.test(p))
+  ) return 'mail';
+
+  const hasPacketStructure = (
+    (/^(?:FUNDAMENTALS|SETTLED)\b/m.test(raw) && /^##\s+(?:Do|Why|Start and bar|How we work)\b/im.test(raw)) ||
+    (/```json\s*\n\s*\{[^\n]*"ref"\s*:[^\n]*"paths"\s*:/m.test(raw)) ||
+    (/^For [A-Z][A-Z0-9_-]{1,24}:\s+(?:continue|stop|start|finish|repack)\b/m.test(firstLine))
+  );
+  if (
+    hasPacketStructure ||
+    normPaths.some(p => /(?:^|\/)packets?\//i.test(p))
+  ) return 'packet';
+
+  const hasBriefSections = (
+    /^##\s+Rules for every job\b/im.test(raw) ||
+    (/^##\s+(?:Do|Tasks?)\b/im.test(raw) && /^##\s+(?:Bar|Finish)\b/im.test(raw) &&
+      /^(?:From the lead|##\s+(?:Read first|Why|His words|Owner(?:'s)? words|Their words))\b/im.test(raw))
+  );
+  if (
+    hasBriefSections ||
+    normPaths.some(p => /(?:^|\/)(?:briefs\/|BRIEF\.md$|.*-brief\.md$)/i.test(p))
+  ) return 'brief';
+
+  if (
+    bases.some(b => /^(?:README|CHANGELOG|LICENSE|SECURITY|CONTRIBUTING)(?:\.[^/]+)?$/i.test(b) || /(?:listing|release[-_ ]notes|store[-_ ]copy|public[-_ ]words)/i.test(b)) ||
+    /^(?:#\s*)?(?:README|Release notes|Changelog|Store listing|App listing)\b(?:\s+(?:for|of|—|-|:)|:)/i.test(firstLine)
+  ) return 'public';
+
+  if (bases.some(b => /^(?:msg\d*|message|reply|response|answer|update)[._-]?/i.test(b))) return 'message';
+  return 'general';
+}
+function procedureScopes(p) {
+  const explicit = parseList(p.meta?.scope || p.meta?.for || p.meta?.kinds).map(s => s.toLowerCase()).filter(s => DRAFT_KINDS.has(s));
+  if (explicit.length) return new Set(explicit);
+  const head = `${p.id || ''} ${p.title || ''} ${p.when || ''}`;
+  if (/\b(?:public[-_ ]words|public\s+text|store\s+listing|app\s+copy|release\s+notes)\b/i.test(head)) {
+    return new Set(['public']);
+  }
+  if (/\b(?:message[-_ ]to[-_ ](?:him|her|them|the[-_ ]person|the[-_ ]user|the[-_ ]owner)|reply[-_ ]to[-_ ](?:him|her|them|the[-_ ]person|the[-_ ]user|the[-_ ]owner)|final\s+message)\b/i.test(head)) {
+    return new Set(['message', 'general']);
+  }
+  return null;
+}
 function unwrapProcedureSteps(body) {
   const out = [];
   for (const raw of String(body).split(/\r?\n/)) {
@@ -3454,26 +3462,163 @@ function splitProseSentences(text) {
     .map(p => (codes.length ? p.replace(/__CODE(\d+)__/g, (_, i) => codes[Number(i)]) : p).trim())
     .filter(Boolean);
 }
+function compileLiteralRegex(lit, bare = false) {
+  const clean = String(lit || '').trim();
+  if (!clean) return null;
+  const flagMatch = /^([a-z][a-z0-9._-]+)\s+-([a-zA-Z])$/.exec(clean);
+  if (flagMatch) {
+    return new RegExp(`\\b${escRegex(flagMatch[1])}\\b[^\\n;|&\`"']*\\s-[a-zA-Z]*${escRegex(flagMatch[2])}\\b`, 'i');
+  }
+  const core = escRegex(clean).replace(/\\\s+| +/g, '\\s+');
+  const pre = /^[a-z0-9]/i.test(clean) ? '\\b' : '';
+  const suf = bare
+    ? '(?=\\s*(?:$|[;&|\\n`"\'.,)]|(?:to|and|or|then|first|before|after)\\b))'
+    : (/[a-z0-9]$/i.test(clean) ? '\\b' : '');
+  return new RegExp(`${pre}${core}${suf}`, 'i');
+}
+// Extract deterministic literal command/path forbids from a procedure step (e.g. "never `git stash`, `pkill -f` or `pgrep -f`",
+// "Never use `cpu/requests/`", "never a wide or bare `git fetch origin`").
+function extractLiteralForbids(stepText, scopes) {
+  const out = [];
+  const seen = new Set();
+  const add = (lit, bare = false, kindScope = scopes) => {
+    const clean = String(lit || '').trim();
+    if (clean.length < 4 || /<[^>]+>/.test(clean) || /^https?:\/\//i.test(clean)) return;
+    if (!/[\s/]| -[a-zA-Z]/.test(clean) && !/^[a-z0-9._-]+\.[a-z]{2,5}$/i.test(clean)) return;
+    const key = `${bare ? 'b:' : ''}${clean.toLowerCase()}`;
+    if (seen.has(key)) return;
+    seen.add(key);
+    const re = compileLiteralRegex(clean, bare);
+    if (re) out.push({literal: clean, re, scopes: kindScope});
+  };
+  const cleaned = stepText.replace(/\((?:~?\d{1,2}\s+(?:Jan|Feb|Mar|Apr|May|Jun|Jul|Aug|Sep|Oct|Nov|Dec)\b|20\d{2}-\d{2}-\d{2}|(?:his|her|their)\s+words?\b|the\s+owner\b|decision\b)[^)]*\)/gi, ' ');
+  for (const sent of splitProseSentences(cleaned)) {
+    const clauses = sent.split(/\s*(?:;|(?<!https?):\s+|,\s+(?:and\s+)?(?=(?:(?:it|they|we|you)\s+)?(?:never|must\s+not|do\s+not|don't)\b))\s*/i);
+    for (const clause of clauses) {
+      if (/\b(?:unless|without|before|after|until|except)\b/i.test(clause)) continue;
+      // Only extract backticked literals directly governed by a negation marker (never cross into a later verb phrase).
+      const litRunRe = /\b(?:never|must\s+not|do\s+not|don't|no)\b((?:\s+(?:use|run|call|send|push|fetch|to|for|with|a|an|the|wide|bare|even|any|form|in|or|and)|,|\s*`[^`\n]{4,60}`)+)/gi;
+      let rm;
+      while ((rm = litRunRe.exec(clause))) {
+        const run = rm[1];
+        if (!run.includes('`')) continue;
+        const isBare = /\bbare\b/i.test(run);
+        for (const m of run.matchAll(/`([^`\n]{4,60})`/g)) {
+          add(m[1], isBare);
+        }
+      }
+      // Quoted forbidden example phrases governed by `never ... such as "..."` (e.g. filler lines).
+      const suchAsRe = /\b(?:never|must\s+not|do\s+not|don't)\b([^.;:]*?)\bsuch\s+as\s+((?:"[^"\n]{4,80}"(?:\s*(?:,|or|and)\s*)?)+)/gi;
+      let sm;
+      while ((sm = suchAsRe.exec(clause))) {
+        const categoryStems = ruleTokens(sm[1]);
+        for (const m of sm[2].matchAll(/"([^"\n]{4,80})"/g)) {
+          const phrase = m[1].trim();
+          const re = new RegExp(`\\b${escRegex(phrase).replace(/\\ /g, '\\s+')}\\b`, 'i');
+          const key = `q:${phrase.toLowerCase()}`;
+          if (!seen.has(key)) { seen.add(key); out.push({literal: phrase, re, scopes, fromSuchAs: true, categoryStems}); }
+        }
+      }
+      // Public-text quoted forbidden phrases (e.g. `no "byte for byte", "byte-exact"`).
+      if (scopes && scopes.size === 1 && scopes.has('public')) {
+        const qRunRe = /\b(?:never\s+(?:write|use|say)|no)\b((?:\s+(?:or|and)|,|\s*"[^"\n]{4,60}")+)/gi;
+        let qm;
+        while ((qm = qRunRe.exec(clause))) {
+          for (const m of qm[1].matchAll(/"([^"\n]{4,60})"/g)) {
+            const phrase = m[1].trim();
+            const re = new RegExp(`\\b${escRegex(phrase).replace(/\\ /g, '\\s+')}\\b`, 'i');
+            const key = `q:${phrase.toLowerCase()}`;
+            if (!seen.has(key)) { seen.add(key); out.push({literal: phrase, re, scopes}); }
+          }
+        }
+      }
+    }
+  }
+  return out;
+}
 function splitOrAlts(phrase) {
-  const prep = /^(\b(?:brief|ask|tell|mail|push|send|run|use)\b[^,;:]*?\b(?:on|to|in|for|with|from|into)\s+)([\s\S]+)$/i.exec(phrase.trim());
+  const clean = String(phrase || '').trim().replace(/[.!?]+$/, '');
+  if (!clean) return [];
+  // Keep a leading verb+object head together with every branch of a `that ...` relative clause
+  // (e.g. "put code in it that only module A, module B or module C use").
+  const thatM = /^([^,;:]+?)\s+that\s+([\s\S]+)$/i.exec(clean);
+  if (thatM && /\bor\b/i.test(thatM[2])) {
+    const head = ruleTokens(thatM[1]);
+    if (head.length) {
+      const items = thatM[2].split(/\s*(?:,\s*(?:or\s+)?|\s+or\s+)\s*/i).map(s => ruleTokens(s)).filter(a => a.length);
+      if (items.length > 1) return items.map(it => ({req: [...new Set([...head, ...it])]}));
+    }
+  }
+  // Keep "<verb> <object list> <prep> <target>" together so the target (e.g. "to an external worker session")
+  // never becomes a standalone forbidden spec without the verb and forbidden object.
+  const verbObjPrep = /^(\b[a-z]+\b)\s+([^.;:]+?)\s+(to|into|onto|for|from|on|in)\s+([^.;:]+)$/i.exec(clean);
+  if (verbObjPrep && /\bor\b|,/i.test(verbObjPrep[2]) && !/\b(?:is|are|was|were|be)\b/i.test(verbObjPrep[1])) {
+    const verbTok = ruleTokens(verbObjPrep[1]);
+    const objs = verbObjPrep[2].split(/\s*(?:,\s*(?:or\s+)?|\s+or\s+)\s*/i).map(s => ruleTokens(s)).filter(a => a.length);
+    const targets = verbObjPrep[4].split(/\s*(?:,\s*(?:or\s+)?|\s+or\s+)\s*/i).map(s => ruleTokens(s)).filter(a => a.length);
+    if (verbTok.length && objs.length > 1) {
+      const out = [];
+      for (const ob of objs) {
+        if (targets.length) {
+          for (const tg of targets) out.push({req: [...new Set([...verbTok, ...ob, ...tg])]});
+        } else {
+          out.push({req: [...new Set([...verbTok, ...ob])]});
+        }
+      }
+      return out;
+    }
+  }
+  // Handle "<verb> <obj1>, or <det> <obj2> <prep> <X> or <Y> <noun>" (e.g. "start a restricted session, or any session at high or max tier").
+  const leadVerbM = /^([a-z]{3,})\s+((?:a|an|the|any)\s+[\s\S]+)$/i.exec(clean);
+  if (leadVerbM && /\bor\b/i.test(leadVerbM[2])) {
+    const vTok = ruleTokens(leadVerbM[1]);
+    if (vTok.length === 1) {
+      const majorParts = leadVerbM[2].split(/,\s+or\s+/i);
+      if (majorParts.length > 1) {
+        const out = [];
+        for (const mp of majorParts) {
+          const modOr = /^([\s\S]+?)\s+(?:at|on|in|with|for)\s+([a-z0-9_-]+)\s+or\s+([a-z0-9_-]+)(?:\s+([a-z0-9_-]+))?$/i.exec(mp.trim());
+          if (modOr) {
+            const base = [...new Set([...vTok, ...ruleTokens(modOr[1])])];
+            const x = ruleTokens(modOr[2]);
+            const y = ruleTokens(modOr[3]);
+            const noun = modOr[4] ? ruleTokens(modOr[4]) : [];
+            if (x.length) out.push({req: [...new Set([...base, ...x])]});
+            if (y.length) {
+              const reqY = [...new Set([...base, ...y, ...noun])];
+              out.push({req: reqY, adjPair: noun.length ? [y[0], noun[0]] : null});
+            }
+          } else {
+            const t = ruleTokens(mp);
+            if (t.length) out.push({req: [...new Set([...vTok, ...t])]});
+          }
+        }
+        if (out.length) return out;
+      }
+    }
+  }
+  const prep = /^(\b(?:brief|ask|tell|mail|push|send|run|use)\b[^,;:]*?\b(?:on|to|in|for|with|from|into)\s+)([\s\S]+)$/i.exec(clean);
   if (prep && /\bor\b/i.test(prep[2])) {
     const head = ruleTokens(prep[1]);
     const items = prep[2].split(/\s*(?:,\s*(?:or\s+)?|\s+or\s+)\s*/i).map(s => ruleTokens(s)).filter(a => a.length);
-    if (items.length > 1) return items.map(it => [...new Set([...head, ...it])]);
+    if (items.length > 1) return items.map(it => ({req: [...new Set([...head, ...it])]}));
   }
-  if (!/\bor\b/i.test(phrase)) { const t = ruleTokens(phrase); return t.length ? [t] : []; }
-  const two = phrase.split(/\s+or\s+/i);
+  if (!/\bor\b/i.test(clean)) { const t = ruleTokens(clean); return t.length ? [{req: t}] : []; }
+  const two = clean.split(/\s+or\s+/i);
   // "copy, paste, save or send results" is a list of four, not "copy, paste, save" or "send results".
   if (two.length === 2 && !two[0].includes(',')) {
     const a = ruleTokens(two[0]), b = ruleTokens(two[1]);
-    if (a.length && b.length) return [a, b];
+    if (a.length && b.length) return [{req: a}, {req: b}];
   }
-  const items = phrase.split(/\s*(?:,\s*(?:or\s+)?|\s+or\s+)\s*/i).map(s => ruleTokens(s)).filter(a => a.length);
-  return items.length ? items : [ruleTokens(phrase)].filter(a => a.length);
+  const items = clean.split(/\s*(?:,\s*(?:or\s+)?|\s+or\s+)\s*/i).map(s => ruleTokens(s)).filter(a => a.length);
+  return items.length ? items.map(req => ({req})) : (ruleTokens(clean).length ? [{req: ruleTokens(clean)}] : []);
 }
 const RULE_NEG_RE = /\b(?:never|nothing|must\s+not|do\s+not|don't|cannot|can't|nobody|no\s+one)\b/i;
 const AGENT_ROLE_RE = /\b(?:agents?|the\s+lead|lead|workers?|we)\s*$/i;
-const SPEECH_FRAME_RE = /^(?:ask|tell)\s+(?:him|her|them|you|the\s+\w+|[a-z]+)\s+(?:to\s+|that\s+)?/i;
+const SPEECH_FRAME_RE = /^(?:ask|tell)\s+(?:him|her|them|you|the\s+(?:person|user|owner|\w+)|[a-z]+)\s+(?:to\s+|that\s+)?/i;
+const REASK_RULE_RE = /\bnever\s+ask\b[^.;:]*\b(?:already\s+answer|words\s+(?:already\s+)?answer|decided\b[^.;:]*\banswer|question\s+(?:already\s+)?answered)\b/i;
+const SEMICOLON_RULE_RE = /\b(?:no|never\s+(?:use|write))\s+semicolons?\b/i;
+const KEY_RULE_RE = /\b(?:never\s+(?:print|paste|send|commit|include|share)\b[^.\n]*\bkeys?\b|no\s+keys?\s+in\s+(?:chat|mail|records|repo))\b/i;
 // Extract the forbidden clauses of a procedure step: what a never, only or nothing sentence forbids.
 const RULE_WORD_RE = /\b(?:never|nothing|only|alone|must\s+not|do\s+not|don't|cannot|can't|nobody|no)\b/i;
 const CONTRAST_DELIM_RE = /,\s*(?:and\s+)?(never|must\s+not|do\s+not|don't|(?:carries|with|has)\s+no)\s+/i;
@@ -3481,7 +3626,7 @@ const NEG_DELIM_RE = /\b(never|must\s+not|do\s+not|don't|cannot|can't|nobody|no\
 const ONLY_COND_DELIM_RE = /\bonly\s+(?:when|if|after|with|once|on\s+(?=(?:his|her|their|your|the)\s+word\b))\s*/i;
 const ONLY_PREP_DELIM_RE = /\bonly\s+(from|on|in|to|for|by)\s+/i;
 const ONLY_SUBJ_VERB_RE = /\b(steers?|signs?|handles?|writes?|pushes|runs?|makes?|merges?|approves?|publishes|deploys?|owns?|names?|may\s+\w+|can\s+\w+)\b/i;
-function extractStepRules(p, stepText, weight) {
+function extractStepRules(p, stepText, weight, literalForbids = []) {
   if (!RULE_WORD_RE.test(stepText)) return [];
   const procStems = ruleTokens(`${p.title} ${p.when}`);
   const cleaned = stepText.replace(/\((?:~?\d{1,2}\s+(?:Jan|Feb|Mar|Apr|May|Jun|Jul|Aug|Sep|Oct|Nov|Dec)\b|20\d{2}-\d{2}-\d{2}|(?:his|her|their)\s+words?\b|the\s+owner\b|decision\b)[^)]*\)/gi, ' ');
@@ -3492,15 +3637,28 @@ function extractStepRules(p, stepText, weight) {
   });
   const stepStems = ruleTokens(mainText.replace(/https?:\/\/\S+/g, ' ')).filter(s => s !== 'agent' && s !== 'lead');
   const sents = [...splitProseSentences(mainText), ...parens.flatMap(splitProseSentences)];
+  const litSet = new Set(literalForbids.map(l => l.literal.toLowerCase()));
+  const suchAsCatStems = new Set(literalForbids.filter(l => l.fromSuchAs).flatMap(l => l.categoryStems || []));
   const specs = [];
   for (const sent of sents) {
     if (!RULE_WORD_RE.test(sent)) continue;
+    if (REASK_RULE_RE.test(sent) || SEMICOLON_RULE_RE.test(sent)) continue;
     const sentStems = ruleTokens(sent.replace(/https?:\/\/\S+/g, ' ')).filter(s => s !== 'agent' && s !== 'lead');
     const clauses = sent.split(/\s*(?:;|\s:\s+|(?<!https?):\s+)\s*/).flatMap(c =>
       /^\s*(?:never|must\s+not|do\s+not|don't|no\s+)\b/i.test(c) ? c.split(/,\s*(?:and\s+)?(?=(?:never|must\s+not|do\s+not|don't|no\s+)\b)/i) : c.split(/,\s+and\s+(?=[^,]+,\s*never\b)/i)
     );
     for (const part of clauses) {
       if (!RULE_WORD_RE.test(part)) continue;
+      if (REASK_RULE_RE.test(part) || SEMICOLON_RULE_RE.test(part)) continue;
+      // Skip sub-clauses whose concrete forbidden phrases were extracted via `never ... such as "..."`.
+      if (/\b(?:never|must\s+not|do\s+not|don't)\b[^.;:]*?\bsuch\s+as\s+"[^"\n]{4,80}"/i.test(part)) continue;
+      // Skip clauses whose entire forbidden target is already covered by exact backticked literal command/path checks.
+      const backticksInPart = [...part.matchAll(/`([^`]+)`/g)].map(m => m[1].trim().toLowerCase());
+      if (backticksInPart.length && backticksInPart.every(b => litSet.has(b))) {
+        const afterNeg = part.slice((/\b(?:never|must\s+not|do\s+not|don't|no)\b/i.exec(part)?.index ?? 0));
+        const withoutLits = afterNeg.replace(/`[^`]+`/g, '').replace(/\b(?:never|must\s+not|do\s+not|don't|no|use|run|to|a|wide|or|bare|and)\b/gi, '').replace(/[^a-z0-9]/gi, '');
+        if (!withoutLits) continue;
+      }
       const cm = CONTRAST_DELIM_RE.exec(part);
       if (cm && cm.index > 0 && !RULE_NEG_RE.test(part.slice(0, cm.index))) {
         const left = part.slice(0, cm.index);
@@ -3509,15 +3667,18 @@ function extractStepRules(p, stepText, weight) {
         const leftStems = ruleTokens(left.replace(/https?:\/\/\S+/g, ' ')).filter(s => s !== 'agent' && s !== 'lead');
         const ctx = leftStems.length ? leftStems : sentStems.length ? sentStems : procStems;
         for (const sr of right.split(/,?\s+and\s+(?:(?:carries|with|has)\s+)?(?:never|no)\s+/i)) {
+          const srTicks = [...sr.matchAll(/`([^`]+)`/g)].map(m => m[1].trim().toLowerCase());
+          if (srTicks.length && srTicks.every(b => litSet.has(b))) continue;
           const agentOnly = /\b(?:an?\s+agent|agents|the\s+lead)\b/i.test(sr);
           const askOnly = /^ask\b/i.test(sr.trim());
-          const reqPrep = /^(from|by|through|into|under)\s+/i.exec(sr.trim())?.[1]?.toLowerCase() || '';
-          for (const alt of splitOrAlts(sr.replace(SPEECH_FRAME_RE, ''))) {
-            const req = alt.filter(s => s !== 'agent' && s !== 'lead');
+          const reqPrep = /^(on|from|by|through|into|to|under|in|as)\s+/i.exec(sr.trim())?.[1]?.toLowerCase() || '';
+          for (const altObj of splitOrAlts(sr.replace(SPEECH_FRAME_RE, ''))) {
+            const req = altObj.req.filter(s => s !== 'agent' && s !== 'lead');
             if (!req.length) continue;
+            if (req.length === 1 && suchAsCatStems.has(req[0])) continue;
             const context = ctx.filter(s => !req.includes(s));
             const minCtx = req.length === 1 && weight(req[0]) < 2.5 ? Math.min(2, context.length) : 1;
-            specs.push({kind: 'forbid', req, context, minCtx: context.length ? minCtx : 0, reqPrep: req.length === 1 ? reqPrep : '', askOnly, agentOnly});
+            specs.push({kind: 'forbid', req, context, minCtx: context.length ? minCtx : 0, reqPrep, adjPair: altObj.adjPair || null, toolCalls: [], askOnly, agentOnly});
           }
         }
         continue;
@@ -3526,11 +3687,11 @@ function extractStepRules(p, stepText, weight) {
       if (nIdx >= 0 && !/\b(?:prints?|shows?|finds?|returns?|leaves?|with)\s+nothing\b/i.test(part)) {
         const beforeN = part.slice(0, nIdx), afterN = part.slice(nIdx + 7);
         const tail = ruleTokens(afterN.split(/\b(?:unless|until|since|because)\b/i)[0]);
-        if (!beforeN.trim() && tail.length >= 2) specs.push({kind: 'forbid', req: tail, context: procStems, minCtx: 0, reqPrep: '', askOnly: false, agentOnly: false});
+        if (!beforeN.trim() && tail.length >= 2) specs.push({kind: 'forbid', req: tail, context: procStems, minCtx: 0, reqPrep: '', adjPair: null, toolCalls: [], askOnly: false, agentOnly: false});
         else if (beforeN.trim()) {
           for (const la of splitOrAlts(beforeN)) {
-            const req = [...new Set([...la, ...tail])];
-            if (req.length >= 2) specs.push({kind: 'forbid', req, context: procStems, minCtx: 0, reqPrep: '', askOnly: false, agentOnly: false});
+            const req = [...new Set([...la.req, ...tail])];
+            if (req.length >= 2) specs.push({kind: 'forbid', req, context: procStems, minCtx: 0, reqPrep: '', adjPair: null, toolCalls: [], askOnly: false, agentOnly: false});
           }
         }
         continue;
@@ -3542,17 +3703,25 @@ function extractStepRules(p, stepText, weight) {
         const askOnly = /^(?:never|do\s+not|don't|must\s+not)$/i.test(marker) && /^ask\b/i.test(predRaw.trim()) && !subjRaw.trim();
         const agentOnly = AGENT_ROLE_RE.test(subjRaw.trim());
         const subjStems = agentOnly ? [] : ruleTokens(subjRaw);
-        const stripped = predRaw.replace(SPEECH_FRAME_RE, '').replace(/\b(?:he|she|they)\s+(?:named|set|chose|asked)\b/gi, '').split(/\b(?:unless|without\s+(?:his|her|their|your)|except)\b/i)[0];
-        const usePred = ruleTokens(stripped).length ? stripped : predRaw.split(/\b(?:unless|without\s+(?:his|her|their|your)|except)\b/i)[0];
+        // Strip trailing instrumental modifier `, with <tools...>` and capture snake_case tool names as action aliases.
+        let predCore = predRaw;
+        const toolCalls = [];
+        const withTail = /,\s*(?:with|using|via)\s+([^.;:]+)$/i.exec(predCore);
+        if (withTail) {
+          for (const tm of withTail[1].matchAll(/\b[a-z][a-z0-9]*_[a-z0-9_]+\b/g)) toolCalls.push(tm[0].toLowerCase());
+          predCore = predCore.slice(0, withTail.index);
+        }
+        const stripped = predCore.replace(SPEECH_FRAME_RE, '').replace(/\b(?:he|she|they)\s+(?:named|set|chose|asked)\b/gi, '').split(/\b(?:unless|without\s+(?:his|her|their|your)|except)\b/i)[0];
+        const usePred = ruleTokens(stripped).length ? stripped : predCore.split(/\b(?:unless|without\s+(?:his|her|their|your)|except)\b/i)[0];
         const hasPronounObj = /\b(?:it|them|one|that|this)\b/i.test(usePred);
-        for (const alt of splitOrAlts(usePred)) {
-          let req = [...new Set([...subjStems, ...alt.filter(s => !agentOnly || (s !== 'agent' && s !== 'lead'))])];
+        for (const altObj of splitOrAlts(usePred)) {
+          let req = [...new Set([...subjStems, ...altObj.req.filter(s => !agentOnly || (s !== 'agent' && s !== 'lead'))])];
           if (/\bone\b/i.test(usePred) && req.length < 2 && sentStems.length) req = [...req, sentStems[0]];
           if (!req.length) continue;
           const context = [...new Set([...sentStems, ...stepStems, ...procStems])].filter(s => !req.includes(s));
           const reqWeight = req.reduce((a, s) => a + weight(s), 0);
           const needCtx = req.length < 2 && (hasPronounObj || reqWeight < 2.8) && context.length > 0;
-          specs.push({kind: 'forbid', req, context, minCtx: needCtx ? 1 : 0, reqPrep: '', askOnly, agentOnly});
+          specs.push({kind: 'forbid', req, context, minCtx: needCtx ? 1 : 0, reqPrep: '', adjPair: altObj.adjPair || null, toolCalls, askOnly, agentOnly});
         }
         continue;
       }
@@ -3587,13 +3756,35 @@ function extractStepRules(p, stepText, weight) {
   }
   return specs;
 }
-const CLAUSE_NEG_RE = /\b(?:never|not|no|nothing|nobody|none|neither|nor|without|cannot|can't|won't|don't|doesn't|didn't|isn't|aren't|wasn't|weren't|haven't|hasn't|hadn't|shouldn't|wouldn't|couldn't|mustn't)\b/i;
-const META_RULE_RE = /\b(?:forbids?|forbidden|prohibits?|prohibited|breaks?\s+(?:the\s+|a\s+)?[\w-]*\s*(?:rule|procedure)|against\s+(?:the\s+|our\s+)?(?:rule|procedure)|would\s+have\s+been\s+stopped)\b/i;
+const CLAUSE_NEG_RE = /\b(?:never|not|no|nothing|nobody|none|neither|nor|without|cannot|can't|won't|don't|doesn't|didn't|isn't|aren't|wasn't|weren't|haven't|hasn't|hadn't|shouldn't|wouldn't|couldn't|mustn't|refus(?:e|es|ed|ing)|blocks?|blocked|den(?:y|ies|ied)|forbids?|forbidden|prevents?|prevented|rejects?|rejected|disallows?|disallowed|prohibits?|prohibited|avoids?|avoided)\b/i;
+const META_RULE_RE = /\b(?:forbids?|forbidden|prohibits?|prohibited|breaks?\s+(?:the\s+|a\s+)?[\w-]*\s*(?:rule|procedure)|against\s+(?:the\s+|our\s+)?(?:rule|procedure)|would\s+have\s+been\s+stopped|hard\s+checks?|real\s+breaks?|wrong\s+stops?|false\s+stops?|describing\s+those\s+rules)\b/i;
+const RESTRICTIVE_CLAUSE_RE = /^only\s+(?:the\s+|our\s+|his\s+|her\s+|their\s+|a\s+|an\s+)?[\p{L}\p{N}_-]+/iu;
+const HISTORICAL_ACTOR_RE = /^(?:the\s+)?(?:old|previous|former|earlier)\s+(?:lead|agent|session|worker|version|script|run)\b/i;
 const DRAFT_ASK_RE = /\?|\b(?:please|can\s+you|could\s+you|would\s+you|will\s+you|you(?:'ll|\s+will)?\s+need\s+to|ask(?:ing)?)\b/i;
 const DRAFT_AGENT_RE = /\b(?:i|i'm|i'll|i've|i'd|my|myself|we|we're|we'll|we've|our|ourselves|agents?|lead)\b/i;
-function parseDraftSentences(body) {
+function stripOwnerQuoteLines(body) {
+  const out = [];
+  let inWordsSection = false;
+  for (const line of String(body).split(/\r?\n/)) {
+    const trimmed = line.trim();
+    if (/^#{1,6}\s+/.test(trimmed)) {
+      inWordsSection = /^#{1,6}\s+(?:his|her|their|owner(?:'s)?|user(?:'s)?)\s+words?\b/i.test(trimmed);
+      out.push(line);
+      continue;
+    }
+    if (inWordsSection && /^[-*]\s+/.test(trimmed)) continue;
+    // Strip attributed verbatim quotes from the owner/person inline (e.g. `His word (3 Dec 17:00): "..."`).
+    const cleaned = line.replace(/((?:his|her|their|the\s+owner(?:'s)?|owner(?:'s)?|the\s+user(?:'s)?)\s+(?:words?|goal|quote|point)[^"\n]{0,60}:\s*)"[^"\n]+"/gi, '$1""')
+      .replace(/(\(\d{1,2}\s+(?:Jan|Feb|Mar|Apr|May|Jun|Jul|Aug|Sep|Oct|Nov|Dec)\b[^)\n]{0,30}\)\s*:\s*)"[^"\n]+"/gi, '$1""');
+    out.push(cleaned);
+  }
+  return out.join('\n');
+}
+function parseDraftSentences(body, {stripCodeBlocks = true} = {}) {
+  let src = String(body);
+  if (stripCodeBlocks) src = src.replace(/```[\s\S]*?```/g, '\n');
   const blocks = [];
-  for (const line of String(body).split(/\r?\n/).filter(l => !l.trim().startsWith('>'))) {
+  for (const line of src.split(/\r?\n/).filter(l => !l.trim().startsWith('>'))) {
     const t = line.trim();
     if (!t) { blocks.push(''); continue; }
     if (!blocks.length || !blocks[blocks.length - 1] || /^(?:[-*+]|\d+[.)])\s+/.test(t) || /^(?:From|To|Time|Subject):/i.test(t)) blocks.push(t);
@@ -3606,21 +3797,23 @@ function parseDraftSentences(body) {
       const sub = [];
       const outer = sent.replace(/\(([^)]*)\)/g, (_, inner) => { sub.push(inner); return ' '; });
       const pieces = [outer, ...sub].flatMap(s =>
-        s.split(/\s*(?:;|—|–|(?<!https?):\s+|,\s+(?:and|but|so|not|while|though|although|whereas|since|because|unless|until|or)\b|,\s+(?=(?:i|i'm|i'll|i've|we|we're|we'll|he|she|they|it|you|there|nothing|nobody|never)\b))\s*/i)
+        s.split(/\s*(?:;|—|–|(?<!https?):\s+|,\s+(?:and|but|so|while|though|although|whereas|since|because|unless|until|or)\b|,\s+(?=(?:not|i|i'm|i'll|i've|we|we're|we'll|he|she|they|it|you|there|nothing|nobody|never)\b))\s*/i)
       );
       const posClauses = [], negClauses = [];
       const mkPos = (raw, stems) => {
         const first = ruleStem((raw.match(/^["']?([A-Za-z]+)/) || [])[1] || '');
+        const toolIds = new Set((raw.toLowerCase().match(/\b[a-z][a-z0-9]*_[a-z0-9_]+\b/g) || []));
         return {
-          raw, stems, first,
+          raw, stems, first, toolIds,
           passive: /\b(?:is|are|was|were|been|being)\s+\w+(?:ed|en|wn|lt|nt)\b/i.test(raw),
-          politeAsk: DRAFT_ASK_RE.test(raw) || DRAFT_ASK_RE.test(sent),
+          politeAsk: DRAFT_ASK_RE.test(raw.replace(/https?:\/\/\S+/g, '')) || DRAFT_ASK_RE.test(sent.replace(/https?:\/\/\S+/g, '')),
           isAgent: DRAFT_AGENT_RE.test(raw),
         };
       };
       for (const raw of pieces) {
         const c = raw.trim();
         if (!c || /^ignore\b/i.test(c)) continue;
+        if (RESTRICTIVE_CLAUSE_RE.test(c) || HISTORICAL_ACTOR_RE.test(c)) continue;
         const wIdx = c.search(/\bwithout\b/i);
         if (wIdx > 0 && !CLAUSE_NEG_RE.test(c.slice(0, wIdx))) {
           const head = c.slice(0, wIdx).trim(), tail = c.slice(wIdx).trim();
@@ -3639,26 +3832,67 @@ function parseDraftSentences(body) {
   }
   return sentences;
 }
+function hasAdjacentPair(raw, pair) {
+  if (!pair || pair.length !== 2) return true;
+  const words = (String(raw || '').toLowerCase().match(/[a-z0-9]+/g) || []).map(ruleStem);
+  for (let i = 0; i < words.length; i++) {
+    if (words[i] === pair[0] || words[i] === pair[1]) {
+      const other = words[i] === pair[0] ? pair[1] : pair[0];
+      for (let j = i + 1; j <= Math.min(words.length - 1, i + 2); j++) {
+        if (words[j] === other) return true;
+      }
+    }
+  }
+  return false;
+}
+function matchesPrepPhrase(raw, prep, req) {
+  if (!prep) return true;
+  const re = new RegExp(`\\b${escRegex(prep)}\\s+([^,.;:!?]+)`, 'ig');
+  let m;
+  while ((m = re.exec(raw))) {
+    const windowWords = m[1].trim().split(/\s+/).slice(0, Math.max(4, req.length + 3)).join(' ');
+    const winStems = new Set(ruleTokens(windowWords, true));
+    if (req.every(st => winStems.has(st))) return true;
+  }
+  return false;
+}
 function matchBrokenRule(specs, draftInfo, weight) {
   if (!specs.length || !draftInfo.sentences.length) return null;
-  const {sentences, posStems, negStems} = draftInfo;
+  const {sentences, posStems, negStems, draftKind = 'general'} = draftInfo;
+  const isPersonDraft = draftKind === 'message' || draftKind === 'general';
   let best = null;
   for (const spec of specs) {
     if (spec.kind === 'forbid') {
-      if (!spec.req.every(st => posStems.has(st))) continue;
+      if (spec.askOnly && !isPersonDraft) continue;
+      const toolCalls = spec.toolCalls || [];
+      const hasAllStems = spec.req.every(st => posStems.has(st));
+      const hasToolHit = toolCalls.length > 0 && sentences.some(s => s.posClauses.some(c => toolCalls.some(tc => c.toolIds.has(tc))));
+      if (!hasAllStems && !hasToolHit) continue;
       const reqWeight = spec.req.reduce((a, s) => a + weight(s), 0);
       if (reqWeight < 1.8) continue;
-      const prepRe = spec.reqPrep ? new RegExp(`\\b${spec.reqPrep}\\s+(?:[\\w./-]+\\s+){0,2}${spec.req[0]}`, 'i') : null;
       for (const s of sentences) {
         for (const c of s.posClauses) {
           if (spec.askOnly && !(c.politeAsk || c.first === spec.req[0])) continue;
           if (spec.agentOnly && !c.isAgent) continue;
-          if (!spec.req.every(st => c.stems.has(st))) continue;
-          if (prepRe && !prepRe.test(c.raw)) continue;
+          const toolMatched = toolCalls.find(tc => c.toolIds.has(tc));
+          let matchedReq = false;
+          if (spec.req.every(st => c.stems.has(st))) {
+            matchedReq = true;
+          } else if (toolMatched) {
+            // A named tool call (e.g. `create_session`) satisfies the leading action verb and its noun parts,
+            // so the remaining specific arguments (e.g. a restricted model or tier) still must match.
+            const toolParts = new Set(ruleTokens(toolMatched.replace(/_/g, ' ')));
+            const rest = spec.req.slice(1).filter(st => !toolParts.has(st));
+            if (rest.length && rest.every(st => c.stems.has(st))) matchedReq = true;
+          }
+          if (!matchedReq) continue;
+          if (spec.adjPair && !hasAdjacentPair(c.raw, spec.adjPair)) continue;
+          if (spec.reqPrep && !matchesPrepPhrase(c.raw, spec.reqPrep, spec.req)) continue;
           const ctxHits = spec.context.filter(st => c.stems.has(st)).sort((a, b) => weight(b) - weight(a));
           if (ctxHits.length < spec.minCtx) continue;
-          const score = reqWeight + ctxHits.slice(0, 2).reduce((a, st) => a + weight(st), 0);
-          if (score >= 3.2 && (!best || score > best.score)) best = {score, distinct: [...spec.req, ...ctxHits.slice(0, 2)].slice(0, 4)};
+          const score = reqWeight + (toolMatched ? 2.5 : 0) + ctxHits.slice(0, 2).reduce((a, st) => a + weight(st), 0);
+          const distinct = [...(toolMatched ? [toolMatched] : []), ...spec.req, ...ctxHits.slice(0, 2)].slice(0, 4);
+          if (score >= 3.2 && (!best || score > best.score)) best = {score, distinct};
         }
       }
     } else if (spec.kind === 'only-cond') {
@@ -3693,6 +3927,70 @@ function matchBrokenRule(specs, draftInfo, weight) {
     }
   }
   return best;
+}
+
+// Check whether a question directed to the person is already answered by a live cited/pinned decision.
+const Q_STOP = new Set([...RULE_STOP, 'quick', 'question', 'ask', 'asking', 'answer', 'want', 'prefer', 'decide', 'decided']);
+const CLAIM_VERB_RE = /\b(?:is|are|was|were|be|has|have|uses?|runs?|stays?|goes?|gets?|ships?|needs?|takes?|keeps?|shows?|carries?|supports?|starts?|stops?|works?|never|no|only|free|paid|parked|waits?)\b/i;
+function questionTokens(text) {
+  const prepped = String(text || '').toLowerCase().replace(/\$(\d)/g, ' $ $1');
+  const raw = prepped.match(/\d+(?:\.\d+)+|\$|[a-z0-9]{2,}/g) || [];
+  return [...new Set(raw.filter(t => !Q_STOP.has(t)).map(t => (t === '$' ? '$' : ruleStem(t))).filter(Boolean))];
+}
+function findAnsweringDecisions(question, decisions, wordsByCite, cfg) {
+  const qRaw = questionTokens(question);
+  if (qRaw.length < 2) return [];
+  const synLists = Object.entries(cfg.raw.synonyms || {}).map(([k, v]) => new Set([k, ...[].concat(v)].flatMap(x => questionTokens(x))));
+  const toConcept = tok => {
+    const idx = synLists.findIndex(g => g.has(tok));
+    return idx >= 0 ? `syn:${idx}` : tok;
+  };
+  const qRawSet = new Set(qRaw);
+  const qConcepts = new Set(qRaw.map(toConcept));
+  const asksOrder = /\b(?:first|priority|order|next|wait|park|mission|focus)\b/i.test(question);
+  const live = decisions.filter(d =>
+    d.status === 'live' && d.id !== 'charter' && (d.pin || hasPersonCite(d, wordsByCite)) &&
+    (asksOrder || !isMissionDecision(d))
+  );
+  const scored = [];
+  for (const d of live) {
+    const titleToks = questionTokens(d.title);
+    const titleConcepts = [...new Set(titleToks.map(toConcept))];
+    if (titleConcepts.length < 2) continue;
+    const matchedConcepts = titleConcepts.filter(c => qConcepts.has(c));
+    if (matchedConcepts.length < 2) continue;
+    const directHits = titleToks.filter(t => qRawSet.has(t));
+    // Identify claim clauses (skip pure verb-less "Topic:" prefixes before the first colon).
+    const colonIdx = d.title.indexOf(':');
+    let claimText = d.title;
+    if (colonIdx > 0) {
+      const prefix = d.title.slice(0, colonIdx);
+      const prefixToks = questionTokens(prefix);
+      if (prefixToks.length <= 4 && !CLAIM_VERB_RE.test(prefix)) claimText = d.title.slice(colonIdx + 1);
+    }
+    const claimConcepts = [...new Set(questionTokens(claimText).map(toConcept))];
+    const matchedClaim = claimConcepts.filter(c => qConcepts.has(c));
+    if (!matchedClaim.length) continue;
+    const clauses = d.title.split(/:\s+|;\s+|\.\s+|,\s+(?:and|but|or)\s+/i).filter(Boolean);
+    let bestClaimCov = 0;
+    for (const cl of clauses) {
+      if (colonIdx > 0 && cl === d.title.slice(0, colonIdx) && !CLAIM_VERB_RE.test(cl)) continue;
+      const cc = [...new Set(questionTokens(cl).map(toConcept))];
+      if (cc.length < 2) continue;
+      const cov = cc.filter(c => qConcepts.has(c)).length / cc.length;
+      if (cov > bestClaimCov) bestClaimCov = cov;
+    }
+    const wholeCov = matchedConcepts.length / titleConcepts.length;
+    const strong = (
+      (matchedConcepts.length >= 3 && (wholeCov >= 0.40 || bestClaimCov >= 0.65) && (directHits.length >= 2 || (directHits.length >= 1 && qRawSet.has('$')))) ||
+      (matchedConcepts.length >= 2 && titleConcepts.length <= 4 && wholeCov >= 0.50 && directHits.length >= 2)
+    );
+    if (!strong) continue;
+    const score = matchedConcepts.length * 4 + directHits.length * 2 + wholeCov * 5 + bestClaimCov * 4 + (d.pin ? 2 : 0);
+    scored.push({d, score, directHits, matchedConcepts});
+  }
+  scored.sort((a, b) => b.score - a.score || compareDecisionsNewestFirst(a.d, b.d, wordsByCite, cfg));
+  return scored;
 }
 
 const draftHash = text => createHash('sha256').update(String(text).replace(/\s+/g, ' ').trim()).digest('hex');
@@ -3743,12 +4041,16 @@ const owedLine = l => `LESSON OWED (${l.decision ? `decision ${l.decision}` : `c
 const logStop = (root, rules) => { try { appendFileSync(beforeStampFile(root), `stop\t${new Date().toISOString()}\t${[...new Set(rules.map(h => h.p.id))].join(',')}\n`); } catch {} };
 export function beforeTally(root, hours = 24) {
   const file = beforeStampFile(root), since = Date.now() - hours * 3600e3;
-  const t = {passed: 0, stopped: 0, waved: 0, by: new Map()};
+  const t = {passed: 0, stopped: 0, waved: 0, by: new Map(), wavedBy: new Map()};
   for (const row of existsSync(file) ? readFileSync(file, 'utf8').split('\n') : []) {
     const [h, at, note = ''] = row.split('\t');
     if (!h || !(Date.parse(at) >= since)) continue;
     if (h === 'stop') { t.stopped++; for (const id of note.split(',').filter(Boolean)) t.by.set(id, (t.by.get(id) || 0) + 1); }
-    else if (note.startsWith('ok:')) t.waved++;
+    else if (note.startsWith('ok:')) {
+      t.waved++;
+      const rm = /\[rules:\s*([^\]]+)\]\s*$/.exec(note);
+      if (rm) for (const id of rm[1].split(',').map(s => s.trim()).filter(Boolean)) t.wavedBy.set(id, (t.wavedBy.get(id) || 0) + 1);
+    }
     else if (note !== 'stop hook shown') t.passed++;
   }
   return t;
@@ -3758,25 +4060,31 @@ function stampDraft(root, text, note = '') {
 }
 
 // The report itself, as lines, so a hook can return it as text.
-export function beforeReport(root, cfg, text) {
+export function beforeReport(root, cfg, text, opts = {}) {
+  const rawText = String(text || '');
+  const draftKind = detectDraftKind(rawText, opts.paths || [], opts.kind || '');
   const procs = loadProcedures(root, cfg).items;
   const stems = s => new Set(topicTokens(s).filter(w => w.length >= 4 && !COMMON.has(w) && !QUERY_FILLER.has(w) && !/^\d+$/.test(w)).map(stemOf).filter(w => w.length >= 4));
-  // Matched a paragraph at a time (a long one a sentence at a time), so a long draft's scattered words never add up to a
-  // procedure line that no single part of it is about.
-  // The settled facts a packet opens with are the records' own words, not what the draft does: they are left out.
+  // The settled facts and fundamentals a packet opens with are the records' own words, not what the draft does: leave them out.
   const decisions = loadDecisions(root, cfg).items;
-  const standing = standingWords(root, cfg, decisions);
-  const own = standing.map(f => f.title.slice(0, 48)).filter(t => t.length > 20);
-  const body = String(text).split('\n').filter(line => !own.some(t => line.includes(t))).join('\n');
-  const chunks = body.split(/\n\s*\n/).flatMap(par => (par.length > 600 ? par.split(/(?<=[.!?:])\s+/) : [par]))
+  const wordsByCite = decisions.length ? loadWords(root, cfg).byCite : new Map();
+  const standing = decisions.length ? standingWords(root, cfg, decisions, {byCite: wordsByCite}) : [];
+  const own = [
+    ...standing.map(f => f.title.slice(0, 48)).filter(t => t.length > 20),
+    ...loadFundamentals(root, cfg).map(f => f.slice(0, 48)).filter(t => t.length > 16),
+  ];
+  const body = rawText.split('\n').filter(line => !own.some(t => line.includes(t))).join('\n');
+  const proseBody = stripOwnerQuoteLines(body);
+  const chunks = proseBody.split(/\n\s*\n/).flatMap(par => (par.length > 600 ? par.split(/(?<=[.!?:])\s+/) : [par]))
     .map(stems).filter(c => c.size);
-  const sentences = parseDraftSentences(body);
+  const sentences = parseDraftSentences(proseBody);
+  const literalSentences = proseBody.includes('```') ? parseDraftSentences(proseBody, {stripCodeBlocks: false}) : sentences;
   const posStems = new Set(), negStems = new Set();
   for (const s of sentences) {
     for (const c of s.posClauses) for (const st of c.stems) posStems.add(st);
     for (const nc of s.negClauses) for (const st of nc.stems) negStems.add(st);
   }
-  const draftInfo = {sentences, posStems, negStems};
+  const draftInfo = {sentences, posStems, negStems, draftKind};
   const df = new Map();
   const ruleDf = new Map();
   for (const p of procs) {
@@ -3784,11 +4092,147 @@ export function beforeReport(root, cfg, text) {
     for (const s of stems(allText)) df.set(s, (df.get(s) || 0) + 1);
     for (const s of ruleTokens(allText)) ruleDf.set(s, (ruleDf.get(s) || 0) + 1);
   }
-  const weight = s => Math.log((procs.length + 1) / (df.get(s) || 1));
+  const weight = s => Math.log(Math.max(procs.length + 1, 16) / (df.get(s) || 1));
   const ruleWeight = s => Math.log(Math.max(procs.length + 1, 16) / (ruleDf.get(s) || 1));
   const hits = [];
   const perProc = new Map();
+
+  // 1. Deterministic check: leaked API keys, tokens or private keys anywhere in rawText (never echoes the secret).
+  {
+    let secretKind = '';
+    SECRET_SHAPE_RE.lastIndex = 0;
+    const sm = SECRET_SHAPE_RE.exec(rawText);
+    if (sm) secretKind = sm[0].startsWith('-----BEGIN') ? 'private-key' : 'api-key';
+    if (!secretKind) {
+      for (const pat of [].concat(cfg?.raw?.secretPatterns || [])) {
+        if (new RegExp(pat).test(rawText)) { secretKind = 'secret-pattern'; break; }
+      }
+    }
+    if (secretKind) {
+      let keyProc = {id: 'secrets', file: ''};
+      let keyLine = 'Never include API keys, tokens or private keys in outgoing text.';
+      outerKey: for (const p of procs) {
+        for (const step of unwrapProcedureSteps(p.body)) {
+          if (KEY_RULE_RE.test(step)) {
+            keyProc = p;
+            keyLine = splitProseSentences(step).find(s => KEY_RULE_RE.test(s)) || step;
+            break outerKey;
+          }
+        }
+      }
+      hits.push({p: keyProc, line: keyLine, distinct: [secretKind], rule: true, score: 20, hard: true});
+    }
+  }
+
+  // 2. Deterministic check: optional `before.forbid` hard rules from records/config.json.
+  for (const entry of [].concat(cfg?.raw?.before?.forbid || [])) {
+    if (!entry || !entry.pattern) continue;
+    const kinds = Array.isArray(entry.kinds) && entry.kinds.length ? new Set(entry.kinds.map(k => String(k).toLowerCase())) : null;
+    if (kinds && !kinds.has(draftKind)) continue;
+    const re = new RegExp(entry.pattern, entry.flags || 'i');
+    const matched = entry.raw
+      ? re.test(rawText)
+      : literalSentences.some(s => s.posClauses.some(c => re.test(c.raw)));
+    if (matched) {
+      hits.push({
+        p: {id: entry.id || 'config', file: 'records/config.json'},
+        line: entry.rule || `Forbidden pattern: ${entry.pattern}`,
+        distinct: [entry.label || entry.pattern],
+        rule: true,
+        score: 20,
+        hard: true,
+      });
+    }
+  }
+
+  // 3. Deterministic check: semicolons in public text when a project rule forbids them.
+  if (draftKind === 'public') {
+    let semiProc = null, semiLine = '';
+    outerSemi: for (const p of procs) {
+      for (const step of unwrapProcedureSteps(p.body)) {
+        if (SEMICOLON_RULE_RE.test(step)) { semiProc = p; semiLine = step; break outerSemi; }
+      }
+    }
+    if (!semiProc) {
+      const agentsPath = join(root, 'AGENTS.md');
+      if (existsSync(agentsPath)) {
+        for (const l of readFileSync(agentsPath, 'utf8').split(/\r?\n/)) {
+          if (SEMICOLON_RULE_RE.test(l)) { semiProc = {id: 'public-words', file: 'AGENTS.md'}; semiLine = l.trim(); break; }
+        }
+      }
+    }
+    if (semiProc) {
+      const publicProse = body
+        .replace(/```[\s\S]*?```/g, ' ')
+        .replace(/`[^`]*`/g, ' ')
+        .replace(/https?:\/\/\S+/g, ' ')
+        .replace(/&(?:#\d+|#x[0-9a-f]+|[a-z]+);/gi, ' ');
+      if (publicProse.includes(';')) {
+        hits.push({p: semiProc, line: semiLine, distinct: ['semicolon'], rule: true, score: 20, hard: true});
+      }
+    }
+  }
+
+  // 4. Deterministic check: questions directed to the person that a live cited/pinned decision already answers.
+  const answeredDecisions = [];
+  if (decisions.length && (draftKind === 'message' || draftKind === 'general')) {
+    const qBody = proseBody
+      .replace(/```[\s\S]*?```/g, ' ')
+      .replace(/`[^`]*`/g, ' ')
+      .replace(/https?:\/\/\S+/g, ' ')
+      .replace(/^>.*$/gm, ' ')
+      .replace(/"[^"\n]*"/g, ' ');
+    const qSents = splitProseSentences(qBody);
+    const questions = [];
+    for (let i = 0; i < qSents.length; i++) {
+      if (!/\?\s*$/.test(qSents[i])) continue;
+      const toks = questionTokens(qSents[i]);
+      if (toks.length >= 3) {
+        questions.push(qSents[i]);
+        if (i > 0 && /\b(?:that|this|it|those|these)\b/i.test(qSents[i])) {
+          questions.push(`${qSents[i - 1]} ${qSents[i]}`);
+        }
+      } else if (i > 0) {
+        // Short anaphoric question (e.g. "Do you want that?"): evaluate with the preceding 1-2 sentences it refers to.
+        questions.push(qSents.slice(Math.max(0, i - 2), i + 1).join(' '));
+      }
+    }
+    if (questions.length) {
+      const seenDecs = new Set();
+      let bestMatch = null;
+      for (const q of questions) {
+        const ans = findAnsweringDecisions(q, decisions, wordsByCite, cfg);
+        for (const item of ans.slice(0, 2)) {
+          if (!seenDecs.has(item.d.id)) { seenDecs.add(item.d.id); answeredDecisions.push(item.d); }
+          if (!bestMatch || item.score > bestMatch.score) bestMatch = item;
+        }
+      }
+      if (bestMatch) {
+        let askProc = {id: 'decided', file: ''};
+        let askLine = 'Never ask a question that a live decision already answers.';
+        outerAsk: for (const p of procs) {
+          const sc = procedureScopes(p);
+          if (sc && !sc.has(draftKind)) continue;
+          for (const step of unwrapProcedureSteps(p.body)) {
+            if (REASK_RULE_RE.test(step)) { askProc = p; askLine = step; break outerAsk; }
+          }
+        }
+        hits.push({
+          p: askProc,
+          line: askLine,
+          distinct: bestMatch.directHits.slice(0, 4),
+          rule: true,
+          score: 18,
+          hard: true,
+        });
+      }
+    }
+  }
+
+  // 5. Procedure checks: literal forbidden commands/paths first, then scoped prose rules, plus non-blocking reminders.
   for (const p of procs) {
+    const scopes = procedureScopes(p);
+    const inScope = !scopes || scopes.has(draftKind);
     for (const line of unwrapProcedureSteps(p.body)) {
       if (line.length < 12) continue;
       const lineStems = [...stems(line)];
@@ -3799,65 +4243,103 @@ export function beforeReport(root, cfg, text) {
         const sum = here.reduce((acc, s) => acc + weight(s), 0);
         if (sum > score) { score = sum; shared = here.sort((a, b) => weight(b) - weight(a)); }
       }
-      const broken = RULE_WORD_RE.test(line) ? matchBrokenRule(extractStepRules(p, line, ruleWeight), draftInfo, ruleWeight) : null;
+      const litForbids = RULE_WORD_RE.test(line) ? extractLiteralForbids(line, scopes) : [];
+      let broken = null;
+      if (inScope && litForbids.length) {
+        const matchedLits = [];
+        for (const lf of litForbids) {
+          if (lf.scopes && !lf.scopes.has(draftKind)) continue;
+          if (literalSentences.some(s => s.posClauses.some(c => lf.re.test(c.raw)))) {
+            matchedLits.push(lf.literal);
+          }
+        }
+        if (matchedLits.length) broken = {score: 16, distinct: matchedLits.slice(0, 4)};
+      }
+      if (!broken && inScope && RULE_WORD_RE.test(line)) {
+        broken = matchBrokenRule(extractStepRules(p, line, ruleWeight, litForbids), draftInfo, ruleWeight);
+      }
       const rule = Boolean(broken);
       if (!rule && (shared.length < 2 || score < BEFORE_HIT)) continue;
       const finalScore = broken ? Math.max(score, broken.score) : score;
       const distinct = broken ? broken.distinct : shared.slice(0, 4);
-      const hit = {p, line, distinct, rule, score: finalScore};
+      const isRuleLine = RULE_WORD_RE.test(line) && inScope;
+      const hit = {p, line, distinct, rule, score: finalScore, reminder: !rule && isRuleLine};
       hits.push(hit);
       perProc.set(p, (perProc.get(p) || 0) + hit.score);
     }
   }
-  // An ask that names what a never clause forbids is a broken rule even on one word: "Can you relaunch AS452?" against
-  // "Never ask the person to resume or relaunch a stopped worker".
-  const askSentences = body.split(/\n+|(?<=[.!?])\s+/).filter(sentence => BEFORE_ASK.test(sentence)).map(stems);
-  if (askSentences.length) {
-    for (const p of procs) {
-      for (const raw of p.body.split('\n')) {
-        const line = raw.trim();
-        for (const m of line.matchAll(/\bnever ask\b([^.;:]*)/gi)) {
-          const forbidden = [...stems(m[1])].filter(s => s.length >= 5);
-          const named = askSentences.flatMap(a => forbidden.filter(s => a.has(s)));
-          if (named.length && !hits.some(h => h.line === line && h.rule)) hits.push({p, line, distinct: [...new Set(named)], rule: true, score: 9});
+
+  // 6. Parked work: warn (non-blocking) only when a positive action clause actually names a parked item cleanly.
+  const ACTION_RE = /\b(?:launch|start|begin|kick\s+off|resume|work\s+on|build|ship|submit|post|publish|packet|send)\w*/i;
+  const wordRe = t => new RegExp(`(^|[^\\p{L}\\p{N}])${escRegex(t)}([^\\p{L}\\p{N}]|$)`, 'iu');
+  const allWork = loadWork(root, cfg).items.filter(w => isLiveWork(w, cfg));
+  const tagCounts = new Map();
+  const titleStemDf = new Map();
+  for (const w of allWork) {
+    for (const t of w.tags || []) tagCounts.set(t.toLowerCase(), (tagCounts.get(t.toLowerCase()) || 0) + 1);
+    for (const k of stems(w.title)) titleStemDf.set(k, (titleStemDf.get(k) || 0) + 1);
+  }
+  for (const p of procs) {
+    for (const k of stems(`${p.title} ${p.when}`)) titleStemDf.set(k, (titleStemDf.get(k) || 0) + 1);
+  }
+  const genericTagSet = new Set([
+    'promise', 'parked', 'idea', 'running', 'queued', 'blocked', 'done', 'declined',
+    ...(cfg.areas || []).map(a => a.toLowerCase()),
+    ...(cfg.statuses || []).map(s => s.toLowerCase()),
+  ]);
+  for (const w of allWork.filter(w => w.status === 'parked')) {
+    // Only a unique, distinctive multi-part/specific tag (e.g. `mobile-port`, `sync-v2`) can trigger alone.
+    const uniqueNames = (w.tags || []).filter(t => {
+      const low = String(t || '').toLowerCase();
+      if (!low || genericTagSet.has(low)) return false;
+      if ((tagCounts.get(low) || 0) > 1) return false;
+      return /[-/]/.test(low) || low.length >= 8;
+    });
+    const coreTitle = w.title.split(/\s*[:(]\s*/)[0] || w.title;
+    // An explicit code/packet ID in the title (e.g. `WIDGET-SYNC-3`) identifies that parked item directly;
+    // do not split it into generic words like `widget` + `sync`.
+    const codeIds = coreTitle.match(/\b[A-Z]{2,}(?:-[A-Z0-9]+)+\b/g) || [];
+    const allUniqueNames = [...new Set([...uniqueNames, ...codeIds])];
+    const keys = codeIds.length ? [] : [...stems(coreTitle)].filter(k => k.length >= 4 && !RULE_STOP.has(k));
+    if (!allUniqueNames.length && keys.length < 2) continue;
+    const needStems = keys.length >= 5 ? 3 : Math.min(2, keys.length);
+    const minDf = keys.length ? Math.min(...keys.map(k => titleStemDf.get(k) || 1)) : 1;
+    const rarestKeys = keys.filter(k => (titleStemDf.get(k) || 1) <= minDf + 1);
+    for (const s of sentences) {
+      let matched = null;
+      for (const c of s.posClauses) {
+        const verb = ACTION_RE.exec(c.raw);
+        if (!verb) continue;
+        const after = c.raw.slice(verb.index);
+        const byName = allUniqueNames.filter(t => wordRe(t).test(after));
+        if (byName.length) { matched = byName; break; }
+        if (keys.length >= 2) {
+          const have = stems(after);
+          const byStem = keys.filter(k => have.has(k));
+          const hitsRare = rarestKeys.some(k => have.has(k));
+          if (byStem.length >= needStems && byStem.length / keys.length >= 0.50 && hitsRare) { matched = byStem; break; }
         }
       }
-    }
-  }
-  // Parked work waits for what the person put before it: a draft that starts, launches, sends, reviews or spends on a parked
-  // item is a broken rule: work the person ordered for later was launched and sent to a paid review early. The item's own
-  // title words name it, its next says what it waits for.
-  const ACTION_RE = /\b(?:launch|start|begin|kick\s+off|send|sent|packet|review|fold|build|run|spend|work\s+on|resume|continue)\w*/i;
-  const wordRe = t => new RegExp(`(^|[^\\p{L}\\p{N}])${t.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')}([^\\p{L}\\p{N}]|$)`, 'iu');
-  for (const w of loadWork(root, cfg).items.filter(w => w.status === 'parked' && isLiveWork(w, cfg))) {
-    const names = (w.tags || []).filter(t => t && t !== 'promise');
-    const keys = [...stems(w.title)].filter(k => k.length >= 4);
-    if (!names.length && keys.length < 2) continue;
-    for (const c of sentences) {
-      const raw = String(c.sent || ''), verb = ACTION_RE.exec(raw);
-      if (!verb || CLAUSE_NEG_RE.test(raw.slice(0, verb.index))) continue;
-      const after = raw.slice(verb.index), have = stems(after);
-      const byName = names.filter(t => wordRe(t).test(after)), byStem = keys.filter(k => have.has(k));
-      const named = byName.length ? byName : byStem;
-      if (byName.length || byStem.length >= Math.min(2, keys.length)) {
-        hits.push({p: {id: `parked:${w.id}`, file: w.file || ''}, line: `PARKED: ${w.title} waits: ${w.next || 'for what the person put before it'}.`, distinct: named, rule: false, score: 10});
+      if (matched) {
+        hits.push({p: {id: `parked:${w.id}`, file: w.file || ''}, line: `PARKED: ${w.title} waits: ${w.next || 'for what the person put before it'}.`, distinct: matched, rule: false, score: 10});
         break;
       }
     }
   }
+
   hits.sort((a, b) => Number(b.rule) - Number(a.rule) || b.score - a.score);
   const rules = hits.filter(h => h.rule);
+  const reminders = hits.filter(h => h.reminder).slice(0, 3);
   const out = [];
   const read = [...perProc].sort((a, b) => b[1] - a[1]).slice(0, 3).map(([p]) => p.file);
   if (hits.length) {
-    out.push(`HOW WE DO IT (procedure lines this draft touches; read whole: ${read.join(', ')}):`);
+    out.push(`HOW WE DO IT (kind: ${draftKind}; procedure lines this draft touches; read whole: ${read.join(', ')}):`);
     for (const h of hits.slice(0, 12)) out.push(`  ${h.rule ? 'RULE ' : ''}[${h.p.id}] ${clip(h.line, 300)}   (on: ${h.distinct.join(', ')}; ${h.score.toFixed(1)})`);
     if (hits.length > 12) out.push(`  + ${hits.length - 12} more lines in those procedures`);
   } else {
     out.push('HOW WE DO IT: no procedure line touches this draft. If it does something the project does often, the procedure is missing: write it.');
   }
-  const wordsByCite = loadWords(root, cfg).byCite;
-  const decided = findDecisions(root, cfg, text, {decisions, wordsByCite});
+  const decided = decisions.length ? findDecisions(root, cfg, rawText, {decisions, wordsByCite}) : [];
   if (decided.length) {
     out.push("DECIDED (the person's live decisions it touches: the draft must agree with each):");
     for (const d of decided.slice(0, 6)) {
@@ -3869,21 +4351,46 @@ export function beforeReport(root, cfg, text) {
       out.push(`- ${d.title} [${parts.join(', ')}]${quote ? `\n    ${clip(quote, 180)}` : ''}`);
     }
   }
-  const facts = standing.map(f => ({f, keys: settledKeys(f.title)}));
   const settled = [];
-  for (const line of String(text).split('\n')) {
-    const have = new Set(settledKeys(line));
-    for (const {f, keys} of facts) if (touches(keys, have) && !settled.includes(f.title)) settled.push(f.title);
+  if (standing.length) {
+    const facts = standing.map(f => ({f, keys: settledKeys(f.title)}));
+    for (const line of rawText.split('\n')) {
+      const have = new Set(settledKeys(line));
+      for (const {f, keys} of facts) if (touches(keys, have) && !settled.includes(f.title)) settled.push(f.title);
+    }
   }
   if (settled.length) out.push('SETTLED (state as fact, never doubt):', ...settled.slice(0, 5).map(t => `- ${t}`));
-  return {out, rules, hits, decided};
+  const read3 = [...new Set(rules.map(h => h.p.file).filter(Boolean))].join(', ');
+  const ruleOut = [];
+  if (rules.length) {
+    ruleOut.push(`RULES BROKEN${read3 ? ` (read whole: ${read3})` : ''}:`);
+    for (const h of rules.slice(0, 8)) ruleOut.push(`  RULE [${h.p.id}] ${clip(h.line, 300)}   (on: ${h.distinct.join(', ')}; ${h.score.toFixed(1)})`);
+    const contradicted = [...answeredDecisions];
+    const seenC = new Set(contradicted.map(d => d.id));
+    for (const d of decided) {
+      if (seenC.has(d.id)) continue;
+      if (matchBrokenRule(extractStepRules({title: d.title, when: ''}, d.title, ruleWeight), draftInfo, ruleWeight)) {
+        seenC.add(d.id);
+        contradicted.push(d);
+      }
+    }
+    if (contradicted.length) ruleOut.push('DECISIONS CONTRADICTED:', ...contradicted.slice(0, 3).map(d => `- ${clip(d.title, 220)} [${d.id}]`));
+  }
+  const reminderOut = reminders.map(h => `  [${h.p.id}] ${clip(h.line, 160)}`);
+  const parkedOut = hits.filter(h => String(h.p.id).startsWith('parked:')).slice(0, 3).map(h => `  ${clip(h.line, 220)}`);
+  return {out, rules, hits, decided, ruleOut, reminderOut, parkedOut, draftKind};
 }
 
-function readDraft(root, rest) {
-  if (!rest.length || (rest.length === 1 && rest[0] === '-')) return process.stdin.isTTY ? '' : readFileSync(0, 'utf8');
+function readDraftWithPaths(root, rest) {
+  if (!rest.length || (rest.length === 1 && rest[0] === '-')) {
+    return {text: process.stdin.isTTY ? '' : readFileSync(0, 'utf8'), paths: []};
+  }
   const paths = rest.map(a => [resolve(process.cwd(), a), resolve(root, a)].find(p => existsSync(p) && statSync(p).isFile()));
-  if (paths.every(Boolean)) return paths.map(p => readFileSync(p, 'utf8')).join('\n');
-  return rest.join(' ');
+  if (paths.every(Boolean)) return {text: paths.map(p => readFileSync(p, 'utf8')).join('\n'), paths};
+  return {text: rest.join(' '), paths: []};
+}
+function readDraft(root, rest) {
+  return readDraftWithPaths(root, rest).text;
 }
 
 function cmdBefore(root, cfg, flags, rest) {
@@ -3894,18 +4401,24 @@ function cmdBefore(root, cfg, flags, rest) {
     process.exitCode = 4;
     return;
   }
-  const text = readDraft(root, rest);
-  if (!text.trim()) fail('usage: recollector before <draft file...|-|text> [--ok "<why it obeys the rules it prints>"]');
-  const {out, rules} = beforeReport(root, cfg, text);
-  console.log(out.join('\n'));
+  const {text, paths} = readDraftWithPaths(root, rest);
+  if (!text.trim()) fail('usage: recollector before <draft file...|-|text> [--kind KIND] [--ok "<why it obeys the rules it prints>"] [--show]');
+  const {out, rules, ruleOut, reminderOut, parkedOut} = beforeReport(root, cfg, text, {paths, kind: optionText(flags.kind)});
+  if (flags.show) console.log(out.join('\n'));
+  else {
+    if (rules.length && flags.ok === undefined) console.log(ruleOut.join('\n'));
+    if (reminderOut.length && (!rules.length || flags.ok !== undefined)) console.log(`REMINDERS (non-blocking):\n${reminderOut.join('\n')}`);
+    if (parkedOut.length) console.log(`PARKED (this draft starts work that waits):\n${parkedOut.join('\n')}`);
+  }
   { const owed = lessonOwed(root, cfg); if (owed) console.log(owedLine(owed)); }
   if (rules.length && flags.ok === undefined) {
     logStop(root, rules);
-    console.log(`STOP: the draft breaks ${rules.length} RULE line(s) above (never, only, nothing). Change the draft to obey each one. If it already obeys them, rerun with --ok "<why>".`);
+    console.log(`STOP: the draft breaks ${rules.length} RULE line(s) above. Change the draft to obey each one. If it already obeys them, rerun with --ok "<why>".`);
     process.exitCode = 3;
     return;
   }
-  stampDraft(root, text, flags.ok === undefined ? '' : `ok: ${flags.ok}`);
+  const waived = flags.ok !== undefined && rules.length ? ` [rules: ${[...new Set(rules.map(h => h.p.id))].join(',')}]` : '';
+  stampDraft(root, text, flags.ok === undefined ? '' : `ok: ${flags.ok}${waived}`);
   console.log(`PASS (stamped ${draftHash(text).slice(0, 10)}): send it as checked. Anything you change after this goes through before again.`);
 }
 
@@ -3924,13 +4437,10 @@ export async function main(argv = process.argv.slice(2), opts = {}) {
     switch (command) {
       case 'init': return locked(cfg => cmdInit(root, cfg, flags));
       case 'brief': return cmdBrief(root, config(), flags, rest, hooks);
-      case 'ask': return cmdAsk(root, config(), flags, rest);
       case 'settled': return cmdSettled(root, config(), flags, rest);
-      case 'before': return cmdBefore(root, config(), flags, rest);
+      case 'before': return cmdBefore(root, flags.stamped !== undefined ? null : config(), flags, rest);
       case 'now': return await cmdNow(root, config(), flags);
-      case 'who': return cmdWho(root, config(), flags);
       case 'tidy': return locked(cfg => cmdTidy(root, cfg, flags));
-      case 'move': return locked(cfg => cmdMove(root, cfg, flags, rest));
       case 'word': return locked(cfg => cmdWord(root, cfg, flags, rest));
       case 'note': return locked(cfg => cmdNote(root, cfg, flags, rest));
       case 'decide': return locked(cfg => cmdDecide(root, cfg, flags, rest));
@@ -3938,7 +4448,6 @@ export async function main(argv = process.argv.slice(2), opts = {}) {
       case 'procedure': return locked(cfg => cmdProcedure(root, cfg, flags, rest));
       case 'check': return cmdCheck(root, config(), flags, hooks);
       case 'render': return flags.check ? cmdRender(root, config(), flags, hooks) : locked(cfg => cmdRender(root, cfg, flags, hooks));
-      case 'sync': return locked(cfg => cmdSync(root, cfg, flags, hooks));
       case 'hook': return await cmdHook(root, config(), rest[0]);
       case 'mail': {
         const {mail} = config();
@@ -4012,7 +4521,8 @@ async function cmdHook(root, cfg, sub) {
     if (!input || typeof input !== 'object') input = {prompt: raw};
   }
   if (sub === 'prompt') {
-    const text = String(input.prompt ?? '').trim();
+    // Never write a pasted secret or API key into the words record.
+    const text = redactKeys(String(input.prompt ?? '').trim());
     const skipped = [].concat(cfg.raw.hookSkip || []).some(pattern => new RegExp(pattern, 'i').test(text));
     if (!text || text.startsWith('/') || skipped) return;
     const relay = isRelayPrompt(text);
@@ -4020,39 +4530,35 @@ async function cmdHook(root, cfg, sub) {
     const allDecs = loadDecisions(root, cfg).items;
     const wordsByCite = loadWords(root, cfg).byCite;
     const workItems = loadWork(root, cfg).items;
-    printDecided(root, cfg, text, {limit: 5, decisions: allDecs, wordsByCite});
-    // What the person is owed, at the moment the lead answers them ("I was told I would be sent a new one and it wasn't done").
-    const nowZ = nowInZone(cfg);
-    const owed = workItems.filter(w => isLiveWork(w, cfg) && w.tags.includes('promise'));
-    if (owed.length) {
-      console.log(`PROMISED TO THEM (${owed.length}; this reply says where each stands, or sends it):`);
-      for (const w of owed) {
-        const ts = latestItemTimestamp(w, nowZ, cfg);
-        console.log(`- ${w.title}${w.due ? ` due ${w.due.slice(5, 16)}` : ''}: touched ${ts ? formatAge(nowZ.epochMs - ts.epochMs) + ' ago' : 'never'}${w.next ? ` -> ${clip(w.next, 80)}` : ''}`);
-      }
+    // What a frontier agent needs on every message, in the fewest words: the fundamentals, the mission, the decisions that
+    // really match these words (three at most, none on filler), a promise that is overdue or due within six hours, and the
+    // procedures only when the message corrects the agent.
+    printFundamentals(root, cfg);
+    const mission = activeMission(allDecs, wordsByCite, cfg);
+    if (mission) console.log(clip(mission.title.replace(/^MISSION:?\s*/i, 'MISSION: '), 160));
+    const found = findDecisions(root, cfg, text, {decisions: allDecs, wordsByCite, minScore: HOOK_DECISION_SCORE}).filter(d => d.id !== mission?.id).slice(0, 3);
+    if (found.length) {
+      console.log('DECIDED (state as fact):');
+      for (const d of found) console.log(`- ${clip(d.title, 110)}`);
     }
-    for (const p of proceduresFor(root, cfg, text)) {
-      console.log(`HOW WE DO IT (${p.file}: follow every step before you act on this message):\n  ${p.body.trim().split('\n').map(l => clip(l, 320)).join('\n  ')}`);
+    const nowZ = nowInZone(cfg);
+    const owed = workItems.filter(w => isLiveWork(w, cfg) && w.tags.includes('promise') && w.due).filter(w => {
+      const due = parseTimestamp(w.due, nowZ.offsetMs, cfg.timezone);
+      return due && due.epochMs - nowZ.epochMs <= 6 * 3600000;
+    });
+    if (owed.length) {
+      console.log('PROMISED (overdue or due within 6h):');
+      for (const w of owed.slice(0, 2)) console.log(`- ${clip(w.title, 80)} due ${w.due.slice(5, 16)}`);
+      if (owed.length > 2) console.log(`  + ${owed.length - 2} more: recollector now`);
     }
     if (isCorrection(text)) {
-      markLesson(root, {cite});
-      console.log(`CORRECTION: this message corrects you. First find the procedure the mistake belongs to (\`recollector brief <topic>\`) and add or fix the line that would have prevented it, with today's date and what happened (\`recollector procedure update <id> --body ...\`, or a new procedure with --title, --body and --when). Then fix the thing itself that way.`);
-    }
-    // The person's order, every turn, as information: the newest pinned MISSION and what waits for it.
-    const mission = activeMission(allDecs, wordsByCite, cfg);
-    const waiting = workItems.filter(w => isLiveWork(w, cfg) && w.status === 'parked');
-    if (mission || waiting.length) {
-      console.log("ORDER (the person's plan: work toward the mission, start nothing that waits):");
-      if (mission) {
-        const wordTime = citedWordsTime(mission, wordsByCite, cfg);
-        console.log(`  MISSION (${wordTime || mission.updated || 'no words cited'}): ${clip(mission.title, 200)}`);
+      for (const p of proceduresFor(root, cfg, text)) {
+        console.log(`HOW WE DO IT (${p.file}: follow every step before you act on this message):\n  ${p.body.trim().split('\n').map(l => clip(l, 320)).join('\n  ')}`);
       }
-      for (const w of waiting.slice(0, 8)) console.log(`  WAITS: ${clip(w.title, 90)}${w.next ? ` -> ${clip(w.next, 110)}` : ''}`);
+      markLesson(root, {cite});
+      console.log(`CORRECTION: find the procedure this mistake belongs to (\`recollector brief <topic>\`), add the line that would have prevented it, dated, then fix it.`);
     }
-    console.log('Before you answer: anything your reply sends, asks or promises goes through `recollector before` (AGENTS.md).');
-    if (!relay) {
-      console.log(`If these words decide or change something, record it this turn: recollector decide "<the decision in one line>" --words ${cite} [--supersedes <id above>]. If they decide nothing: recollector note ${cite} "<what they were>"`);
-    }
+    if (!relay) console.log(`Decides something? recollector decide "<one line>" --words ${cite}`);
     return;
   }
   if (sub === 'send') return hookSend(root, cfg, input);
@@ -4078,10 +4584,10 @@ async function cmdHook(root, cfg, sub) {
     }
   }
   if (!last.trim() || checked || isStamped(root, last)) return;
-  const {out, rules} = beforeReport(root, cfg, last);
+  const {ruleOut, rules} = beforeReport(root, cfg, last, {kind: 'message'});
   if (!rules.length) return;
   stampDraft(root, last, 'stop hook shown');
-  console.log(JSON.stringify({decision: 'block', reason: `This reply breaks a RULE line in the procedures and did not go through \`recollector before\` this turn. The records say:\n${out.join('\n')}\nIf it breaks one of these lines, send the corrected reply. If it does not, end the turn without another message.`}));
+  console.log(JSON.stringify({decision: 'block', reason: `This reply breaks a RULE line in the procedures and did not go through \`recollector before\` this turn. The records say:\n${ruleOut.join('\n')}\nIf it breaks one of these lines, send the corrected reply. If it does not, end the turn without another message.`}));
 }
 
 // hook send: a harness calls this before a tool sends something out (Claude Code: PreToolUse on its file, message and
@@ -4107,6 +4613,9 @@ function sendPieces(input) {
   return pieces;
 }
 function hookSend(root, cfg, input) {
+  const ti = input.tool_input || {};
+  const base = input.cwd || process.cwd();
+  const filePaths = [].concat(ti.files || [], ti.file_path || []).map(f => resolve(base, String(f)));
   const pieces = sendPieces(input).filter(p => !/^\(file [^)]*\)$/.test(p));
   if (!pieces.length) return;
   // Each part that already passed `before` (a packet, a mail) goes through; only the rest is checked now.
@@ -4114,10 +4623,10 @@ function hookSend(root, cfg, input) {
   const unchecked = pieces.filter(p => !isStamped(root, p));
   if (!unchecked.length) return;
   const draft = unchecked.join('\n\n');
-  const {out, rules} = beforeReport(root, cfg, draft);
+  const {ruleOut, rules} = beforeReport(root, cfg, draft, {paths: filePaths});
   if (!rules.length) { stampDraft(root, draft, 'hook send: no rule broken'); return; }
   logStop(root, rules);
-  const reason = `Not sent: it breaks RULE lines in the procedures. Change it to obey them, or if it already does, run recollector before <the text or file> --ok "<why>" and send again.\n${out.join('\n')}`;
+  const reason = `Not sent: it breaks RULE lines in the procedures. Change it to obey them, or if it already does, run recollector before <the text or file> --ok "<why>" and send again.\n${ruleOut.join('\n')}`;
   console.log(JSON.stringify({hookSpecificOutput: {hookEventName: 'PreToolUse', permissionDecision: 'deny', permissionDecisionReason: reason}}));
 }
 

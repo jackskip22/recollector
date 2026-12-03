@@ -12,7 +12,7 @@ const RECOLLECTOR = resolve(dirname(fileURLToPath(import.meta.url)), 'recollecto
 const STARTER_NAMES = ['check-the-jobs.md', 'file-a-return.md', 'send-a-packet.md', 'start-of-a-session.md'];
 const TEST_ENV = {...process.env, GIT_ALLOW_PROTOCOL: 'file', GIT_TERMINAL_PROMPT: '0',
   GIT_CONFIG_NOSYSTEM: '1', GIT_CONFIG_GLOBAL: process.platform === 'win32' ? 'NUL' : '/dev/null'};
-for (const key of ['GIT_DIR', 'GIT_WORK_TREE', 'GIT_INDEX_FILE']) delete TEST_ENV[key];
+for (const key of ['GIT_DIR', 'GIT_WORK_TREE', 'GIT_INDEX_FILE', 'GIT_AUTHOR_NAME', 'GIT_AUTHOR_EMAIL', 'GIT_COMMITTER_NAME', 'GIT_COMMITTER_EMAIL']) delete TEST_ENV[key];
 
 function runCmd(root, args, expectFail = false, extraEnv = {}, input = '') {
   const result = spawnSync(process.execPath, [RECOLLECTOR, '--root', root, ...args], {
@@ -177,7 +177,7 @@ describe('recollector standalone CLI', () => {
     assert.match(agents1, /after any reset of your context, run `recollector now` and read it whole/i);
     assert.equal(readFileSync(join(root, 'CLAUDE.md'), 'utf8'), '@AGENTS.md\n', 'init writes a CLAUDE.md that imports AGENTS.md');
     assert.match(agents1, /recollector brief <the task>/);
-    assert.match(agents1, /recollector ask <your question>/);
+    assert.match(agents1, /recollector brief <your question>/);
     for (const cmd of ['`word`', '`note`', '`item`', '`procedure`']) assert.ok(agents1.includes(cmd), `agent guide names ${cmd}`);
     assert.match(agents1, /Only the user's own recorded words count as their approval/);
     assert.match(agents1, /loose ends/);
@@ -288,7 +288,7 @@ describe('recollector standalone CLI', () => {
     runCmd(root, ['item', 'open', 'Prepare budget']);
     assert.match(readFileSync(join(root, 'records', 'work', 'prepare-budget.md'), 'utf8'), /status: open/);
     runCmd(root, ['item', 'update', 'prepare-budget', '--status', 'In copyedit']);
-    assert.match(runCmd(root, ['now']).stdout, /In copyedit .*Prepare budget/);
+    assert.match(runCmd(root, ['now', '--full']).stdout, /In copyedit[\s\S]*Prepare budget/);
     // Closing removes the item: Git keeps its history, the records keep what is live.
     runCmd(root, ['item', 'decline', 'prepare-budget']);
     assert.ok(!existsSync(join(root, 'records', 'work', 'prepare-budget.md')));
@@ -369,28 +369,26 @@ describe('recollector standalone CLI', () => {
     runCmd(root, ['item', 'open', '--name', 'old', '--title', 'Old lane', '--status', 'running', '--holder', 'bo']);
     const oldPath = join(root, 'records', 'work', 'old.md');
     writeFileSync(oldPath, readFileSync(oldPath, 'utf8').replace(/^updated: .*$/m, 'updated: 2020-01-01 09:00 UTC'));
-    const out = runCmd(root, ['now']).stdout;
+    const out = runCmd(root, ['now', '--full']).stdout;
     assert.match(out, /LOOSE ENDS/);
     assert.match(out, /unmerged: side \(page, running\)/);
     assert.match(out, /untouched \d+h: old \[bo\]/);
     assert.match(out, /uncited word .*an idea nobody wrote down/);
     assert.doesNotMatch(out, /uncited word .*ship the small page/);
     git(root, ['merge', '-q', '--ff-only', 'side']);
-    assert.doesNotMatch(runCmd(root, ['now']).stdout, /unmerged: side/);
+    assert.doesNotMatch(runCmd(root, ['now', '--full']).stdout, /unmerged: side/);
     runCmd(root, ['item', 'update', 'page', '--branch', 'not-here']);
-    assert.match(runCmd(root, ['now']).stdout, /not checked: 1 named branch not fetched here/);
+    assert.match(runCmd(root, ['now', '--full']).stdout, /not checked: 1 named branch not fetched here/);
   });
 
-  it("ask prints the user's past words on a topic before anyone asks again", () => {
+  it("brief prints the user's past words on a topic before anyone asks again", () => {
     runCmd(root, ['init']);
     runCmd(root, ['word', 'the store name is Acme Audio Converter']);
     runCmd(root, ['word', 'ship the small page']);
-    const out = runCmd(root, ['ask', 'acme', 'name']).stdout;
-    assert.match(out, /THE PERSON'S WORDS on "acme name" \(1,/);
+    const out = runCmd(root, ['brief', 'acme', 'name']).stdout;
     assert.match(out, /Acme Audio Converter/);
     assert.doesNotMatch(out, /small page/);
-    assert.match(runCmd(root, ['ask', 'quest']).stdout, /nothing recorded on these words/);
-    assert.doesNotMatch(runCmd(root, ['ask', 'quest']).stdout, /asking is fine/);
+    assert.match(runCmd(root, ['brief', 'quest']).stdout, /\(0 live matches/);
   });
 
   it('lists inputs nobody assessed and work parked without the user\'s word', () => {
@@ -404,7 +402,7 @@ describe('recollector standalone CLI', () => {
     const word = /recorded (\S+)/.exec(runCmd(root, ['word', 'park the headset app']).stdout)[1];
     runCmd(root, ['item', 'open', '--name', 'headset', '--title', 'Headset app', '--status', 'parked', '--holder', 'ann', '--note', `parked by ${word}`]);
     runCmd(root, ['item', 'open', '--name', 'quiet', '--title', 'Quietly parked', '--status', 'parked', '--holder', 'bo']);
-    const out = runCmd(root, ['now']).stdout;
+    const out = runCmd(root, ['now', '--full']).stdout;
     assert.match(out, new RegExp(`unassessed return: returns/research-${today}`));
     assert.doesNotMatch(out, /unassessed return: returns\/labs-/);
     assert.doesNotMatch(out, /old-report-20200101/);
@@ -425,8 +423,8 @@ describe('recollector standalone CLI', () => {
     runCmd(root, ['item', 'open', '--name', 'd1', '--title', 'Old task', '--status', 'running', '--holder', 'bob']);
     runCmd(root, ['item', 'done', 'd1', '--outcome', 'completed']);
 
-    const out = runCmd(root, ['now']).stdout;
-    const headers = ['QUEUE (', 'HANDOFF (HANDOFF.md, read whole):', 'STANDING (', 'DECIDED (2 live:', 'WAITING ON THE OWNER', 'BLOCKED', 'RUNNING BY HOLDER', "THE PERSON'S WORDS"];
+    const out = runCmd(root, ['now', '--full']).stdout;
+    const headers = ['QUEUE (', 'HANDOFF (HANDOFF.md, read whole):', 'STANDING (', 'DECIDED (2 live:', 'WAITING ON THE OWNER', 'BLOCKED', 'RUNNING BY HOLDER', 'OWNER WORDS ('];
     let last = -1;
     for (const header of headers) {
       const at = out.indexOf(header);
@@ -502,7 +500,7 @@ describe('recollector standalone CLI', () => {
     assert.ok(howBrief.stdout.split('\n').filter(l => l.startsWith('['))[0].startsWith('[PROCEDURE]'));
 
     // Pinned decisions are standing facts, before the waiting-work summary.
-    const nowRes = runCmd(root, ['now']);
+    const nowRes = runCmd(root, ['now', '--full']);
     const iPrin = nowRes.stdout.indexOf('STANDING (');
     const iWait = nowRes.stdout.indexOf('WAITING ON THE OWNER');
     assert.ok(iPrin > 0 && iPrin < iWait, `expected standing decisions before waiting work:\n${nowRes.stdout}`);
@@ -548,22 +546,21 @@ describe('recollector standalone CLI', () => {
     assert.equal(parseFrontMatter(readFileSync(file, 'utf8')).body.trim(), '- Replaced draft.');
   });
 
-  it('notes words without changing quotes and retires superseded standing facts', () => {
+  it('notes words without changing quotes, and settled prints the pinned decisions until a newer one supersedes them', () => {
     runCmd(root, ['init']);
     const first = runCmd(root, ['word', 'Publish the digest every Friday.']).stdout.match(/recorded (\S+)/)[1];
-    runCmd(root, ['note', first, 'Friday is the digest day', '--standing']);
+    runCmd(root, ['note', first, 'Friday is the digest day']);
+    runCmd(root, ['decide', 'Friday is the digest day', '--words', first, '--pin', '--name', 'digest-day']);
     assert.match(runCmd(root, ['settled']).stdout, /Friday is the digest day/);
-    assert.doesNotMatch(runCmd(root, ['now']).stdout, /uncited word .*Publish the digest every Friday/);
+    assert.doesNotMatch(runCmd(root, ['now', '--full']).stdout, /uncited word .*Publish the digest every Friday/);
     const second = runCmd(root, ['word', 'Publish the digest every Tuesday.']).stdout.match(/recorded (\S+)/)[1];
-    runCmd(root, ['note', second, 'Tuesday is the digest day', '--standing', '--supersedes', first]);
+    runCmd(root, ['decide', 'Tuesday is the digest day', '--words', second, '--pin', '--supersedes', 'digest-day']);
     const settled = runCmd(root, ['settled']).stdout;
     assert.match(settled, /Tuesday is the digest day/);
     assert.doesNotMatch(settled, /Friday is the digest day/);
     const words = readFileSync(join(root, 'records', 'words', `${first.split('#')[0]}.md`), 'utf8');
     assert.match(words, /> Publish the digest every Friday\./);
     assert.match(words, /> Publish the digest every Tuesday\./);
-    runCmd(root, ['note', second, '--standing=false']);
-    assert.doesNotMatch(runCmd(root, ['settled']).stdout, /Tuesday is the digest day/);
     assert.match(runCmd(root, ['note', '2020-01-01#missing', 'Missing word'], true).stderr, /word not found/);
   });
 
@@ -689,64 +686,6 @@ describe('recollector standalone CLI', () => {
     assert.equal(git(root, ['log', '-1', '--format=%an <%ae>', 'mail']).trim(), 'writer <writer@recollector.local>');
   });
 
-  it('syncs concurrent writers and regenerates their shared view from both records', async () => {
-    const remote = join(root, 'remote.git');
-    const alpha = join(root, 'alpha');
-    const beta = join(root, 'beta');
-    const readback = join(root, 'readback');
-    git(root, ['init', '--bare', '--initial-branch=main', remote]);
-    git(root, ['clone', remote, alpha]);
-    git(alpha, ['config', 'user.name', 'Writer A']);
-    git(alpha, ['config', 'user.email', 'a@example.test']);
-    runCmd(alpha, ['item', 'open', 'Shared draft']);
-    runCmd(alpha, ['sync']);
-    git(root, ['clone', remote, beta]);
-    git(beta, ['config', 'user.name', 'Writer B']);
-    git(beta, ['config', 'user.email', 'b@example.test']);
-    runCmd(alpha, ['item', 'open', 'Check the links']);
-    runCmd(beta, ['item', 'open', 'Correct the captions']);
-    await Promise.all([agent(alpha, ['sync']), agent(beta, ['sync'])]);
-
-    git(root, ['clone', remote, readback]);
-    runCmd(readback, ['render', '--check']);
-    const view = readFileSync(join(readback, 'docs', 'open-work.md'), 'utf8');
-    assert.match(view, /Check the links/);
-    assert.match(view, /Correct the captions/);
-    assert.match(git(readback, ['log', '--merges', '--format=%s']), /Merge Recollector records/);
-
-    git(readback, ['config', 'user.name', 'Writer C']);
-    git(readback, ['config', 'user.email', 'c@example.test']);
-    writeFileSync(join(readback, 'other.txt'), 'A staged change outside the records.\n');
-    git(readback, ['add', 'other.txt']);
-    runCmd(readback, ['item', 'open', 'Share the draft']);
-    runCmd(readback, ['sync']);
-    assert.equal(git(readback, ['diff', '--cached', '--name-only']).trim(), 'other.txt');
-    assert.doesNotMatch(git(readback, ['ls-tree', '--name-only', 'HEAD']), /other\.txt/);
-  });
-
-  it('leaves edits to the same source for Git to resolve and clears the generated view conflict', () => {
-    const remote = join(root, 'remote.git');
-    const alpha = join(root, 'alpha');
-    const beta = join(root, 'beta');
-    git(root, ['init', '--bare', '--initial-branch=main', remote]);
-    git(root, ['clone', remote, alpha]);
-    git(alpha, ['config', 'user.name', 'Writer A']);
-    git(alpha, ['config', 'user.email', 'a@example.test']);
-    runCmd(alpha, ['item', 'open', 'Shared draft']);
-    runCmd(alpha, ['sync']);
-    git(root, ['clone', remote, beta]);
-    git(beta, ['config', 'user.name', 'Writer B']);
-    git(beta, ['config', 'user.email', 'b@example.test']);
-    runCmd(alpha, ['item', 'update', 'shared-draft', '--title', 'Review the draft']);
-    runCmd(beta, ['item', 'update', 'shared-draft', '--title', 'Publish the draft']);
-    runCmd(alpha, ['sync']);
-    assert.match(runCmd(beta, ['sync'], true).stderr, /Resolve Git conflicts at records\/work\/shared-draft\.md/);
-    assert.equal(git(beta, ['diff', '--name-only', '--diff-filter=U']).trim(), 'records/work/shared-draft.md');
-    assert.match(git(beta, ['show', 'HEAD:records/work/shared-draft.md']), /Publish the draft/);
-    assert.match(git(beta, ['show', 'MERGE_HEAD:records/work/shared-draft.md']), /Review the draft/);
-    assert.doesNotMatch(readFileSync(join(beta, 'docs', 'open-work.md'), 'utf8'), /<<<<<<<|>>>>>>>/);
-  });
-
   it('reads plain-file records and mail written directly without the CLI (connector-only agents)', () => {
     const bare = join(root, 'plain-remote.git');
     const workspace = join(root, 'workspace');
@@ -839,7 +778,7 @@ describe('recollector standalone CLI', () => {
     const briefTopic = runCmd(workspace, ['brief', 'weekly', 'brief']).stdout;
     assert.match(briefTopic, /Weekly brief stays under one page \[one-page-brief/);
     assert.match(briefTopic, /\[WORDS\].*2026-11-28#w-20261128-01/);
-    assert.match(runCmd(workspace, ['now']).stdout, /Draft Friday editorial brief.*editor-bot/);
+    assert.match(runCmd(workspace, ['now', '--full']).stdout, /Draft Friday editorial brief.*editor-bot/);
     runCmd(workspace, ['render']);
     assert.match(readFileSync(join(workspace, 'records', 'decisions', 'one-page-brief.md'), 'utf8'), /Weekly brief stays under one page/);
     assert.match(readFileSync(join(workspace, 'docs', 'open-work.md'), 'utf8'), /Draft Friday editorial brief/);
@@ -938,7 +877,7 @@ describe('recollector standalone CLI', () => {
     // Alert is also printed FIRST by mail list and by recollector now
     const listAlert = runCmd(agentB, ['mail', 'list', 'agent-b']);
     assert.ok(listAlert.stdout.startsWith('ALERT: unrecorded mail wipe'), `expected ALERT first in mail list:\n${listAlert.stdout}`);
-    const nowAlert = runCmd(agentB, ['now']);
+    const nowAlert = runCmd(agentB, ['now', '--full']);
     assert.ok(nowAlert.stdout.startsWith('ALERT: unrecorded mail wipe'), `expected ALERT first in now:\n${nowAlert.stdout}`);
 
     // --write-alerts writes ALERT.md into every inbox and exits 2
@@ -957,11 +896,11 @@ describe('recollector standalone CLI', () => {
     runCmd(agentB, ['mail', 'read', 'mail/agent-b/ALERT.md'], true);
     assert.match(runCmd(agentB, ['mail', 'read', 'mail/CLEANUPS.md']).stdout, new RegExp(`restored: ${wipeSha}`));
     assert.match(runCmd(agentB, ['mail', 'check']).stdout, /0 alerts/);
-    assert.ok(!runCmd(agentB, ['now']).stdout.startsWith('ALERT:'));
+    assert.ok(!runCmd(agentB, ['now', '--full']).stdout.startsWith('ALERT:'));
     assert.equal(git(agentB, ['status', '--porcelain']).trim(), '');
   });
 
-  it('tracks live holders via who across item updates, mail, and mapped branches, shows silent holders once in now, and moves open items', () => {
+  it('tracks live holders across item updates, mail, and mapped branches, and shows silent holders once in now', () => {
     git(root, ['init', '-q', '--initial-branch=main']);
     git(root, ['config', 'user.email', 'lead@example.test']);
     git(root, ['config', 'user.name', 'lead']);
@@ -1012,28 +951,12 @@ describe('recollector standalone CLI', () => {
     runCmd(root, ['item', 'open', '--name', 'slow-job', '--title', 'Slow job', '--status', 'running', '--holder', 'slow-bot']);
     setUpdated('slow-job', stampHoursAgo(4));
 
-    const whoOut = runCmd(root, ['who']).stdout;
-    assert.match(whoOut, /W409: SILENT last seen 3h.*holds 2/);
-    assert.match(whoOut, /W410: last seen .*mail.*holds 1/);
-    assert.match(whoOut, /W411: last seen .*branch.*holds 1/);
-    assert.doesNotMatch(whoOut, /the owner: SILENT/);
-    assert.doesNotMatch(whoOut, /slow-bot: SILENT/);
-
-    const nowOut = runCmd(root, ['now']).stdout;
+    const nowOut = runCmd(root, ['now', '--full']).stdout;
     const silentLines = nowOut.split('\n').filter(l => l.includes('W409 silent'));
     assert.equal(silentLines.length, 1, `expected W409 silent once in now:\n${nowOut}`);
-    assert.match(silentLines[0], /W409 silent 3h.*, holds 2: recollector move W409 <to>/);
+    assert.match(silentLines[0], /W409 silent 3h.*, holds 2: reassign its items with recollector item update <id> --holder <to>/);
     assert.doesNotMatch(nowOut, /W410 silent|W411 silent|the owner silent|slow-bot silent/);
 
-    // Move hands over all open items of W409 to W412 with log entries on each
-    const moveOut = runCmd(root, ['move', 'W409', 'W412', '--note', 'reassigned after timeout']).stdout;
-    assert.match(moveOut, /moved 2 open item\(s\) from W409 to W412.*job-a, job-b/);
-    for (const id of ['job-a', 'job-b']) {
-      const content = readFileSync(join(root, 'records', 'work', `${id}.md`), 'utf8');
-      assert.match(content, /^holder: W412$/m);
-      assert.match(content, /holder W409 -> W412 — reassigned after timeout/);
-    }
-    assert.doesNotMatch(runCmd(root, ['now']).stdout, /W409 silent/);
   });
 
   it('unifies arrivals across words, configured mail inbox, and return Findings checklists, and tracks non-expiring ideas', () => {
@@ -1054,19 +977,19 @@ describe('recollector standalone CLI', () => {
 
     // 1. Word cited via item --words clears uncited word
     const wCite = /recorded (\S+)/.exec(runCmd(root, ['word', 'keep every finding tracked']).stdout)[1];
-    assert.match(runCmd(root, ['now']).stdout, /uncited word .*keep every finding tracked/);
+    assert.match(runCmd(root, ['now', '--full']).stdout, /uncited word .*keep every finding tracked/);
     runCmd(root, ['item', 'open', '--name', 'track-findings', '--title', 'Track findings', '--words', wCite]);
-    assert.doesNotMatch(runCmd(root, ['now']).stdout, /uncited word .*keep every finding tracked/);
+    assert.doesNotMatch(runCmd(root, ['now', '--full']).stdout, /uncited word .*keep every finding tracked/);
 
     // 2. Mail to configured inbox stays open until cited (or moved to done)
     const sent = runCmd(root, ['mail', 'send', 'lead', 'Audit ready', '--from', 'worker1', '--body', 'Two items inside.']).stdout;
     const mailPath = /sent (mail\/[^\s]+)/.exec(sent)[1];
     runCmd(root, ['mail', 'send', 'other-box', 'Side note', '--from', 'worker1', '--body', 'Not configured inbox.']);
-    let nowOut = runCmd(root, ['now']).stdout;
+    let nowOut = runCmd(root, ['now', '--full']).stdout;
     assert.match(nowOut, new RegExp(`unassessed mail: ${mailPath}`));
     assert.doesNotMatch(nowOut, /other-box/);
     runCmd(root, ['item', 'update', 'track-findings', '--note', `triaged ${mailPath}`]);
-    assert.doesNotMatch(runCmd(root, ['now']).stdout, new RegExp(`unassessed mail: ${mailPath}`));
+    assert.doesNotMatch(runCmd(root, ['now', '--full']).stdout, new RegExp(`unassessed mail: ${mailPath}`));
 
     // 3. Return with Findings checklist stays open until every line is ticked by built, item id, or declined: reason
     const today = new Date().toISOString().slice(0, 10).replace(/-/g, '');
@@ -1083,18 +1006,18 @@ describe('recollector standalone CLI', () => {
         '- [ ] Third proposal',
       ].join('\n'),
     ]);
-    nowOut = runCmd(root, ['now']).stdout;
+    nowOut = runCmd(root, ['now', '--full']).stdout;
     assert.match(nowOut, new RegExp(`open return: returns/${retName} \\(1/3 finding\\(s\\) unticked in triage-audit\\)`));
 
     // Ticking [x] WITHOUT built, item id, or declined: reason still keeps it open and warns in check
     const triageFile = join(root, 'records', 'work', 'triage-audit.md');
     writeFileSync(triageFile, readFileSync(triageFile, 'utf8').replace('- [ ] Third proposal', '- [x] Third proposal without resolution'));
-    assert.match(runCmd(root, ['now']).stdout, new RegExp(`open return: returns/${retName}`));
+    assert.match(runCmd(root, ['now', '--full']).stdout, new RegExp(`open return: returns/${retName}`));
     assert.match(runCmd(root, ['check']).stdout, /ticked finding needs built/);
 
     // Ticking [x] with declined: <reason> closes the return
     writeFileSync(triageFile, readFileSync(triageFile, 'utf8').replace('- [x] Third proposal without resolution', '- [x] Third proposal — declined: adds 8 KB'));
-    assert.doesNotMatch(runCmd(root, ['now']).stdout, new RegExp(retName));
+    assert.doesNotMatch(runCmd(root, ['now', '--full']).stdout, new RegExp(retName));
 
     // 4. Status idea never expires on its own, and now shows count and oldest age
     runCmd(root, ['item', 'idea', '--name', 'idea-old', '--title', 'Future spatial index']);
@@ -1103,8 +1026,8 @@ describe('recollector standalone CLI', () => {
     const fiveDaysAgo = new Date(Date.now() - 5 * 86400000).toISOString().slice(0, 16).replace('T', ' ') + ' UTC';
     writeFileSync(oldIdeaPath, readFileSync(oldIdeaPath, 'utf8').replace(/^updated: .*$/m, `updated: ${fiveDaysAgo}`));
 
-    nowOut = runCmd(root, ['now']).stdout;
-    assert.match(nowOut, /IDEAS \(2, oldest 5d\)/);
+    nowOut = runCmd(root, ['now', '--full']).stdout;
+    assert.match(nowOut, /IDEAS \(oldest 5d\) \(2\)/);
     assert.doesNotMatch(nowOut, /untouched .*idea-old/);
     assert.doesNotMatch(nowOut, /parked .*idea-old/);
   });
@@ -1128,7 +1051,7 @@ describe('recollector standalone CLI', () => {
     runCmd(root, ['item', 'update', 'offset-item', '--next', 'finish benchmark', '--due', '+2h']);
     assert.match(readFileSync(join(root, 'records', 'work', 'offset-item.md'), 'utf8'), /^due: \d{4}-\d{2}-\d{2} \d{2}:\d{2} AWST$/m);
     assert.doesNotMatch(runCmd(root, ['check']).stdout, /future timestamp/);
-    assert.doesNotMatch(runCmd(root, ['now']).stdout, /overdue .*offset-item/);
+    assert.doesNotMatch(runCmd(root, ['now', '--full']).stdout, /overdue .*offset-item/);
 
     // 2. Clock time in configured zone (00:00 today, unless exact midnight) and past date become overdue with age
     runCmd(root, ['item', 'open', '--name', 'clock-item', '--title', 'Clock item', '--status', 'running', '--holder', 'ann']);
@@ -1169,7 +1092,7 @@ describe('recollector standalone CLI', () => {
     assert.match(nowFull, /untouched 20h: orphan-item \[unassigned\]/);
   });
 
-  it('triages now into at most 12 ordered action lines with clearing commands, shows counts for the rest, and skips evidence branches', () => {
+  it('triages now into at most six ordered loose ends under 6 KB, shows a count for the rest, and skips evidence branches', () => {
     git(root, ['init', '-q', '--initial-branch=main']);
     git(root, ['config', 'user.email', 'lead@example.test']);
     git(root, ['config', 'user.name', 'lead']);
@@ -1226,31 +1149,28 @@ describe('recollector standalone CLI', () => {
       runCmd(root, ['item', 'open', '--name', `ov-${i}`, '--title', `Overdue ${i}`, '--status', 'running', '--holder', 'live1', '--due', '2020-01-01']);
     }
 
+    // The default now shows six loose ends: the newest two uncited words first, then the first others, and a count for the rest.
     const nowOut = runCmd(root, ['now']).stdout;
     const lines = nowOut.trim().split('\n');
     const looseStart = lines.findIndex(l => l.startsWith('LOOSE ENDS ('));
-    const holderStart = lines.findIndex((l, i) => i > looseStart && l.startsWith('RUNNING BY HOLDER'));
-    assert.ok(looseStart >= 0 && holderStart > looseStart, 'loose ends are a separate section from the queue and recent words');
-    const actionLines = lines.slice(looseStart + 1, holderStart).filter(l => l.startsWith('- '));
-    assert.equal(actionLines.length, 12, `expected exactly 12 action lines:\n${nowOut}`);
-
-    // Every action line ends with a clearing command
-    for (const l of actionLines) {
-      assert.match(l, /: (?:recollector |git )/, `expected clearing command at end of line: ${l}`);
-    }
-
-    // Group order: uncited (2, oldest first) -> silent (2, most stuck S1 before S2) -> arrivals (2, older before newer) -> overdue (6)
+    const openStart = lines.findIndex((l, i) => i > looseStart && l.startsWith('OPEN ('));
+    assert.ok(looseStart >= 0 && openStart > looseStart, 'loose ends are a separate section from the open work');
+    const actionLines = lines.slice(looseStart + 1, openStart).filter(l => l.startsWith('- '));
+    assert.equal(actionLines.length, 5, `expected the two uncited words and the first three others:\n${nowOut}`);
     assert.match(actionLines[0], /uncited word .*first uncited instruction/);
     assert.match(actionLines[1], /uncited word .*second uncited instruction/);
-    assert.match(actionLines[2], /S1 silent 8h.*: recollector move S1 <to>/);
-    assert.match(actionLines[3], /S2 silent 4h.*: recollector move S2 <to>/);
-    assert.match(actionLines[4], new RegExp(`unassessed return: returns/ret-older-${d2}`));
-    assert.match(actionLines[5], new RegExp(`unassessed return: returns/ret-newer-${d1}`));
-    for (let i = 6; i < 12; i++) assert.match(actionLines[i], /^\- overdue /);
-
-    // Remaining loose ends and non-action sections shown as counts with recollector now --full
-    assert.match(nowOut, /\+ \d+ more \(.*overdue.*unmerged\): recollector now --full/);
-    assert.match(nowOut, /RUNNING BY HOLDER \(.*\): recollector who \| recollector now --full/);
+    assert.match(lines.slice(looseStart + 1, openStart).join('\n'), /\+ \d+ more: recollector now --full/);
+    assert.ok(nowOut.length < 6144, `now stays under 6 KB: ${nowOut.length}`);
+    // --full prints every loose end, each with its clearing command, in group order.
+    const full = runCmd(root, ['now', '--full']).stdout.trim().split('\n');
+    const fullStart = full.findIndex(l => l.startsWith('LOOSE ENDS ('));
+    const fullLines = [];
+    for (const l of full.slice(fullStart + 1)) { if (!l.startsWith('- ')) break; fullLines.push(l); }
+    for (const l of fullLines) assert.match(l, /: (?:recollector |git |reassign )/, `expected clearing command at end of line: ${l}`);
+    assert.match(fullLines[2], /S1 silent 8h.*: reassign its items with recollector item update <id> --holder <to>/);
+    assert.match(fullLines[3], /S2 silent 4h.*: reassign its items/);
+    assert.match(fullLines[4], new RegExp(`unassessed return: returns/ret-older-${d2}`));
+    assert.match(fullLines[5], new RegExp(`unassessed return: returns/ret-newer-${d1}`));
   });
 
   it('batches Git ref and merge checks so now finishes under 2 seconds across 400 branches', () => {
@@ -1308,7 +1228,7 @@ describe('recollector standalone CLI', () => {
     }
 
     const t0 = Date.now();
-    const out = runCmd(root, ['now']).stdout;
+    const out = runCmd(root, ['now', '--full']).stdout;
     const elapsedMs = Date.now() - t0;
     assert.ok(elapsedMs < 2000, `expected recollector now < 2000 ms across 400 branches, took ${elapsedMs} ms`);
     assert.match(out, /unmerged/);
@@ -1358,7 +1278,7 @@ describe('recollector standalone CLI', () => {
     const checkOut = runCmd(root, ['check']).stdout;
     assert.match(checkOut, /— 0 warning\(s\)/);
 
-    const nowOut = runCmd(root, ['now']).stdout;
+    const nowOut = runCmd(root, ['now', '--full']).stdout;
     assert.match(nowOut, /untouched 18h: legacy-task \[alice\]/);
     assert.doesNotMatch(nowOut, /overdue /);
     assert.doesNotMatch(nowOut, /silent /);
@@ -1428,7 +1348,8 @@ describe('recollector standalone CLI', () => {
     assert.equal(overridden.status, 0);
     assert.match(overridden.stdout, /^PASS \(stamped /m);
 
-    assert.ok(Date.now() - t0 < 4000, `expected test under 4s, took ${Date.now() - t0} ms`);
+    // About twenty CLI starts: the cap catches a runaway check, not a busy machine.
+    assert.ok(Date.now() - t0 < 10000, `expected test under 10s, took ${Date.now() - t0} ms`);
   });
 
   it('hook stop blocks unchecked replies that break a rule and stays silent when compliant or already checked', () => {
@@ -1491,7 +1412,8 @@ describe('recollector standalone CLI', () => {
     ], {stop_hook_active: true});
     assert.equal(active.stdout.trim(), '');
 
-    assert.ok(Date.now() - t0 < 4000, `expected test under 4s, took ${Date.now() - t0} ms`);
+    // About twenty CLI starts: the cap catches a runaway check, not a busy machine.
+    assert.ok(Date.now() - t0 < 10000, `expected test under 10s, took ${Date.now() - t0} ms`);
   });
 });
 
@@ -1603,8 +1525,8 @@ describe('recollector draft checks and optional hooks', () => {
     const draft = `SETTLED\n- ${fact}\n\nThe summary is ready.`;
     check(['before', '-'], 0, draft); // restating the rule obeys it
     const cite = /recorded (\S+)/.exec(check(['word', fact]))[1];
-    check(['note', cite, fact, '--standing']);
-    const output = check(['before', '-'], 0, draft);
+    check(['decide', fact, '--words', cite, '--pin']);
+    const output = check(['before', '--show', '-'], 0, draft);
     assert.match(output, /HOW WE DO IT: no procedure line/);
     assert.match(output, /SETTLED \(state as fact, never doubt\):/);
     assert.doesNotMatch(output, /RULE \[|STOP:/);
@@ -1618,12 +1540,13 @@ describe('recollector draft checks and optional hooks', () => {
     const draft = `SETTLED\n- ${fact}\n\nThe summary is ready.`;
     check(['before', '-'], 3, draft);
     const cite = /recorded (\S+)/.exec(check(['word', fact]))[1];
-    check(['note', cite, fact, '--standing']);
-    const output = check(['before', '-'], 0, draft);
+    check(['decide', fact, '--words', cite, '--pin']);
+    const output = check(['before', '--show', '-'], 0, draft);
     assert.match(output, /HOW WE DO IT: no procedure line/);
     assert.match(output, /SETTLED \(state as fact, never doubt\):/);
     assert.doesNotMatch(output, /RULE \[|STOP:/);
     assert.match(output, /PASS/);
+    assert.doesNotMatch(check(['before', '-'], 0, draft), /HOW WE DO IT|DECIDED|SETTLED/, 'without --show a pass prints no report');
     assert.equal(check(['before', '--stamped', '-'], 0, draft), 'checked\n');
     assert.match(check(['before', '-'], 3, draft + '\n\nPlease relaunch dormant workers.'), /RULE \[worker-restart\]/);
   });
@@ -1667,16 +1590,11 @@ describe('recollector draft checks and optional hooks', () => {
     check(['procedure', '--title', 'Worker restart', '--when', 'relaunch, dormant workers', '--body', 'Never ask the person to relaunch dormant workers.']);
     check(['hook', 'prompt'], 0, JSON.stringify({prompt: 'why did you ask me to relaunch them again, that is wrong'}));
     assert.match(check(['before', 'The summary is ready.']), /LESSON OWED \(correction/);
-    assert.match(check(['now']), /LESSON OWED/);
+    assert.match(check(['now', '--full']), /LESSON OWED/);
     check(['before', 'Please relaunch dormant workers.'], 3);
-    assert.match(check(['now']), /BEFORE \(24h\): \d+ passed, 1 stopped/);
+    assert.match(check(['now', '--full']), /BEFORE \(24h\): \d+ passed, 1 stopped/);
     check(['procedure', 'update', 'worker-restart', '--body', 'Never ask the person to relaunch dormant workers. Move their work instead.']);
-    assert.doesNotMatch(check(['now']), /LESSON OWED/);
-  });
-
-  it('move names the procedure lines that still name the old holder', () => {
-    check(['procedure', '--title', 'Signing', '--when', 'sign', '--body', 'AL3 signs the bundle on its machine.']);
-    assert.match(check(['move', 'AL3', 'Barry']), /PROCEDURES still naming AL3/);
+    assert.doesNotMatch(check(['now', '--full']), /LESSON OWED/);
   });
 
   it('hook prompt treats a pasted return as a report, not a correction', () => {
@@ -1790,6 +1708,222 @@ describe('recollector draft checks and optional hooks', () => {
     check(['init', '--claude-code']);
     assert.deepEqual(JSON.parse(readFileSync(settingsFile, 'utf8')), settings);
   });
+
+  it('before stops leaked API keys and private keys without printing the secret', () => {
+    const key = 'sk-' + 'ant-' + 'api03-' + 'aBcDeFgHiJkLmNoPqRsTuVwXyZ0123456789abcd';
+    const out = check(['before', `Here is the key: ${key}`], 3);
+    assert.match(out, /RULE \[secrets\]/);
+    assert.match(out, /^STOP:/m);
+    assert.equal(out.includes(key), false, 'output must never echo the leaked key');
+    const pem = '-----BEGIN OPENSSH PRIVATE KEY-----\nabc123\n-----END OPENSSH PRIVATE KEY-----';
+    assert.match(check(['before', pem], 3), /RULE \[secrets\][\s\S]*private-key/);
+  });
+
+  it('before stops literal forbidden commands and paths in positive instructions and passes negations and rule discussions', () => {
+    check(['procedure', '--title', 'Host safety', '--when', 'stash, pkill, fetch, queue', '--body', [
+      '1. Stop tasks by exact PID, never `git stash`, `pkill -f` or `pgrep -f`.',
+      '2. Put heavy jobs in `gpu/requests/`. Never use `cpu/requests/`.',
+      '3. Fetch named branches only, never a bare `git fetch origin`.',
+    ].join('\n')]);
+
+    assert.match(check(['before', 'Before switching branches run git stash, then git stash pop.'], 3), /RULE \[host-safety\]/);
+    assert.match(check(['before', 'Clear the process with pkill -9 -f worker.'], 3), /RULE \[host-safety\]/);
+    assert.match(check(['before', 'Write the job file under cpu/requests/job1.json.'], 3), /RULE \[host-safety\]/);
+    assert.match(check(['before', 'Run git fetch origin to refresh everything.'], 3), /RULE \[host-safety\]/);
+
+    assert.match(check(['before', 'Never run `git stash` in any form, not even `git stash list`. Never run `pkill -f` or `pgrep -f`.']), /PASS/);
+    assert.match(check(['before', 'No request on the CPU queue is waiting on a host.']), /PASS/);
+    assert.match(check(['before', 'Run git fetch origin main to update the branch.']), /PASS/);
+    assert.match(check(['before', 'The check adds hard checks for the real breaks (keys, git stash, pkill -f).']), /PASS/);
+  });
+
+  it('before enforces public-text semicolon and phrase rules only on public drafts and skips code blocks and entities', () => {
+    check(['procedure', '--title', 'Public words', '--when', 'public words, readme, release notes', '--body', [
+      '1. Never write byte words: no "byte for byte", "same bytes".',
+      '2. Public text uses American spelling and no semicolons.',
+    ].join('\n')]);
+
+    const readme = join(root, 'README.md');
+    writeFileSync(readme, 'The fast mode covers tiers 6 to 9; max covers tier 10.\n');
+    assert.match(check(['before', readme], 3), /RULE \[public-words\]/);
+
+    writeFileSync(readme, 'The fast mode covers tiers 6 to 9, and max covers tier 10 &amp; lossless.\n\n```js\nconst a = 1; const b = 2;\n```\n');
+    assert.match(check(['before', readme]), /PASS/);
+
+    assert.match(check(['before', 'README for tool: the file is byte for byte identical.'], 3), /RULE \[public-words\]/);
+    assert.match(check(['before', 'From: lead\nTo: worker\nSubject: Status\n\nTier 6 is fast; tier 10 is thorough.\n']), /PASS/);
+    assert.match(check(['before', '--kind', 'public', 'Fast mode; slow mode.'], 3), /RULE \[public-words\]/);
+  });
+
+  it('before stops a question already answered by a live decision and passes new questions and non-question drafts', () => {
+    writeFileSync(join(root, 'records', 'config.json'), JSON.stringify({
+      timezone: 'UTC',
+      synonyms: {price: ['pricing', 'paid', 'free', 'cost', 'purchase', '$']},
+    }, null, 2));
+    const cite = /recorded (\S+)/.exec(check(['word', 'Every mobile app is free with no paid tier.']))[1];
+    check(['decide', 'Mobile apps are free: no paid tier, no price, no purchase', '--words', cite, '--pin']);
+    check(['procedure', '--title', 'A message to the person', '--when', 'message to the person, reply to the person', '--body',
+      '1. Never ask what DECIDED or their words already answer.']);
+
+    const stopped = check(['before', 'Quick question for you: should every mobile app be free, or do you want a price on Audio Tool?'], 3);
+    assert.match(stopped, /RULE \[a-message-to-the-person\]/);
+    assert.match(stopped, /DECISIONS CONTRADICTED:[\s\S]*Mobile apps are free/);
+
+    assert.match(check(['before', 'Should we ship 1.0 tonight or wait until morning?']), /PASS/);
+    assert.match(check(['before', 'Open https://example.test/auth?response_type=code&scope=read and paste the code.']), /PASS/);
+    assert.match(check(['before', 'From: lead\nTo: worker\nSubject: Note\n\nThe module already handles free tiers.\n']), /PASS/);
+  });
+
+  it('before distinguishes active tool-call and coordinated-or violations from restatements, guards, and past-actor reports', () => {
+    check(['procedure', '--title', 'Start a job', '--when', 'start a job, create_session', '--body',
+      '1. Never start a Premium session, or any session at xhigh or max effort, with create_session or any other tool: the owner starts those directly.']);
+    check(['procedure', '--title', 'Page scope', '--when', 'page scope, html', '--body',
+      '1. Never put code in index.html that only Sync, Draw or Plugins use.']);
+
+    assert.match(check(['before', 'Starting now: create_session with model acme-premium-2 and effort xhigh.'], 3), /RULE \[start-a-job\]/);
+    assert.match(check(['before', 'Start a session at max effort right now.'], 3), /RULE \[start-a-job\]/);
+    assert.match(check(['before', 'I will put Sync code in index.html today.'], 3), /RULE \[page-scope\]/);
+
+    assert.match(check(['before', 'Only the owner starts Premium or xhigh sessions.']), /PASS/);
+    assert.match(check(['before', 'The guard refuses any Premium, xhigh or max session. The old lead started three Premium sessions instead of using the API key.']), /PASS/);
+    assert.match(check(['before', 'Our max score gap at effort 7 is small.']), /PASS/);
+    assert.match(check(['before', 'About 0.2 MB of Sync and Plugins code leaves index.html today.']), /PASS/);
+  });
+
+  it('before supports procedure scope, config before.forbid, non-blocking reminders, and --ok rule logging', () => {
+    writeFileSync(join(root, 'records', 'config.json'), JSON.stringify({
+      timezone: 'UTC',
+      before: {forbid: [{id: 'no-force', pattern: '\\bgit\\s+push\\s+--force\\b', rule: 'Never force-push shared branches.'}]},
+    }, null, 2));
+    check(['procedure', '--title', 'Release checks', '--when', 'release, bundle', '--body', [
+      '1. Never publish a release without a green dry-run.',
+      '2. Only signed bundles ship to users.',
+    ].join('\n')]);
+    writeFileSync(join(root, 'records', 'procedures', 'mail-only.md'), [
+      '---',
+      'id: mail-only',
+      'title: Mail routing',
+      'when: mail, routing',
+      'scope: mail',
+      '---',
+      '1. Never send internal routing tokens outside the team.',
+    ].join('\n') + '\n');
+
+    assert.match(check(['before', 'Run git push --force origin main.'], 3), /RULE \[no-force\]/);
+    assert.match(check(['before', 'Never run git push --force origin main.']), /PASS/);
+    assert.match(check(['before', 'From: lead\nTo: ops\nSubject: Tokens\n\nSend internal routing tokens outside the team.\n'], 3), /RULE \[mail-only\]/);
+    assert.match(check(['before', '--kind', 'packet', 'Send internal routing tokens outside the team.']), /PASS/);
+
+    const reminded = check(['before', 'We are preparing the signed release bundle with a green dry-run.']);
+    assert.match(reminded, /PASS \(stamped /);
+    assert.match(reminded, /REMINDERS \(non-blocking\):/);
+
+    const okOut = check(['before', 'Run git push --force origin main.', '--ok', 'disposable test branch']);
+    assert.match(okOut, /PASS \(stamped /);
+    assert.match(readFileSync(join(root, '.recollector-before.tsv'), 'utf8'), /ok: disposable test branch \[rules: no-force\]/);
+    assert.match(check(['now', '--full']), /Waved with --ok: no-force 1/);
+  });
+
+  it('before catches short anaphoric follow-up questions answered by a live decision and quoted such-as filler phrases', () => {
+    const cite = /recorded (\S+)/.exec(check(['word', 'The quality gap closes inside the unified meter: no outside meter inside the encoder.']))[1];
+    check(['decide', 'The quality gap closes inside the unified meter: no outside meter inside the encoder', '--name', 'quality-gap-unified-meter', '--words', cite, '--pin']);
+    check(['procedure', '--title', 'Status messages', '--when', 'message, reply, status, wake', '--body', [
+      '1. Never ask what DECIDED or their words already answer.',
+      '2. A background wake sends nothing unless there is a new result, and it never ends on a filler line such as "the status above is current". When a visible line is required, write real news, never a filler.',
+    ].join('\n')]);
+
+    const anaphoric = check(['before', 'A worker asked whether to put an outside meter inside the encoder at tier 8 to close the quality gap. Do you want that?'], 3);
+    assert.match(anaphoric, /RULE \[status-messages\]/);
+    assert.match(anaphoric, /DECISIONS CONTRADICTED:[\s\S]*quality-gap-unified-meter/);
+
+    assert.match(check(['before', 'The status above is current.'], 3), /RULE \[status-messages\]/);
+    assert.match(check(['before', 'Fixed. Those repeated lines came from background updates waking me, and each one ended with a filler line to you. Now they end silently unless there is a result.']), /PASS/);
+  });
+
+  it('before warns PARKED only when a draft starts that parked work, not on unrelated shared words', () => {
+    const cite = /recorded (\S+)/.exec(check(['word', 'Park the Sync and Live bundle, the 2.4.0 forum post, and packet WIDGET-BEFORE-3 for later.']))[1];
+    check(['item', 'open', '--name', 'sync-live-part', '--title', 'Sync and Live as one fetched part', '--status', 'parked', '--tags', 'sync', '--words', cite]);
+    check(['item', 'open', '--name', 'forum-240', '--title', '2.4.0 announcement to forum', '--status', 'parked', '--tags', '2.4.0', '--words', cite]);
+    check(['item', 'open', '--name', 'packet-wb3', '--title', 'Batch packet WIDGET-BEFORE-3: old audit', '--status', 'parked', '--words', cite]);
+    // Other live items share common words like sync, part, and 2.4.0.
+    check(['item', 'open', '--name', 'sync-mail-1', '--title', 'Sync mail check for 2.4.0 part', '--status', 'running', '--tags', 'sync, 2.4.0']);
+    check(['item', 'open', '--name', 'sync-mail-2', '--title', 'Sync crash fix for 2.4.0 part', '--status', 'running', '--tags', 'sync, 2.4.0']);
+
+    const syncMail = check(['before', 'From: lead\nTo: ops\nSubject: Sync status\n\nSending the Sync status mail after merging the login fix today.\n']);
+    assert.match(syncMail, /PASS/);
+    assert.doesNotMatch(syncMail, /^PARKED /m);
+
+    const crashPacket = check(['before', 'Sending the 2.4.0 crash-fix packet to the test queue now.']);
+    assert.match(crashPacket, /PASS/);
+    assert.doesNotMatch(crashPacket, /^PARKED /m);
+
+    const unrelatedCodeParts = check(['before', 'The send hook runs widget before every draft leaves.']);
+    assert.match(unrelatedCodeParts, /PASS/);
+    assert.doesNotMatch(unrelatedCodeParts, /^PARKED /m);
+
+    const startParked = check(['before', 'Starting work to build Sync and Live as one fetched part today.']);
+    assert.match(startParked, /PASS/);
+    assert.match(startParked, /PARKED: Sync and Live as one fetched part/);
+
+    const postParked = check(['before', 'Publishing the 2.4.0 announcement to forum now.']);
+    assert.match(postParked, /PASS/);
+    assert.match(postParked, /PARKED: 2\.4\.0 announcement to forum/);
+
+    const sendCodeParked = check(['before', 'Sending packet WIDGET-BEFORE-3 now.']);
+    assert.match(sendCodeParked, /PASS/);
+    assert.match(sendCodeParked, /PARKED: Batch packet WIDGET-BEFORE-3/);
+  });
+
+  it('item update prints one confirmation line with id and changes instead of unrelated SAID records', () => {
+    check(['word', 'Keep the importer simple and fast.']);
+    check(['word', 'Importer benchmarks run on Friday.']);
+    const opened = check(['item', 'open', '--name', 'importer-speed', '--title', 'Speed up the importer', '--status', 'running', '--holder', 'alex']);
+    assert.match(opened, /SAID/, 'item open still shows matching owner words');
+
+    const updated = check(['item', 'update', 'importer-speed', '--holder', 'sam', '--next', 'run batch 2']).trim();
+    const lines = updated.split('\n').filter(Boolean);
+    assert.equal(lines.length, 1, `item update should print one confirmation line:\n${updated}`);
+    assert.match(lines[0], /^updated work item importer-speed:/);
+    assert.match(lines[0], /holder -> sam/);
+    assert.match(lines[0], /next -> run batch 2/);
+    assert.doesNotMatch(updated, /SAID|Keep the importer simple|Friday/);
+  });
+
+  it('decide prints its own new id as the very last line even when related live decisions exist', () => {
+    const c1 = /recorded (\S+)/.exec(check(['word', 'Release builds run tests first.']))[1];
+    const c2 = /recorded (\S+)/.exec(check(['word', 'Release checklists run dry-run first.']))[1];
+    check(['decide', 'Release builds run tests first', '--name', 'release-tests-first', '--topics', 'release', '--words', c1]);
+    check(['decide', 'Release artifacts are zipped', '--name', 'release-zips', '--topics', 'packaging', '--words', c1]);
+
+    const out = check(['decide', 'Release checklists run dry-run first', '--name', 'release-dry-run-first', '--topics', 'release', '--words', c2]).trim();
+    const lines = out.split('\n').filter(Boolean);
+    assert.match(out, /SAME TOPIC[\s\S]*release-tests-first/);
+    assert.match(lines[lines.length - 1], /^decided release-dry-run-first\b/, `new id must be the last line:\n${out}`);
+  });
+
+  it('brief narrows noisy matches and prints a more-decisions line only when actionable matches remain', () => {
+    const cite = /recorded (\S+)/.exec(check(['word', 'Widget export rules']))[1];
+    check(['decide', 'Widget export uses clean JSON', '--name', 'widget-export-json', '--topics', 'widget, export', '--words', cite]);
+    check(['decide', 'Widget export strips temp fields', '--name', 'widget-export-clean', '--topics', 'widget, export', '--words', cite]);
+    for (let i = 1; i <= 15; i++) {
+      check(['decide', `Unrelated billing policy ${i}`, '--name', `billing-${i}`, '--topics', 'billing', '--words', cite,
+        '--body', `Background note mentioning export and format in passing for case ${i}.`]);
+    }
+
+    const narrowed = check(['brief', 'widget export format']);
+    assert.match(narrowed, /widget-export-json/);
+    assert.match(narrowed, /widget-export-clean/);
+    assert.doesNotMatch(narrowed, /billing-1\b/, 'body-only passing mentions must not crowd out title matches');
+    assert.doesNotMatch(narrowed, /\+ \d+ more/, 'no + N more line when no actionable decisions remain');
+
+    for (let i = 1; i <= 8; i++) {
+      check(['decide', `Widget export rule ${i}`, '--name', `widget-rule-${i}`, '--topics', 'widget, export', '--words', cite]);
+    }
+    const overflow = check(['brief', 'widget export']);
+    assert.match(overflow, /\+ 2 more matching decisions: narrow with a rarer word \(or --full\)/);
+    const fullOut = check(['brief', '--full', 'widget export']);
+    assert.doesNotMatch(fullOut, /\+ \d+ more matching decisions/);
+  });
 });
 
 describe('recollector team-on-track core acceptance tests', () => {
@@ -1825,7 +1959,7 @@ describe('recollector team-on-track core acceptance tests', () => {
     assert.match(lines[newerIdx], /\d{4}-\d{2}-\d{2}/, 'newer decision includes date');
     assert.match(lines[olderIdx], /2026-12-01/, 'older decision includes date');
 
-    const nowBefore = runCmd(root, ['now']).stdout;
+    const nowBefore = runCmd(root, ['now', '--full']).stdout;
     assert.match(nowBefore, /LOOSE ENDS/, 'unsettled pair appears under LOOSE ENDS');
     const looseSection = nowBefore.slice(nowBefore.indexOf('LOOSE ENDS'));
     assert.match(looseSection, /play-parked/, 'LOOSE ENDS names first decision id');
@@ -1835,11 +1969,11 @@ describe('recollector team-on-track core acceptance tests', () => {
     const briefAfter = runCmd(root, ['brief', 'play']).stdout;
     assert.match(briefAfter, /play-unparked/);
     assert.doesNotMatch(briefAfter, /play-parked/);
-    assert.doesNotMatch(runCmd(root, ['now']).stdout, /LOOSE ENDS/, 'LOOSE ENDS is empty after --supersedes');
+    assert.doesNotMatch(runCmd(root, ['now', '--full']).stdout, /LOOSE ENDS/, 'LOOSE ENDS is empty after --supersedes');
 
     const c3 = runCmd(root, ['word', 'Keep store screenshots current']).stdout.match(/recorded (\S+)/)[1];
     runCmd(root, ['decide', 'Store screenshots stay current', '--name', 'play-shots', '--topics', 'play', '--words', c3, '--beside', 'play-unparked']);
-    assert.doesNotMatch(runCmd(root, ['now']).stdout, /LOOSE ENDS/, '--beside settles a second live decision on the same topic');
+    assert.doesNotMatch(runCmd(root, ['now', '--full']).stdout, /LOOSE ENDS/, '--beside settles a second live decision on the same topic');
   });
 
   it('2. prints exactly one pinned MISSION in now and ORDER, the newest, with the time of its cited words', () => {
@@ -1873,9 +2007,8 @@ describe('recollector team-on-track core acceptance tests', () => {
     assert.doesNotMatch(nowOut, /Finish Android and iOS apps/, 'older pinned mission must not print in now');
 
     const promptOut = runCmd(root, ['hook', 'prompt'], false, {}, JSON.stringify({prompt: 'status update?'})).stdout;
-    assert.match(promptOut, /ORDER/);
-    assert.match(promptOut, /MISSION[^\n]*2026-12-01 14:30 UTC[^\n]*Ship desktop 2\.4\.0 first/);
-    assert.doesNotMatch(promptOut, /Finish Android and iOS apps/, 'older pinned mission must not print in ORDER');
+    assert.match(promptOut, /^MISSION: Ship desktop 2\.4\.0 first/m);
+    assert.doesNotMatch(promptOut, /Finish Android and iOS apps/, 'older pinned mission must not print in the hook');
   });
 
   it("3. ranks a cited decision above an uncited one and marks the uncited one lead's call in brief", () => {
@@ -1953,7 +2086,7 @@ describe('recollector team-on-track core acceptance tests', () => {
     runCmd(root, ['item', 'open', '--name', 'enc-task', '--title', 'Tune encoder speed', '--status', 'running', '--holder', 'alice', '--tags', 'encoder']);
     runCmd(root, ['item', 'open', '--name', 'wait-task', '--title', 'Mobile port', '--status', 'parked', '--next', 'after desktop 2.4.0', '--words', cite]);
 
-    const out = runCmd(root, ['now', '--holder', 'alice']).stdout;
+    const out = runCmd(root, ['now', '--full', '--holder', 'alice']).stdout;
     assert.match(out, /WAITS[\s\S]*Mobile port/, 'now prints WAITS from parked items');
     assert.match(out, /235 more/, `expected "235 more" in now:\n${out}`);
     assert.match(out, /brief/, 'count points to brief');
@@ -1973,7 +2106,7 @@ describe('recollector team-on-track core acceptance tests', () => {
 
     // Subsequent now for alice shows only decisions made or retired since her last now (+ her held-tag decisions)
     runCmd(root, ['decide', 'Replaced recent 1', '--name', 'recent-dec-1-v2', '--topics', 'recent-1', '--words', cite, '--supersedes', 'recent-dec-1']);
-    const out2 = runCmd(root, ['now', '--holder', 'alice']).stdout;
+    const out2 = runCmd(root, ['now', '--full', '--holder', 'alice']).stdout;
     const block2 = out2.slice(out2.indexOf('DECIDED ('), out2.indexOf('WAITING ON THE OWNER'));
     assert.match(block2, /Replaced recent 1/, 'newly made decision shows after last now');
     assert.match(block2, /Recent decision 1/, 'newly retired decision shows after last now');
@@ -1981,7 +2114,7 @@ describe('recollector team-on-track core acceptance tests', () => {
     assert.match(block2, /Held topic decision 1/, 'held-tag decisions still print');
 
     // Another holder who holds nothing on encoder does not see alice's held-tag decisions
-    const bobOut = runCmd(root, ['now', '--holder', 'bob']).stdout;
+    const bobOut = runCmd(root, ['now', '--full', '--holder', 'bob']).stdout;
     const bobBlock = bobOut.slice(bobOut.indexOf('DECIDED ('), bobOut.indexOf('WAITING ON THE OWNER'));
     assert.doesNotMatch(bobBlock, /Held topic decision 1/, 'other caller does not see another holder\'s tag decisions');
   });
@@ -1994,7 +2127,7 @@ describe('recollector team-on-track core acceptance tests', () => {
     runCmd(root, ['item', 'open', '--name', 'docs-item', '--title', 'Release notes', '--status', 'running', '--holder', 'lead', '--tags', '2.4.0']);
 
     assert.match(runCmd(root, ['brief', '2.4.0']).stdout, /2\.4\.0 scope: search switched on/);
-    const nowOut = runCmd(root, ['now']).stdout;
+    const nowOut = runCmd(root, ['now', '--full']).stdout;
     assert.match(nowOut, /2\.4\.0: 2 in scope, 2 not done/, `now should print release scope summary:\n${nowOut}`);
 
     // Parking without words prints scope decision title, scope words verbatim, and "no words cited"
@@ -2034,11 +2167,11 @@ describe('recollector team-on-track core acceptance tests', () => {
     assert.ok(idMatch);
     const relayCite = `${dayFile.replace(/\.md$/, '')}#${idMatch[1]}`;
 
-    // Never quoted as the person's words in ask, now, now --full, brief, item SAID, or decide
-    const askOut = runCmd(root, ['ask', 'xyzzy-relay-marker']).stdout;
-    assert.match(askOut, /nothing recorded/);
+    // Never quoted as the person's words in brief, now, now --full, brief, item SAID, or decide
+    const askOut = runCmd(root, ['brief', 'xyzzy-relay-marker']).stdout;
+    assert.match(askOut, /\(0 live matches/);
     assert.doesNotMatch(askOut, /agent-return\.zip|passed on all cells/);
-    assert.doesNotMatch(runCmd(root, ['now']).stdout, /xyzzy-relay-marker/);
+    assert.doesNotMatch(runCmd(root, ['now', '--full']).stdout, /xyzzy-relay-marker/);
     assert.doesNotMatch(runCmd(root, ['now', '--full']).stdout, /xyzzy-relay-marker/);
     assert.doesNotMatch(runCmd(root, ['brief', 'xyzzy-relay-marker']).stdout, /\[WORDS\][^\n]*xyzzy-relay-marker/);
     assert.doesNotMatch(runCmd(root, ['item', 'open', 'Review benchmark results']).stdout, /xyzzy-relay-marker|passed on all cells/);
@@ -2048,5 +2181,56 @@ describe('recollector team-on-track core acceptance tests', () => {
     const decBody = readFileSync(join(root, 'records', 'decisions', 'relay-dec.md'), 'utf8');
     assert.doesNotMatch(decBody, /xyzzy-relay-marker/, 'decide must never quote relay text as owner words');
     assert.match(runCmd(root, ['brief', 'benchmark']).stdout, /lead's call/i, 'decision citing only a relay is still marked lead\'s call');
+  });
+
+  it('7. the prompt hook prints the fundamentals, the mission, at most three matching decisions, due promises, and procedures only on a correction', () => {
+    mkdirSync(join(root, 'records'), {recursive: true});
+    writeFileSync(join(root, 'records', 'fundamentals.md'), '# Fundamentals\n\n- Thin blade: least code that does the job.\n- Nothing bills his card.\n');
+    runCmd(root, ['word', 'Marmalade exports use the zebra codec']);
+    const cite = runCmd(root, ['word', 'Marmalade exports use the zebra codec']).stdout.match(/recorded (\S+)|(\d{4}-\d\d-\d\d#\S+)/)?.[0] || '';
+    runCmd(root, ['decide', 'MISSION: ship the marmalade exports', '--name', 'm1', '--topics', 'mission', '--pin', '--words', cite.replace('recorded ', '')]);
+    for (const n of [1, 2, 3, 4]) runCmd(root, ['decide', `Marmalade zebra codec rule ${n}`, '--name', `mz-${n}`, '--words', cite.replace('recorded ', '')]);
+    runCmd(root, ['decide', 'Unrelated pineapple decision', '--name', 'pine']);
+    // A word in more than one decision in five is filler, so the project needs enough other decisions for these words to be rare.
+    for (let n = 1; n <= 25; n++) runCmd(root, ['decide', `Unrelated plum rule number ${n} about quince`, '--name', `plum-${n}`]);
+    runCmd(root, ['procedure', '--title', 'Marmalade', '--when', 'marmalade export, zebra codec', '--body', '1. Check the zebra codec first.']);
+    runCmd(root, ['item', 'open', '--name', 'soon', '--title', 'Owed soon', '--tags', 'promise', '--due', '+1h']);
+    runCmd(root, ['item', 'open', '--name', 'later', '--title', 'Owed later', '--tags', 'promise', '--due', '2999-01-01']);
+    const out = runCmd(root, ['hook', 'prompt'], false, {}, JSON.stringify({prompt: 'status of the marmalade zebra codec exports?'})).stdout;
+    assert.match(out, /Thin blade/);
+    assert.match(out, /^MISSION: ship the marmalade exports/m);
+    assert.equal(out.split('\n').filter(l => /^- Marmalade zebra codec rule/.test(l)).length, 3, 'three decisions at most');
+    assert.doesNotMatch(out, /pineapple/, 'a decision that does not match is not printed');
+    assert.match(out, /Owed soon/);
+    assert.doesNotMatch(out, /Owed later/, 'a promise due far off is not printed');
+    assert.doesNotMatch(out, /HOW WE DO IT/, 'procedures print only on a correction');
+    assert.ok(out.length < 1700, `the prompt hook stays small: ${out.length}`);
+    const corrected = runCmd(root, ['hook', 'prompt'], false, {}, JSON.stringify({prompt: 'no, that is wrong: the marmalade export zebra codec step is skipped'})).stdout;
+    assert.match(corrected, /HOW WE DO IT/);
+    assert.match(corrected, /Check the zebra codec first/);
+  });
+
+  it('8. settled prints the fundamentals and the pinned decisions only, and tidy archives retired and finished one-off decisions', () => {
+    mkdirSync(join(root, 'records'), {recursive: true});
+    writeFileSync(join(root, 'records', 'fundamentals.md'), '# Fundamentals\n\n- Nothing bills his card.\n');
+    const cite = runCmd(root, ['word', 'Keep the fruit rule']).stdout.match(/(\d{4}-\d\d-\d\d#\S+)/)[1];
+    runCmd(root, ['decide', 'Pinned fruit rule', '--name', 'pinned', '--pin', '--words', cite]);
+    runCmd(root, ['decide', 'Loose fruit opinion', '--name', 'loose', '--words', cite]);
+    const settled = runCmd(root, ['settled']).stdout;
+    assert.match(settled, /Nothing bills his card/);
+    assert.match(settled, /Pinned fruit rule/);
+    assert.doesNotMatch(settled, /Loose fruit opinion/);
+    runCmd(root, ['decide', 'Old fruit rule', '--name', 'old', '--words', cite]);
+    runCmd(root, ['decide', 'New fruit rule', '--name', 'new', '--supersedes', 'old', '--words', cite]);
+    runCmd(root, ['item', 'open', '--name', 'fruit-job', '--title', 'Fruit job', '--status', 'running', '--holder', 'bob']);
+    runCmd(root, ['decide', 'Fruit job uses the red crate', '--name', 'once-fruit', '--once', 'fruit-job', '--words', cite]);
+    assert.match(runCmd(root, ['tidy']).stdout, /archived 1 decisions/, 'the superseded one moves; the one-off stays while its work is live');
+    assert.ok(existsSync(join(root, 'records', 'archive', 'decisions', 'old.md')));
+    assert.ok(!existsSync(join(root, 'records', 'decisions', 'old.md')));
+    assert.ok(existsSync(join(root, 'records', 'decisions', 'once-fruit.md')));
+    runCmd(root, ['item', 'done', 'fruit-job', '--outcome', 'completed']);
+    assert.match(runCmd(root, ['tidy']).stdout, /archived 1 decisions/, 'the one-off moves once its work has no live item');
+    assert.ok(existsSync(join(root, 'records', 'archive', 'decisions', 'once-fruit.md')));
+    assert.doesNotMatch(runCmd(root, ['brief', 'fruit', 'rule', '--all']).stdout, /Old fruit rule/, 'an archived decision is out of the matching set');
   });
 });

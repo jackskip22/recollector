@@ -15,10 +15,10 @@ call the same commands.
 4. Record a promise in the turn it is made with `recollector item open <title> --tags promise --due <when>`. Give it a
    holder and a clear delivery condition. Keep it open until the person has the verified result. Every reply reports
    where each open promise stands.
-5. Use `recollector ask <question>` before asking the person or passing on a worker's doubt. A settled decision is a
+5. Use `recollector brief <question>` before asking the person or passing on a worker's doubt. A settled decision is a
    fact about what the person chose. Never relay a worker's doubt about it, and never ask a question already answered.
 6. Move a silent worker's unfinished work to one that is running, using its exact saved tip and latest return. Use
-   `recollector move <from> <to>` to transfer its open items. Never ask the person to resume, relaunch or manage agents.
+   `recollector item update <id> --holder <to>` to transfer each open item. Never ask the person to resume, relaunch or manage agents.
 7. Record the person's available communication channel and tools as a settled decision. Prove every step you ask of
    them can be completed through that channel.
 8. Deliver checked, finished work. A successful build alone does not establish readiness. Open the actual deliverable,
