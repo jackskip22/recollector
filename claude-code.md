@@ -16,6 +16,8 @@ checkout in every command, quoting a path with spaces, for example `npx recollec
 | --- | --- | --- |
 | SessionStart | `recollector hook start` | prints `now` and any procedure whose `when` contains `session start` |
 | UserPromptSubmit | `recollector hook prompt` | records the person's prompt, prints matching decisions and promised work, and suggests `decide` or `note` |
+| PreToolUse, on Bash and MCP tools | `recollector hook pre` | prints the steps of each procedure whose `on:` names the command, just before it runs, once in 10 minutes per procedure. It never refuses |
+| PostToolUse, on Bash (async) | `recollector hook tool` | logs a lane's events (pushes, banks, mail, packet builds) to its board's ACTIVITY |
 | PreToolUse, on the tools that send | `recollector hook send` | lets stamped text through and runs the same report as `before` on unchecked file, message and prompt text |
 | Stop | `recollector hook stop` | stays silent after `before` in the current turn or for a stamped reply. Otherwise it flags an unchecked reply only when it breaks a rule |
 

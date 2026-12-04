@@ -79,7 +79,9 @@ note <cite> "<what those words mean>"
 item open|idea <title> [--holder X] [--words CITES] [--tags promise]
 item update|done|decline <id> [--next TEXT] [--due 17:30|+2h|DATE] [--note TEXT] [--priority P0|P1|P2] [--untag TAG]
 tidy                                remove closed records, move idle ones to the backlog, archive retired decisions
-procedure --title TEXT --body TEXT [--when WORDS]
+procedure --title TEXT --body TEXT [--when WORDS] [--on COMMANDS]
+board [lane] [--compact|--all]      one lane's goal words, what is in flight, waiting, next and landed
+lane <id> [--name TEXT] [--match RE] [--goal CITE --excerpt TEXT] [--mine]
 settled [--check FILE|-]            fundamentals and pinned decisions, for packets to other agents
 render | check
 ```
@@ -149,8 +151,11 @@ docs/procedures.md             generated procedure view, never edit
 
 Every record is front matter (`key: value` lines between `---`) and Markdown, and agents may edit them by hand. Work items
 take `title`, `status`, `priority`, `holder`, `where`, `next`, `due`, `done_when`, `words`, and a dated `## Log`. Decisions
-take `title`, `status`, `pin`, `topics`, `words`, and `supersedes`. Procedures take `title`, `when`, `scope`, `words`, and
-`tags`. A report's citing record lists its findings under `## Findings` as `- [ ]` lines, ticked with `built <where>`, an item
+take `title`, `status`, `pin`, `topics`, `words`, and `supersedes`. Procedures take `title`, `when`, `on`, `scope`, `words`,
+and `tags`. `on` names the commands a procedure governs, as comma-separated plain substrings or `/regex/` entries matched
+against a tool call or a draft: the PreToolUse hook prints the procedure's steps just before such a command runs, and
+`before` prints them for a draft that names one. Nothing refuses: a rule the project already learned is in front of the
+agent at the moment it acts. A report's citing record lists its findings under `## Findings` as `- [ ]` lines, ticked with `built <where>`, an item
 ID, or `declined: <reason>`.
 
 `init` also adds a short Records section to `AGENTS.md` (and a `CLAUDE.md` that imports it) so agents find the loop on their

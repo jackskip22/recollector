@@ -1,5 +1,18 @@
 # Changelog
 
+## 1.1.0 (2026-12-04)
+
+- Procedures fire at the moment of action. A procedure's `on:` front matter (`procedure --on "cmd, /regex/"`) names the
+  commands it governs. `hook pre`, a PreToolUse hook on Bash and MCP tools, prints its steps just before such a command
+  runs, and `before` prints them for a draft that names one. Nothing refuses. Built after a rule the records already held
+  (broad context on every Anthropic API call) was not in front of the agent when it sent three packets.
+- Lane boards: `lane <id>` defines a lane (name, matching words, the person's goal words quoted verbatim), `board [lane]`
+  shows its goal words, newest words, what is in flight, waiting, next and landed, and what the tool hook logged. Work
+  items take `lane` and `order`. `item done` on a lane item appends to `records/lanes/landed.tsv`.
+- `hook start` with a lane prints the fundamentals, the mission and the compact board within the harness's output budget.
+  `hook prompt` shows the board when the person asks how the work goes, and one line otherwise. `hook tool` logs a lane's
+  events, deduplicated within the hour.
+
 ## 1.0.0 (2026-12-03)
 
 - First stable release out of alpha.

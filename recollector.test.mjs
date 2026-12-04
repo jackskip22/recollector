@@ -6,7 +6,7 @@ import {tmpdir} from 'node:os';
 import {dirname, join, resolve} from 'node:path';
 import {fileURLToPath} from 'node:url';
 import {promisify} from 'node:util';
-import {parseFrontMatter, parseTimestamp} from './recollector.mjs';
+import {parseFrontMatter, parseTimestamp, wordsBehind} from './recollector.mjs';
 
 const RECOLLECTOR = resolve(dirname(fileURLToPath(import.meta.url)), 'recollector.mjs');
 const STARTER_NAMES = ['check-the-jobs.md', 'file-a-return.md', 'send-a-packet.md', 'start-of-a-session.md'];
@@ -50,6 +50,47 @@ describe('recollector standalone CLI', () => {
     assert.match(hit, /--model neon-high/);
     const miss = runCmd(root, ['word', 'the colors look great']).stdout;
     assert.doesNotMatch(miss, /KNOWN/);
+  });
+
+  it('a procedure prints its steps before a command it names runs, and before checks a draft that names one', () => {
+    runCmd(root, ['init']);
+    runCmd(root, ['procedure', '--title', 'Calls on the API key', '--on', 'fable.mjs, /api\\.anthropic\\.com/', '--body', '1. Give whole files and the import closure.']);
+    const pre = runCmd(root, ['hook', 'pre'], false, {}, JSON.stringify({tool_name: 'Bash', tool_input: {command: 'node tools/fable.mjs p.md --dry-run'}})).stdout;
+    const ctx = JSON.parse(pre).hookSpecificOutput;
+    assert.equal(ctx.hookEventName, 'PreToolUse');
+    assert.equal(ctx.permissionDecision, undefined);
+    assert.match(ctx.additionalContext, /PROCEDURE calls-on-the-api-key[^\n]*\n1\. Give whole files/);
+    assert.equal(runCmd(root, ['hook', 'pre'], false, {}, JSON.stringify({tool_name: 'Bash', tool_input: {command: 'node tools/fable.mjs p.md'}})).stdout.trim(), '');
+    assert.equal(runCmd(root, ['hook', 'pre'], false, {}, JSON.stringify({tool_name: 'Bash', tool_input: {command: 'ls'}})).stdout.trim(), '');
+    const before = runCmd(root, ['before', '--kind', 'packet', 'Packet: POST to https://api.anthropic.com/v1/messages with three files.']).stdout;
+    assert.match(before, /PROCEDURE calls-on-the-api-key[\s\S]*PASS/);
+  });
+  it('a lane board shows his goal words verbatim, its items, what landed and what the tool hook logged', () => {
+    runCmd(root, ['init']);
+    const said = runCmd(root, ['word', 'ship the encoder with efforts seven to nine at full quality, nothing pushed out']).stdout;
+    const cite = /recorded (\S+)/.exec(said)[1];
+    runCmd(root, ['lane', 'enc', '--name', 'The encoder', '--match', 'encoder|effort', '--mine']);
+    runCmd(root, ['lane', 'enc', '--goal', cite, '--excerpt', 'efforts seven to nine at full quality']);
+    runCmd(root, ['lane', 'enc', '--goal', cite, '--excerpt', 'words he never said'], true);
+    runCmd(root, ['item', 'open', '--title', 'Gate the effort 8 fold', '--lane', 'enc', '--holder', 'IG2', '--next', 'bank it']);
+    runCmd(root, ['item', 'open', '--title', 'Audit against the reference', '--lane', 'enc', '--status', 'queued', '--order', '1']);
+    runCmd(root, ['item', 'open', '--title', 'Another lane entirely']);
+    runCmd(root, ['hook', 'tool'], false, {}, JSON.stringify({tool_input: {command: './mail-send.sh "wave 2 tip" mail/ig5/x.md=/dev/null'}}));
+    let board = runCmd(root, ['board']).stdout;
+    assert.match(board, /HIS GOAL WORDS/);
+    assert.match(board, /"\.\.\.efforts seven to nine at full quality\.\.\."/);
+    assert.match(board, /IN FLIGHT \(1\):\n- Gate the effort 8 fold \| IG2 \| next: bank it/);
+    assert.match(board, /NEXT, in order \(1\):\n- Audit against the reference/);
+    assert.match(board, /ACTIVITY[^\n]*\n- [^\n]*mail to ig5: wave 2 tip/);
+    assert.doesNotMatch(board, /Another lane entirely/);
+    runCmd(root, ['item', 'done', 'gate-the-effort-8-fold', '--outcome', 'landed and banked']);
+    board = runCmd(root, ['board', 'enc']).stdout;
+    assert.match(board, /LANDED \(48h, 1\):\n- [^\n]*Gate the effort 8 fold: landed and banked/);
+    const start = runCmd(root, ['hook', 'start'], false, {}, JSON.stringify({source: 'compact'})).stdout;
+    assert.match(start, /BOARD: The encoder/);
+    assert.doesNotMatch(start, /START PROCEDURE/);
+    const prompt = runCmd(root, ['hook', 'prompt'], false, {}, JSON.stringify({prompt: 'how is the encoder going?'})).stdout;
+    assert.match(prompt, /BOARD: The encoder/);
   });
 
   it('item answers with the person words on that item', () => {
@@ -2232,5 +2273,32 @@ describe('recollector team-on-track core acceptance tests', () => {
     assert.match(runCmd(root, ['tidy']).stdout, /archived 1 decisions/, 'the one-off moves once its work has no live item');
     assert.ok(existsSync(join(root, 'records', 'archive', 'decisions', 'once-fruit.md')));
     assert.doesNotMatch(runCmd(root, ['brief', 'fruit', 'rule', '--all']).stdout, /Old fruit rule/, 'an archived decision is out of the matching set');
+  });
+});
+
+describe('a page behind newer words', () => {
+  const word = (cite, time, tags, quote, extra = {}) => ({cite, time, date: cite.slice(0, 10), tags, quote, source: '', ...extra});
+  const book = list => ({byCite: new Map(list.map(w => [w.cite, w])), allEntries: list});
+  it('names newer words on the same topic that the page does not quote, and retired quotes', () => {
+    const filler = Array.from({length: 200}, (_, i) => word(`2026-01-01#w-f${i}`, '2026-01-01 00:00', ['app', 'windows'], 'x'));
+    const old = word('2026-11-28#w-1', '2026-11-28 20:50', ['app', 'watercolor', 'free', 'brushes', 'windows'], '5 colours and 2 or 3 brushes');
+    const newer = word('2026-11-28#w-2', '2026-11-28 21:38', ['app', 'watercolor', 'free', 'brushes', 'order'], 'all free offerings these 5 colours with these 5 brushes');
+    const unrelated = word('2026-11-29#w-3', '2026-11-29 10:00', ['app', 'windows', 'store'], 'store listing');
+    const retired = word('2026-11-20#w-4', '2026-11-20 10:00', ['logo'], 'old logo', {supersededBy: '2026-12-01#w-5'});
+    const words = book([...filler, old, newer, unrelated, retired]);
+    const b = wordsBehind('Free: "5 colours and 2 or 3 brushes" (2026-11-28#w-1). Logo (2026-11-20#w-4).', words);
+    assert.deepEqual(b.newer.map(x => x.word.cite), ['2026-11-28#w-2']);
+    assert.deepEqual(b.retired, [{cite: '2026-11-20#w-4', by: '2026-12-01#w-5'}]);
+    assert.equal(wordsBehind('quotes both 2026-11-28#w-1 and 2026-11-28#w-2', words).newer.length, 0);
+  });
+  it('never searches from the words a page lists as read and left out', () => {
+    const filler = Array.from({length: 200}, (_, i) => word(`2026-01-01#w-f${i}`, '2026-01-01 00:00', ['app', 'windows'], 'x'));
+    const quoted = word('2026-11-02#w-1', '2026-11-02 10:00', ['rapier', 'editor', 'markdown'], 'a small, fast Markdown editor');
+    const offTopic = word('2026-11-28#w-7', '2026-11-28 16:13', ['quest', 'watercolor', 'objects', 'room'], 'fluid lands on real objects');
+    const laterOffTopic = word('2026-11-28#w-8', '2026-11-28 16:20', ['quest', 'watercolor', 'objects', 'room', 'canvas'], 'move your canvas around the room');
+    const words = book([...filler, quoted, offTopic, laterOffTopic]);
+    const page = '1. What it is: "a small, fast Markdown editor" (2026-11-02#w-1).\n2. Read for this page and left out: 2026-11-28#w-7.';
+    assert.equal(wordsBehind(page, words).newer.length, 0);
+    assert.equal(wordsBehind('Quest: (2026-11-28#w-7).', words).newer[0].word.cite, '2026-11-28#w-8');
   });
 });
