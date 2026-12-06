@@ -1,5 +1,27 @@
 # Changelog
 
+## 1.2.0 (2026-12-06)
+
+- Recollector's seven rules print first in every project, each carried by something the tool runs.
+- `decide --into <playbook>:<step>` writes a rule into the playbook step it governs, and a rule whose words change is rewritten there.
+- A cite that names no recorded words is refused.
+- `item done --proof` checks the evidence: a commit on its branch, a passing log or a sent mail.
+- `shipped` records what shipped with its commit and home branch, and every board shows NOT SAVED until that commit is home.
+- `health` prints one line per measure with its limit and the command that clears it, including hooks that have not run and a missing billing guard (`guard` in `records/config.json`).
+- The owner's words go to the lane of the lead they were sent to, and a board lists only its own lane's words.
+- A command run three times prints a note to make it a tool, the same in every project.
+- `mail send` writes its own header, and `--ask` puts the ask on the receiver's board.
+- `tidy` moves ideas to the backlog as one line with their cites.
+- `before` stops only on what it can check exactly: a secret, a forbidden literal (a backticked command, path or quoted phrase a rule says never), a public-text rule, and a question to the person that names none of their four things (what a release contains, what comes first or waits, what they made or chose and what people see, what bills them). A project can name its own words for the four in `before.theirs` in `records/config.json`.
+- A prose rule the draft may break, and a live decision that may already answer a question, print first among the reminders as `MAY BREAK` and never stop the draft.
+- `decide --spec <product>` makes a rule part of what a product is, and a lead's ruling with no words of the person names its test with `--test`. `spec <product>` prints the product generated from those rules, the rulings with their tests and the person's words tagged with it, newest first and at most 4 KB (`--full` for all). `spec` alone lists the products.
+- A product page's `names:` line lists what the person calls the product. `spec` then gathers every word of theirs that says one of those names, from the sentence that names it, with nobody tagging it. An upload's message is left out.
+- A product page with `spec: <product>` in its head is a pointer: `brief`, `now` and the hooks print the generated spec in its place, never a hand-kept body that goes stale.
+- A record a merge left conflict markers in is named first by `check` with its file and line, and `render` leaves only that record out of the views instead of refusing them all.
+- `check` says when `.gitattributes` lacks the union merge lines for the views and the words, and `init` adds them to a project made before them. After a merge, `render` rebuilds the views whole.
+- `now` folds the owner's uncited words over a day old into one line with the command that lists them, so the fresh loose ends stay on top.
+- The README's quick start shows `init --claude-code`, and it explains lanes, the billing guard and merges of the generated views.
+
 ## 1.1.0 (2026-12-04)
 
 - Procedures fire at the moment of action. A procedure's `on:` front matter (`procedure --on "cmd, /regex/"`) names the

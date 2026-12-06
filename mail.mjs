@@ -10,7 +10,8 @@
 //     line raises an ALERT (exit code 2 on mail check; optional workflow writes mail/<name>/ALERT.md)
 //
 // Commands:
-//   recollector mail send <to> [file|-] [subject] [--body "..."] [--from <sender>]
+//   recollector mail send <to> [file|-] [subject] [--body "..."] [--from <sender>] [--ask]
+//     The tool writes the header (from, to, sent by the clock, subject). --ask also opens an item on the receiver's board.
 //   recollector mail list <name> [--since <stamp>] [--all]
 //   recollector mail read <path>
 //   recollector mail done <path>
@@ -18,7 +19,7 @@
 //   recollector mail check [--limit N] [--write-alerts]
 //   recollector mail restore <commit> [--who <name>]
 
-import {execFileSync} from 'node:child_process';
+import {execFileSync, spawnSync} from 'node:child_process';
 import {existsSync, mkdtempSync, readFileSync, rmSync} from 'node:fs';
 import {tmpdir} from 'node:os';
 import {join} from 'node:path';
@@ -323,7 +324,7 @@ export function formatMailAlerts(alerts) {
 function parseMailArgs(argv) {
   const flags = {};
   const pos = [];
-  const boolFlags = new Set(['all', 'done', 'write-alerts', 'help']);
+  const boolFlags = new Set(['all', 'done', 'write-alerts', 'help', 'ask']);
   for (let i = 0; i < argv.length; i++) {
     const a = argv[i];
     if (a === '--') { pos.push(...argv.slice(i + 1)); break; }
@@ -340,6 +341,31 @@ function parseMailArgs(argv) {
     }
   }
   return {flags, pos};
+}
+
+// The records' own settings: the time zone a mail's header is written in, and which lane reads which inbox.
+function recordsConfig(root) {
+  try { return JSON.parse(readFileSync(join(root, 'records', 'config.json'), 'utf8')); } catch { return {}; }
+}
+// A mail's time is the clock's, never typed: the tool writes it in the records' time zone.
+function headerTime(cfg, date) {
+  if (!cfg.timezone) return date.toISOString().replace(/\.\d+Z$/, 'Z');
+  const parts = new Intl.DateTimeFormat('en-CA', {timeZone: cfg.timezone, year: 'numeric', month: '2-digit', day: '2-digit',
+    hour: '2-digit', minute: '2-digit', hourCycle: 'h23'}).formatToParts(date);
+  const get = type => parts.find(part => part.type === type)?.value;
+  return `${get('year')}-${get('month')}-${get('day')} ${get('hour')}:${get('minute')} ${cfg.tzLabel || cfg.timezone}`;
+}
+// An ask reaches the receiver's board: the lane whose `inbox` is the receiver, held by that lane's holder.
+function openAsk(root, cfg, to, from, subject, destPath) {
+  const lane = Object.entries(cfg.lanes || {}).find(([, value]) => value && value.inbox === to);
+  const args = ['--root', root, 'item', 'open', `Ask from ${from}: ${subject}`, '--holder', lane ? String(lane[1].holder || to) : to];
+  if (lane) args.push('--lane', lane[0]);
+  const run = cmd => spawnSync(process.execPath, [process.argv[1], ...cmd], {encoding: 'utf8'});
+  const opened = run(args);
+  const id = /opened (?:work )?item ([a-z0-9-]+)/.exec(opened.stdout || '')?.[1];
+  if (opened.status !== 0 || !id) { console.error(`the ask was sent but no item opened: ${(opened.stderr || opened.stdout || '').trim()}`); return; }
+  run(['--root', root, 'item', 'update', id, '--next', `answer ${from}'s ask (${destPath}). Only ${from} closes it`]);
+  console.log(`ask opened ${id}${lane ? ` on lane ${lane[0]}` : ''}`);
 }
 
 function cmdSend(root, mailCfg, flags, pos) {
@@ -374,6 +400,14 @@ function cmdSend(root, mailCfg, flags, pos) {
     catch (err) { fail(`cannot read message file "${fileArg}": ${err.message}`); }
   }
 
+  // The header is the tool's: who, to whom, when by the clock, about what, and whether it asks (an agent's typed time is
+  // often wrong). The body follows as written.
+  const cfg = recordsConfig(root);
+  const ask = flags.ask === true;
+  const header = ['---', `from: ${from}`, `to: ${to}`, `sent: ${headerTime(cfg, new Date())}`, `subject: ${subject.replace(/\n/g, ' ')}`]
+    .concat(ask ? [`ask: open, only ${from} closes it`] : []).concat(['---', '', '']).join('\n');
+  content = Buffer.concat([Buffer.from(header, 'utf8'), content]);
+
   const stamp = utcStamp();
   const {folder, remote, branch} = mailSettings(mailCfg);
 
@@ -393,6 +427,7 @@ function cmdSend(root, mailCfg, flags, pos) {
     from,
   );
   console.log(`sent ${destPath} (${commitSha.slice(0, 10)} on ${branch})`);
+  if (ask) openAsk(root, cfg, to, from, subject, destPath);
 }
 
 function cmdList(root, mailCfg, flags, pos) {

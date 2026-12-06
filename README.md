@@ -1,180 +1,177 @@
 # Recollector
 
-Shared memory for AI agents, in plain Markdown in Git. One command tells any agent, on any model, what to do next.
+A work system for a software team whose developers are AI agents. It keeps the team's memory in plain Markdown in Git,
+and it speaks at the moments an agent is about to act.
 
-The person they work for never reads the records. The agents keep them.
+You are the owner. You say what you want in your own words, and your agents do the work. You never read the records.
+The agents keep them, and the tools keep the agents honest.
 
 ```sh
-npx recollector init     # once per project, Node 22 or later
-npx recollector now      # at every start and after every context reset
+npx recollector init --claude-code   # once per project (Node 22 or later), with the hooks for Claude Code
+npx recollector now                  # every agent, at every start and after every context reset
 ```
+
+The hooks record your words as you type them, which rule 1 rests on. In another harness, run plain `init` and the
+agent records your words itself with `word`.
+
+## The seven rules
+
+Recollector holds every project it runs to the same seven rules. `now` prints them first, and each one is carried by
+something the tool runs, so no agent has to remember it.
+
+| Rule | What runs it |
+| --- | --- |
+| 1. Only the owner's recorded words approve anything. Newest words win. Cite them, never put words in their mouth. | The prompt hook records your words as they arrive, and `decide` refuses a cite that names no recorded words |
+| 2. Times, hashes, cites and done come from tools, never typed. | Every record and mail header is stamped by the tool, and cites resolve against the recorded words |
+| 3. One tool per job. Work done three times becomes its tool that turn, named on its playbook. A lesson becomes a line of the tool. | The tool hook notices a command run three times and says to make it a tool, and `health` counts scripts no playbook names |
+| 4. A rule lives in one playbook and prints when its job runs. | `decide --into` puts the rule there, and the tool hook prints the playbook when its command runs |
+| 5. Done is evidence: a commit on its home branch, a green run, a file the person has. What ships is built from its home branch. | `item done --proof` checks the evidence, and `shipped` keeps NOT SAVED on every board until the commit is home |
+| 6. Never idle. A stopped job moves at once. A wait is a watcher. | `health` shows stale items and silent holders |
+| 7. What bills the owner and what people see change only on their words. | `before` stops a question to you that names none of your four things (listed under [What stops an agent](#what-stops-an-agent)), and `health` says when the project's billing guard hook is missing |
+
+An agent forgets everything between sessions, follows what is in front of it now, and writes a made-up time or quote
+with the same confidence as a true one. The rules answer those habits. A project adds its own fundamentals, which print after them.
+
+## The records
+
+| Record | What it holds | Who writes it |
+| --- | --- | --- |
+| Words | Your exact words, timestamped. The only authority. | The prompt hook, or `word` |
+| Decisions | What your words decide, each citing them. Pinned ones are the charter: the mission and the settled facts. | `decide` |
+| Playbooks | One per job or per place where agents work, twelve judgment steps at most, and the one tool for the job | `procedure`, `decide --into` |
+| Work | One item per deliverable: holder, next step, due time, evidence | `item` |
+| Shipped | What shipped, with its commit and home branch | `shipped`, called by the tool that ships |
+
+A rule lives in exactly one playbook, as a `never` or `only` line citing your words. A product's spec is built from your
+words about it and the rules decided into it, each lead's ruling naming the test that proves it.
 
 ## The turn
 
-The tool speaks at the four moments an agent could act without looking.
+1. **An agent starts.** `now` prints the rules, the mission, what waits, what you are owed, anything NOT SAVED and the
+   loose ends it must clear, in about 6 KB. A lead on a lane reads its own `board <lane>`.
+2. **You speak.** The hook records your words verbatim. When they decide something, the agent runs
+   `decide "<rule>" --words <cite> --into <playbook>:<step>` that turn.
+3. **Work changes.** `item open`, `item update --next`, `item done --proof commit:<sha>@<branch>`. The tool stamps the times.
+4. **A task starts.** `brief <task>` prints its playbook, its tool and your words on it. The tool hook prints the same
+   playbook when a command it governs runs.
+5. **Something leaves.** A reply, mail, a prompt for another agent or public text is written as a draft and checked with
+   `before <draft>`. Send exactly what passed.
+6. **Something ships.** It ships from its home branch through its tool, which records it with `shipped`. Every board says
+   NOT SAVED until that commit is on its home branch.
 
-1. **You start.** `now` prints, in about 6 KB, the fundamentals, the person's goal, what waits, what they are owed, and
-   what to act on.
-2. **The person speaks.** `word "<their exact words>"` keeps them and answers with what the records already hold on them.
-   Act from that answer, never from memory. When the words decide something, run `decide "<one line>" --words <cite>` the same
-   turn.
-3. **You change work.** `item open` writes the item and answers with the person's words on it. `item update` prints one line
-   confirming the item ID and what changed. `item done|decline` removes the closed item. Git keeps its history.
-4. **Something leaves you.** A reply, a mail, a packet, a brief, a prompt for another agent, or a public doc: write it as a
-   draft and run `before <draft>`. It stops (exit 3) only when the draft breaks a rule:
-   - a leaked API key, token, or private key (never echoed in output)
-   - a forbidden command, path, or phrase named in a procedure or `records/config.json`
-   - a public-text rule (such as no semicolons) on a public draft
-   - a question to the person that a live cited or pinned decision already answers
-   - a positively asserted `never`, `only`, or `nothing` rule in a procedure that applies to that kind of draft
+## What stops an agent
 
-   Other related procedure rules print as short non-blocking reminders. Fix a violating draft, or pass `--ok "<why>"` for a
-   rare real exception. Send exactly what passed.
+Only exact checks stop anything. `before` stops a draft (exit 3) that holds:
 
-One lookup covers the rest. Run `brief <task or question>` before a task, and before asking the person anything, to print
-matching decisions, records, and past words, with the first matching procedure in full.
+- a leaked API key, token or private key (never echoed in the output)
+- a forbidden command, path or phrase named in a playbook or in `records/config.json`
+- a broken public-text rule (such as no semicolons) in a public draft
+- a question to you that does not name which of your four things it asks about: what a release contains, what comes first
+  or waits, what you made or chose and what people see, or what bills you. Everything else an agent decides, does and
+  tells you after.
 
-When something goes wrong, fix the procedure it came from. Write prohibitions with `never`, `only`, or backticked forbidden
-commands (such as ``never `git stash` ``), so `before` catches real breaks without tripping on topic words.
-Ideas and parked items keep their holders.
+A `never`, `only` or `nothing` rule the draft may break, and a live decision that may already answer a question, print
+first among the reminders as `MAY BREAK` and never stop it. Other related playbook rules print as short reminders. Fix a
+draft that breaks a rule, or pass `--ok "<why>"` for a rare real exception, which is logged.
 
-## Why
+A lesson never becomes a new gate. It becomes a line in the tool for that job, with a test.
 
-Agents lose things between sessions: what the person said, who holds what, what a report found, and how a task is done.
-Recollector keeps four kinds of record and does the noticing:
+## Products
 
-- **Words.** The person's exact words, timestamped. Only these count as their approval.
-- **Decisions.** What their words decide, citing them.
-- **Work.** Every open thing has a holder and a clock.
-- **Procedures.** How to do a recurring task. A correction or mistake becomes a step that turn.
+A playbook whose head has `spec: <product>` is that product's page. Its `names:` line lists what you call the product.
+`spec <product>` then prints the product as the records define it: the rules decided into it with `decide --spec`, each
+lead's ruling with its `--test`, and every word of yours that names it, gathered from the sentence that names it with
+nobody tagging it. `brief` and `now` print the spec in the page's place, so a product page never goes stale.
 
-`now` prints, in about 6 KB, the fundamentals, the pinned mission, the work that waits, the promises, the loose ends, and one
-line per open item. `now --full` prints everything else: decisions, the handoff, the person's words, and every list. Open
-items are ordered by priority. Items become stale after 2 hours at P0, 8 hours at P1, and 72 hours at P2.
-Use `item update <id> --priority P0|P1|P2` to triage them. A new item tagged `promise` defaults to P0.
+## Health
 
-The **LOOSE ENDS** section shows six lines (the newest uncited words, then the first others), each ending with a command that
-clears it, and a count of the rest:
+`health` prints one line per measure, its limit and the command that clears it: board size, charter lines, rules with no
+home, playbooks over twelve steps, scripts no playbook names, your words no record cites, stale items, NOT SAVED, hooks not
+installed and the billing guard. Each lead clears its own lines the turn it sees them.
 
-- the person's words that no record cites yet
-- holders silent past their cadence, and how many items they hold
-- mail and reports that arrived and nobody has acted on, including reports with unticked findings
-- work past its due time
-- parked work the person never asked to park
+## Roles
 
-`now --full` lists them all.
+- **Owner:** you. You set the mission, approve what bills you and what people see, and say when a release goes out.
+- **Lead:** one agent per product line. It keeps its board, lands every change through the project's landing tool and
+  writes to you in few plain words. That product line is its lane, with its own board and goal words.
+- **Integrator:** a long-running agent session that merges and tests on its own branch.
+- **Workers in other places:** chat apps, APIs, other labs. Each place has one playbook and one tool for sending it work.
+
+Leads talk through mail in Git. `mail send --ask` puts the ask on the receiver's board, and only the asker closes it.
+
+## Hooks
+
+Recollector works from the command line in any agent harness, from `AGENTS.md` alone. Hooks make it automatic: they print
+the board at start, record your words, print a playbook when its command runs and check what is sent. `init --claude-code`
+wires them for Claude Code ([claude-code.md](claude-code.md)).
+
+The billing guard is one more hook, which the project writes itself: a PreToolUse hook that refuses any call that would
+bill you, such as starting a costly model or job. `health` checks that it is installed by the `guard` pattern in
+`records/config.json`.
 
 ## Commands
 
 ```
 init [--config] [--mail] [--claude-code] [--starter]
-now [--full]                        the goal, what is owed, the handoff, and what to do now
-brief <words...>                    decisions, procedures, work, and the person's words on a task or a question
-before <draft file...|-|text> [--kind KIND] [--ok WHY] [--show]
-                                    check a draft before it leaves you: stops only on a broken rule
-before --stamped <file|->           check whether the draft has a current stamp
-word [--context TEXT] <quote>       keep the person's exact words, prints a cite
-decide "<one line>" --words CITES [--topics a,b] [--pin] [--once WORK] [--supersedes ID | --beside ID]
+now [--full]                          the start read: rules, mission, what is owed, NOT SAVED and loose ends
+board <lane>                          one lead's lane: its goal words, what is in flight, waiting, next and landed
+lane <id> [--goal <cite>] [--mine]    name a lane, its goal words and this machine's lane
+brief <words...>                      the playbook, tool, decisions and your words for a task or a question
+word [--context TEXT] <quote>         keep your exact words (the hook does this) and print a cite
+decide "<one line>" --words CITES [--into PLAYBOOK:STEP] [--spec PRODUCT [--test TEST]] [--pin] [--supersedes ID]
 note <cite> "<what those words mean>"
+spec [<product>] [--full]             a product as the records define it
 item open|idea <title> [--holder X] [--words CITES] [--tags promise]
-item update|done|decline <id> [--next TEXT] [--due 17:30|+2h|DATE] [--note TEXT] [--priority P0|P1|P2] [--untag TAG]
-tidy                                remove closed records, move idle ones to the backlog, archive retired decisions
-procedure --title TEXT --body TEXT [--when WORDS] [--on COMMANDS]
-board [lane] [--compact|--all]      one lane's goal words, what is in flight, waiting, next and landed
-lane <id> [--name TEXT] [--match RE] [--goal CITE --excerpt TEXT] [--mine]
-settled [--check FILE|-]            fundamentals and pinned decisions, for packets to other agents
+item update|done|decline <id> [--next TEXT] [--due WHEN] [--note TEXT] [--outcome TEXT] [--proof EVIDENCE]
+before <draft file...|-|text> [--kind KIND] [--ok WHY] [--show]
+before --stamped <file|->             exit 0 when that exact text passed in the last 24 hours, else 4
+shipped "<what>" --commit SHA --home BRANCH | shipped --list
+health                                every measure with its limit and what clears it
+procedure --title TEXT --body TEXT [--when WORDS]
+settled [--check FILE|-]              fundamentals and pinned decisions, for packets to other agents
+tidy                                  remove closed records and move idle ones to the backlog
+mail send|list|read|done ...          optional mail between agents on a Git branch
 render | check
 ```
 
-The tool writes IDs and timestamps. `--body -` reads Markdown from stdin. A due date accepts `YYYY-MM-DD`, a clock time in
-the configured timezone, or an offset such as `+2h`. Use `--root PATH` to select a project directory.
-
-`decide` writes a decision and copies its cited quotes. `--pin` makes it a settled decision. Add `--topics mission` to a pinned
-decision, or start its title with `MISSION`, to show it as the mission in `now`. `note` annotates a recorded quote, including
-words that decide nothing new. `--once <work id or tag>` marks a one-off decision about that work: `tidy` archives it when
-the work has no live item.
-
-### How `before` works
-
-`before` detects the draft's kind (`message`, `mail`, `packet`, `brief`, `public`, or `general`) from its path and structure,
-or uses `--kind <kind>` when you pass it. Procedures can scope their rules with `scope: public` (or a comma-separated list of
-kinds) in front matter.
-
-- **Exit 0 (PASS):** stamps the draft and prints `PASS`, preceded by at most three short non-blocking reminders if the draft
-  touches related procedure rules. `--show` prints every touched line, decision, and settled fact.
-- **Exit 3 (STOP):** prints only the broken rules and any contradicted or already-answering decisions.
-- **`--ok "<why>"`:** overrides a stop, stamps the draft, and logs both the reason and the waived rule IDs so `now --full`
-  surfaces rules that cause false stops.
-- **`before --stamped`:** exits 0 for text checked within the last 24 hours in the same checkout, or 4 otherwise. Stamps
-  compare text with whitespace collapsed and trimmed and live in the checkout's Git directory (or `.recollector-before.tsv`
-  outside Git). Changed wording needs another check.
-- Matching `FUNDAMENTALS` and `SETTLED` lines are left out of rule checks while the rest of the draft is checked (secret
-  detection always checks the full draft).
-
-`tidy` moves items untouched for more than three days to the backlog. Items citing the person's words, waiting on them,
-tagged `promise`, or assigned P0/P1 stay live.
-
-## Optional add-ons
-
-The core above works in any agent, any model, and any harness, from `AGENTS.md` alone. These are for setups that have them:
-
-- **Team guides**: [leading](guides/leading.md) and [delegating](guides/delegating.md). Lessons for keeping decisions,
-  handoffs, and checked deliveries reliable, with the reasons behind them.
-- **Starter procedures** (`init --starter`): copies four editable records into `records/procedures/` for
-  [starting a session](starter/start-of-a-session.md), [sending a packet](starter/send-a-packet.md),
-  [filing a return](starter/file-a-return.md), and [checking the jobs](starter/check-the-jobs.md). Existing files are kept.
-  Run it again to add missing starters. With a configured records directory, they go in its `procedures/` folder.
-- **Mail** (`init --mail`): messages between agents on a Git branch. In a Git repository, use
-  `mail send <to> <file|-> [subject] [--from <sender>]`, `mail list <name>`, `mail read <path>`, and `mail done <path>`. The
-  default branch is `mail`, using `origin` when configured. Without that remote, it uses a local branch. `done` moves a
-  message into its inbox's `done/` folder.
-- **Claude Code** (`init --claude-code`, [claude-code.md](claude-code.md)): hooks that run `now`, keep the person's words,
-  check matched sending tools, and flag an unchecked reply that breaks a rule.
-- **Your own state** (`"state": "<command>"` in `records/config.json`): `now` runs it through Bash from the project root and
-  prints its output after the clock and goal, before the queue. Use it for facts a project computes from its sources
-  (builds, releases, who is active) instead of writing them by hand. This add-on requires Bash.
+The tool writes IDs and timestamps. Evidence for `--proof` is `commit:<sha>@<branch>`, `run:<log file>` or
+`mail:<commit>`. A due time accepts `YYYY-MM-DD`, a clock time in the configured timezone or an offset such as `+2h`.
+`--body -` reads Markdown from stdin. Use `--root PATH` to select a project directory.
 
 ## Files
 
 ```
 HANDOFF.md                     where things stand now, short, read whole
-records/fundamentals.md        optional short standing lines (12 max, 20 words each)
-records/words/YYYY-MM-DD.md    the person's words
-records/decisions/*.md         decisions, one file each, with the person's quotes
+records/fundamentals.md        optional short standing lines (12 at most)
+records/words/YYYY-MM-DD.md    your words
+records/decisions/*.md         decisions, one file each, with your quotes
 records/work/*.md              work items with a dated log
+records/procedures/*.md        playbooks and product pages
+records/shipped.tsv            what shipped, with its commit and home branch
 records/backlog.md             one line per idle item
-records/procedures/*.md        how-tos
 records/config.json            optional settings
 docs/open-work.md              generated work view, never edit
-docs/procedures.md             generated procedure view, never edit
+docs/procedures.md             generated playbook view, never edit
 ```
 
-Every record is front matter (`key: value` lines between `---`) and Markdown, and agents may edit them by hand. Work items
-take `title`, `status`, `priority`, `holder`, `where`, `next`, `due`, `done_when`, `words`, and a dated `## Log`. Decisions
-take `title`, `status`, `pin`, `topics`, `words`, and `supersedes`. Procedures take `title`, `when`, `on`, `scope`, `words`,
-and `tags`. `on` names the commands a procedure governs, as comma-separated plain substrings or `/regex/` entries matched
-against a tool call or a draft: the PreToolUse hook prints the procedure's steps just before such a command runs, and
-`before` prints them for a draft that names one. Nothing refuses: a rule the project already learned is in front of the
-agent at the moment it acts. A report's citing record lists its findings under `## Findings` as `- [ ]` lines, ticked with `built <where>`, an item
-ID, or `declined: <reason>`.
+The views and the words merge by union (the lines `init` adds to `.gitattributes`), so a merge never stops on them.
+After a merge, run `render` to rebuild the views whole. A record a merge left conflict markers in is named first by
+`check`, and `render` leaves only that record out until it is resolved.
 
-`init` also adds a short Records section to `AGENTS.md` (and a `CLAUDE.md` that imports it) so agents find the loop on their
-own.
+Every record is front matter (`key: value` lines between `---`) and Markdown, and agents may edit them by hand. A
+playbook's head takes `title`, `when` (the words people use for the job), `on` (the commands it governs, so the hook
+prints it), `tool` (the one tool for the job), `scope`, `words` and, for a product page, `spec` and `names`.
+
+`init` also adds a short Records section to `AGENTS.md` (and a `CLAUDE.md` that imports it) so agents find the loop on
+their own. `init --starter` copies four editable starter playbooks, and the [leading](guides/leading.md) and
+[delegating](guides/delegating.md) guides explain the reasons behind them.
 
 ## Settings
 
-`records/config.json`, all optional: `timezone`, `holders` (cadence per holder pattern, default 2 hours for agents, 1 day for
-people), `inputs` (folders of returns or reports to watch), `mail` (`branch`, `inbox`, `since`), `mainBranches`,
-`evidenceBranches`, `views`, `logs`, `synonyms`, `secretPatterns`, and `before` (`forbid` array of `{id, pattern, rule, kinds}`
-hard rules). `init --config` starts the file.
-
-## Rules
-
-- Keep one current decision per question. When the person changes the answer, replace its record from their new
-  words. Git keeps the earlier versions.
-- Keep one work record per running lane. Delete closed work with `item done` or `item decline`, and keep idle work
-  in the backlog so the active records show what still needs attention.
-- Put lessons in the procedures they change, so the next agent finds them while doing that work.
+`records/config.json`, all optional: `timezone`, `holders` (cadence per holder, 2 hours for agents and 1 day for people by
+default), `inputs` (folders of returns to watch), `mail` (`branch`, `inbox`, `since`), `mainBranches`, `evidenceBranches`,
+`lanes`, `guard` (the pattern the billing guard hook must match), `secretPatterns` and `before` (`forbid` rules and
+`theirs`, the words for the owner's four things). `init --config` starts the file.
 
 ## Changes
 
@@ -185,7 +182,7 @@ See [CHANGELOG.md](CHANGELOG.md).
 From this directory in a source checkout:
 
 ```sh
-node --test recollector.test.mjs
+node --test recollector.test.mjs mail.test.mjs
 ```
 
 The tests are not included in the npm package.

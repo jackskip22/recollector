@@ -7,10 +7,11 @@ import {execFileSync, spawnSync} from 'node:child_process';
 import {createHash, randomUUID} from 'node:crypto';
 import {appendFileSync, constants, copyFileSync, existsSync, mkdirSync, readdirSync, readFileSync, realpathSync, renameSync, rmSync, rmdirSync, statSync, unlinkSync, writeFileSync} from 'node:fs';
 import {basename, dirname, join, relative, resolve} from 'node:path';
+import {homedir} from 'node:os';
 import {fileURLToPath} from 'node:url';
 
 
-// Known API key and token shapes. The words keep his message, with the key itself replaced.
+// Known API key and token shapes. The words keep the message, with the key itself replaced.
 export const redactKeys = text => text.replace(/\b(?:re_[A-Za-z0-9]{6,}_[A-Za-z0-9]{16,}|sk-(?:ant-|proj-)?[A-Za-z0-9_-]{20,}|gh[pousr]_[A-Za-z0-9]{30,}|github_pat_[A-Za-z0-9_]{40,}|AKIA[0-9A-Z]{16}|xox[abprs]-[A-Za-z0-9-]{10,}|AIza[0-9A-Za-z_-]{35}|glpat-[A-Za-z0-9_-]{20,})\b/g, '[key removed]');
 
 export const DEFAULT_STATUSES = [
@@ -42,8 +43,10 @@ function workPriority(value, fallback) {
   return p;
 }
 
+export const PROCEDURE_STEPS_MAX = 12;
+
 export const PROCEDURE_KEY_ORDER = [
-  'id', 'title', 'when', 'on', 'updated', 'words', 'tags', 'section', 'order',
+  'id', 'title', 'when', 'on', 'tool', 'updated', 'words', 'tags', 'section', 'order',
 ];
 
 function posix(path) {
@@ -69,6 +72,68 @@ function writeFileAtomic(path, content) {
   }
 }
 
+// Shipped work is saved only when its commit is on its home branch. An app store upload, a package, an APK or a live
+// deploy is a row of records/shipped.tsv, written by the tool that ships it (`recollector shipped`), and every board,
+// `now` and `check` shows it as NOT SAVED until that commit is on its home, so nothing ships from a branch that is never
+// merged home.
+const SHIPPED_FILE = 'shipped.tsv';
+function shippedFile(root, cfg) { return join(root, cfg.recordsDir, SHIPPED_FILE); }
+function shippedRows(root, cfg) {
+  const file = shippedFile(root, cfg);
+  if (!existsSync(file)) return [];
+  return readFileSync(file, 'utf8').split('\n').filter(l => l && !l.startsWith('#'))
+    .map(l => { const [stamp, what, commit, home, saved = ''] = l.split('\t'); return {stamp, what, commit, home, saved}; });
+}
+function shippedState(root, r) {
+  const git = (...a) => spawnSync('git', ['-C', root, ...a], {stdio: 'ignore', timeout: 20000}).status;
+  if (git('cat-file', '-e', `${r.commit}^{commit}`) !== 0) return `not in this clone, so not on ${r.home}`;
+  if (git('rev-parse', '--verify', '-q', `refs/remotes/origin/${r.home}`) !== 0) return `unchecked: no origin/${r.home} here`;
+  return git('merge-base', '--is-ancestor', r.commit, `refs/remotes/origin/${r.home}`) === 0 ? 'saved' : `not on ${r.home}`;
+}
+function shippedUnsaved(root, cfg, {fetch = false} = {}) {
+  const open = shippedRows(root, cfg).filter(r => !r.saved);
+  if (fetch) for (const h of new Set(open.map(r => r.home))) {
+    spawnSync('git', ['-C', root, 'fetch', '-q', 'origin', `+refs/heads/${h}:refs/remotes/origin/${h}`], {stdio: 'ignore', timeout: 90000});
+  }
+  return open.map(r => ({...r, state: shippedState(root, r)})).filter(r => r.state !== 'saved');
+}
+function shippedLines(rows, max = 8) {
+  if (!rows.length) return [];
+  const out = [`NOT SAVED (${rows.length}): shipped from a commit that is not on its home branch. Merge it there today:`];
+  for (const r of rows.slice(0, max)) out.push(`- ${r.stamp.slice(5, 16)} ${clip(r.what, 90)}: ${r.commit.slice(0, 12)} ${r.state}`);
+  if (rows.length > max) out.push(`  + ${rows.length - max} more: recollector shipped --list`);
+  return out;
+}
+function cmdShipped(root, cfg, flags, pos) {
+  if (flags.list) {
+    const rows = shippedUnsaved(root, cfg, {fetch: true});
+    for (const l of shippedLines(rows, Infinity)) console.log(l);
+    if (!rows.length) console.log('Every shipped commit is on its home branch.');
+    return;
+  }
+  const what = pos.join(' ').trim(), home = optionText(flags.home);
+  let commit = optionText(flags.commit);
+  if (!what || !commit || !home) fail('usage: recollector shipped "<what shipped>" --commit <sha> --home <branch>, or shipped --list');
+  const full = spawnSync('git', ['-C', root, 'rev-parse', '--verify', '-q', `${commit}^{commit}`], {encoding: 'utf8'});
+  if (full.status === 0) commit = full.stdout.trim();
+  const file = shippedFile(root, cfg);
+  if (!existsSync(file)) writeFileSync(file, '# stamp\twhat shipped\tcommit\thome branch\tsaved stamp (written when the commit is on its home)\n');
+  // Mark rows whose commits reached their homes, so the boards check only what is still open.
+  const stamp = nowInZone(cfg).stamp;
+  const rows = shippedRows(root, cfg);
+  const settled = new Set(shippedUnsaved(root, cfg, {fetch: true}).map(r => `${r.stamp}\t${r.commit}`));
+  const head = readFileSync(file, 'utf8').split('\n').filter(l => l.startsWith('#'));
+  const body = rows.map(r => [r.stamp, r.what, r.commit, r.home, r.saved || (settled.has(`${r.stamp}\t${r.commit}`) ? '' : stamp)].join('\t'));
+  body.push([stamp, what.replace(/\s+/g, ' '), commit, home, ''].join('\t'));
+  writeFileSync(file, [...head, ...body].join('\n') + '\n');
+  const state = shippedState(root, {commit, home});
+  console.log(state === 'saved' ? `recorded: ${what} (${commit.slice(0, 12)}) is on ${home}` : `recorded: ${what} (${commit.slice(0, 12)}) is NOT SAVED (${state}): every board shows it until it is`);
+}
+// A next line carries no hand-written time at its start: the tool stamps every change with the clock and the board shows
+// its age, and a typed time was so often a guess such as 12:4x (records step on times, 4 Dec 11:58 and 12:39).
+function nextWithoutTime(text) {
+  return String(text).trim().replace(/^(?:\d{1,2} [A-Z][a-z]{2} )?\d{1,2}:\d[\dxX](?: [A-Z]{2,5})?(?: \d{1,2} [A-Z][a-z]{2})?:?\s+/, '');
+}
 function withRecordsLock(root, fn) {
   const dir = join(root, 'records', '.recollector-lock');
   const owner = join(dir, `${process.pid}-${randomUUID()}`);
@@ -231,6 +296,7 @@ export function loadConfig(root) {
     {id: 'procedures', type: 'procedures', path: 'docs/procedures.md', title: 'Procedures', intro: 'Step-by-step recipes followed before an action.', sections: []},
   ];
   const logs = Array.isArray(raw.logs) ? raw.logs : [];
+  const journal = Array.isArray(raw.journal) ? raw.journal : [];
   const mail = raw.mail && typeof raw.mail === 'object'
     ? {
         branch: 'mail',
@@ -250,6 +316,7 @@ export function loadConfig(root) {
     statuses,
     views: views.map(view => ({...view, path: repoPath(view.path)})),
     logs: logs.map(log => log?.path ? {...log, path: repoPath(log.path)} : log),
+    journal,
     mail,
     handoff: repoPath(raw.handoff || 'HANDOFF.md'),
     // A command whose output is the computed state, printed first by `now` (records/config.json `state`).
@@ -392,6 +459,9 @@ export function slugify(text, maxLen = 64) {
 // ── Front matter parser and serializer (zero dependency) ─────────────────────
 
 export function parseFrontMatter(text) {
+  // A merge that left its markers in a record: name the line, so check shows it and render skips only this record.
+  const marker = /^(?:<{7}|>{7})(?: |$)/m.exec(text);
+  if (marker) return {meta: {}, body: text, error: `conflict markers at line ${text.slice(0, marker.index).split('\n').length}: resolve the merge`};
   if (text.startsWith('---\n') && !text.includes('\r')) {
     const closeIdx = text.indexOf('\n---\n', 3);
     if (closeIdx >= 3) {
@@ -520,7 +590,7 @@ export function loadWords(root, cfg, onlyDate) {
       const line = lines[i];
       if (line.startsWith('## ')) {
         flush();
-        cur = {id: line.slice(3).trim(), date, time: '', tags: [], source: '', context: '', note: '', supersedes: [], quoteLines: [], quote: '', file: rel, line: i + 1};
+        cur = {id: line.slice(3).trim(), date, time: '', tags: [], source: '', lane: '', context: '', note: '', supersedes: [], quoteLines: [], quote: '', file: rel, line: i + 1};
         continue;
       }
       if (!cur) {
@@ -531,6 +601,7 @@ export function loadWords(root, cfg, onlyDate) {
         if (line.startsWith('time:')) { cur.time = line.slice(5).trim(); continue; }
         if (line.startsWith('tags:')) { cur.tags = parseList(line.slice(5)); continue; }
         if (line.startsWith('source:')) { cur.source = line.slice(7).trim(); continue; }
+        if (line.startsWith('lane:')) { cur.lane = line.slice(5).trim(); continue; }
         if (line.startsWith('context:')) { cur.context = line.slice(8).trim(); continue; }
         if (line.startsWith('note:')) { cur.note = line.slice(5).trim(); continue; }
         if (line.startsWith('supersedes:')) { cur.supersedes = parseList(line.slice(11)); continue; }
@@ -559,7 +630,7 @@ export function standingWords(root, cfg, decisions = null, wordsData = null) {
 
 // ── Decisions: the intent. One file per decision: the person's quotes and a small note. ──
 
-const DECISION_KEY_ORDER = ['id', 'title', 'area', 'status', 'pin', 'once', 'topics', 'words', 'supersedes', 'superseded_by', 'beside', 'updated'];
+const DECISION_KEY_ORDER = ['id', 'title', 'area', 'status', 'pin', 'once', 'home', 'spec', 'test', 'topics', 'words', 'supersedes', 'superseded_by', 'beside', 'updated'];
 
 export function loadDecisions(root, cfg) {
   const items = [];
@@ -573,7 +644,7 @@ export function loadDecisions(root, cfg) {
       title: meta.title || '', area: meta.area || '', status: meta.status || 'live', pin: meta.pin === 'true', once: meta.once || '',
       topics: parseList(meta.topics), words: parseList(meta.words),
       supersedes: parseList(meta.supersedes), supersededBy: meta.superseded_by || '',
-      beside: parseList(meta.beside), updated: meta.updated || '', mtimeNs});
+      beside: parseList(meta.beside), specs: parseList(meta.spec), test: meta.test || '', updated: meta.updated || '', mtimeNs});
   }
   return {items};
 }
@@ -851,7 +922,7 @@ function cmdDecide(root, cfg, flags, pos) {
   const now = nowInZone(cfg);
   const title = pos.join(' ').replace(/\s+/g, ' ').trim();
   const name = optionText(flags.name);
-  if (!title && !name) fail('usage: recollector decide "<the decision in one line>" --words CITES [--topics a,b] [--area AREA] [--supersedes ID] [--beside [ID]] [--pin] [--once WORK] [--name ID] [--body -]');
+  if (!title && !name) fail('usage: recollector decide "<the decision in one line>" --words CITES [--into PLAYBOOK[:STEP] | --into charter] [--topics a,b] [--area AREA] [--supersedes ID] [--beside [ID]] [--pin] [--once WORK] [--name ID] [--body -]');
   const id = slugify(name || title);
   const dir = join(root, cfg.recordsDir, 'decisions');
   const file = join(dir, `${id}.md`);
@@ -898,12 +969,26 @@ function cmdDecide(root, cfg, flags, pos) {
   if (flags.pin !== undefined) meta.pin = flags.pin === true || flags.pin === 'true' ? 'true' : '';
   // A one-off decision about one piece of work: tidy archives it once that item or tag has no live work.
   if (flags.once !== undefined) meta.once = optionText(flags.once);
+  // --spec: the rule is part of what a product is, and `spec <product>` prints it. A lead's ruling (no words of the
+  // person) names the test that proves it (Recollector 1.2: every rule has a test).
+  // A rule can be part of more than one product: --spec adds this one to the list it already has.
+  if (flags.spec !== undefined) meta.spec = formatList([...new Set([...parseList(meta.spec), slugify(optionText(flags.spec))])]);
+  if (flags.test !== undefined) meta.test = optionText(flags.test);
+  if (meta.spec && !personCites.length && !parseList(meta.words).length && !meta.test) fail(`a ruling on ${meta.spec} with no words of theirs names the test that proves it: --test <test file or name>`);
   delete meta.superseded_by;
   let body = flags.body !== undefined ? optionBody(flags.body) : (prev?.body.trim() || '');
   for (const cite of personCites) {
     const w = byCite.get(cite);
     if (w && !body.includes(cite)) body += `${body ? '\n\n' : ''}> "${clip(w.quote, 400)}" (${cite}, ${w.time || w.date})`;
   }
+  // --into: the rule is written where it is read, in the same turn. A playbook step gets the rule with the time and cite
+  // of the words it rests on, a playbook with fewer than twelve steps can take it as a new step, and the charter takes a
+  // project fact. The decision keeps `home`, so health counts it as read before acting.
+  const into = optionText(flags.into);
+  const homeCite = personCites[0] || parseList(meta.words)[0] || '';
+  if (into) meta.home = writeRuleHome(root, cfg, into, meta.title, homeCite ? citedWords(root, cfg, [homeCite]).get(homeCite) : null, homeCite, now);
+  // A rule whose words change is rewritten where it lives, so its playbook never keeps the old rule beside the record.
+  else if (prev?.meta.home && title && prev.meta.title && title !== prev.meta.title) rewriteRuleHome(root, cfg, prev.meta.home, prev.meta.title, title, now);
   writeFileAtomic(file, serializeFrontMatter(meta, body, DECISION_KEY_ORDER));
   for (const o of old) {
     const path = join(dir, `${o}.md`);
@@ -916,7 +1001,7 @@ function cmdDecide(root, cfg, flags, pos) {
     ...(besideIds.length ? [`beside ${besideIds.join(', ')}`] : []),
   ];
   // A reminder, never a hold: the agent puts the decision into the procedure for the work that could break it.
-  markLesson(root, {cite: personCites[0] || id, decision: id});
+  if (!meta.home) markLesson(root, {cite: personCites[0] || id, decision: id});
   if (meta.title.length > 140) console.warn('Warning: say the decision in under 140 characters. The quotes carry the rest.');
   const savedBeside = parseList(meta.beside);
   if (sameTopicBefore.length) {
@@ -931,8 +1016,66 @@ function cmdDecide(root, cfg, flags, pos) {
     }
   }
   printDecided(root, cfg, meta.title, {limit: 5, skip: [id, ...old, ...sameTopicBefore.map(d => d.id)], wordsByCite: wordsMap, showMore: false, head: `NEAR (still live. If ${id} replaces one: recollector decide --name ${id} --supersedes <id>)`});
-  console.log(`PROCEDURE: put this decision into the procedure for the work that could break it, this turn (recollector procedure update <id> --body ...).`);
+  if (meta.home) console.log(`HOME: written into ${meta.home}`);
+  else console.log(`PROCEDURE: put this rule where it is read, this turn: recollector decide --name ${id} --into <playbook>:<step> (or --into charter for a project fact).`);
   console.log(`decided ${id}${rels.length ? ` (${rels.join('; ')})` : ''} (${now.stamp})`);
+}
+
+function rewriteRuleHome(root, cfg, home, oldRule, newRule, now) {
+  const strip = r => r.replace(/[.\s]+$/, '');
+  if (home === 'charter') {
+    const path = join(root, cfg.recordsDir, 'fundamentals.md');
+    if (existsSync(path)) writeFileAtomic(path, readFileSync(path, 'utf8').replace(strip(oldRule), strip(newRule)));
+    return;
+  }
+  const entry = findRecord(root, cfg, 'procedures', home.split(':')[0], loadProcedures);
+  if (!entry || !entry.body.includes(strip(oldRule))) { console.warn(`Warning: the old rule is not in ${home} as written: rewrite it there by hand`); return; }
+  writeFileAtomic(entry.absPath, serializeFrontMatter({...entry.meta, updated: now.stamp}, entry.body.replace(strip(oldRule), strip(newRule)), PROCEDURE_KEY_ORDER));
+  console.log(`HOME: rewritten in ${home}`);
+}
+// Writes a decided rule into its home and returns where: `<playbook>:<step>` or `charter`. A step that already carries the
+// rule's cite is left as it is, so deciding again never writes it twice.
+function writeRuleHome(root, cfg, into, rule, words, cite, now) {
+  const when = words ? ` (${shortStamp(words.time || words.date)}, ${cite})` : '';
+  const line = `${rule.replace(/[.\s]+$/, '')}${when}.`;
+  if (into === 'charter') {
+    const path = join(root, cfg.recordsDir, 'fundamentals.md');
+    const have = loadFundamentals(root, cfg);
+    if (have.some(f => f.startsWith(rule.slice(0, 40)))) return 'charter';
+    if (have.length >= FUNDAMENTALS_MAX) fail(`the charter has ${have.length} fundamentals: merge or drop one in ${cfg.recordsDir}/fundamentals.md first, or put the rule in its playbook (--into <playbook>:<step>)`);
+    if (rule.split(/\s+/).length > FUNDAMENTAL_WORDS) fail(`a fundamental is ${FUNDAMENTAL_WORDS} words at most: say the fact shorter, or put the rule in its playbook`);
+    const text = existsSync(path) ? readFileSync(path, 'utf8') : '';
+    writeFileAtomic(path, `${text}${text && !text.endsWith('\n') ? '\n' : ''}- ${rule.replace(/[.\s]+$/, '')}.\n`);
+    return 'charter';
+  }
+  const [pid, stepText] = into.split(':');
+  const found = findRecord(root, cfg, 'procedures', pid, loadProcedures);
+  if (!found) fail(`no playbook ${pid}: recollector brief <the job> names it`);
+  const entry = {...found, id: found.id || found.meta?.id || pid, body: found.body || ''};
+  const lines = entry.body.split('\n');
+  const steps = lines.map((l, i) => [i, /^(\d+)\.\s/.exec(l)]).filter(([, m]) => m);
+  let body = entry.body, home;
+  if (stepText) {
+    const at = steps.find(([, m]) => m[1] === stepText);
+    if (!at) fail(`${entry.id} has no step ${stepText} (steps ${steps.map(([, m]) => m[1]).join(', ') || 'none'})`);
+    // A step runs to the line before the next step.
+    const next = steps.find(([i]) => i > at[0]);
+    const end = (next ? next[0] : lines.length) - 1;
+    let last = end; while (last > at[0] && !lines[last].trim()) last--;
+    const stepNow = lines.slice(at[0], last + 1).join('\n');
+    // A step that already says the rule, or already rests on the same words, carries it: nothing is written twice.
+    if (!stepNow.includes(rule.replace(/[.\s]+$/, '')) && !(cite && stepNow.includes(cite))) lines[last] = `${lines[last].replace(/\s+$/, '')} ${line}`;
+    body = lines.join('\n'); home = `${entry.id}:${stepText}`;
+  } else {
+    const have = steps.find(([i]) => lines[i].includes(rule.replace(/[.\s]+$/, '')));
+    if (have) return `${entry.id}:${have[1][1]}`;
+    if (steps.length >= 12) fail(`${entry.id} has ${steps.length} steps: name the step this rule changes (--into ${entry.id}:<step>), never a thirteenth`);
+    const n = steps.length ? Number(steps[steps.length - 1][1][1]) + 1 : 1;
+    body = `${body.replace(/\s+$/, '')}\n${n}. ${line}`; home = `${entry.id}:${n}`;
+  }
+  const meta = {...entry.meta, words: formatList([...parseList(entry.meta.words), ...(cite ? [cite] : [])]), updated: now.stamp};
+  writeFileAtomic(entry.absPath, serializeFrontMatter(meta, body, PROCEDURE_KEY_ORDER));
+  return home;
 }
 
 // Keys never reach a record: known key shapes, and any long unbroken mixed token. Extend with config `secretPatterns`.
@@ -984,6 +1127,7 @@ export function loadWork(root, cfg) {
       view: meta.view || defView,
       section: meta.section || '',
       order: meta.order !== undefined ? Number(meta.order) : 999999,
+      spec: meta.spec || '',
       meta,
       body,
     };
@@ -1014,11 +1158,14 @@ export function loadProcedures(root, cfg) {
       title: meta.title || '',
       when: meta.when || '',
       on: meta.on || '',
+      tool: meta.tool || '',
       updated: meta.updated || '',
       words: parseList(meta.words),
       tags: parseList(meta.tags),
       section: meta.section || '',
       order: meta.order !== undefined ? Number(meta.order) : 999999,
+      spec: meta.spec || '',
+      names: parseList(meta.names),
       meta,
       body,
     };
@@ -1030,8 +1177,8 @@ export function loadProcedures(root, cfg) {
 
 
 // A page or rule that quotes the person can fall behind what they said later on the same topic (3 Dec: a product page
-// quoted "5 colours and 2 or 3 brushes" from 28 Nov 20:5x, while his 21:38 words that day gave every free app the same
-// 5 colours and 5 brushes, and a worker was sent to cut a design he had made). For the cites in a text this returns
+// quoted an early count of colors and brushes, while the person's later words that day gave every free app a different
+// count, and a worker was sent to cut a design the person had made). For the cites in a text this returns
 // the newer words on the same topic it does not quote (most of the cited word's tags shared), and the cites already
 // retired by later words. The newest words win, so whoever reads the page reads these first.
 const wordAt = w => String(w.time || w.date).replace(/~/g, '');
@@ -1152,7 +1299,7 @@ export function extractLatestDateFromText(text, fallbackYear = new Date().getUTC
 // ── CLI option parsing ───────────────────────────────────────────────────────
 
 const TIME_FLAGS = new Set(['time', 'date', 'updated', 'timestamp', 'at']);
-const WORD_FLAGS = new Set(['tags', 'context', 'source', 'note', 'supersedes', 'help', 'root', ...TIME_FLAGS]);
+const WORD_FLAGS = new Set(['tags', 'context', 'source', 'lane', 'note', 'supersedes', 'help', 'root', ...TIME_FLAGS]);
 const BRIEF_FLAGS = new Set(['all', 'limit', 'full', 'help', 'root']);
 const BOOL_FLAGS = new Set(['all', 'full', 'strict', 'check', 'update', 'help', 'mail', 'config', 'evidence', 'show', 'stop', 'pin', 'fetch', 'claude-code', 'starter', 'no-lesson', 'compact', 'mine']);
 
@@ -1580,7 +1727,13 @@ function cmdBrief(root, cfg, flags, pos, hooks) {
     } else {
       console.log(clip(`${heading}: ${summary}`, 142));
     }
-    if ((full || candidate === firstProcedure) && body.trim() && body.trim() !== summary) {
+    if (kind === 'procedure' && oneTool(candidate)) console.log('  ' + oneTool(candidate));
+    // A product page converted to a spec prints the spec, generated from the records (Recollector 1.2).
+    if (kind === 'procedure' && candidate.spec && (full || candidate === firstProcedure)) {
+      const {rules, tagged} = specLines(root, cfg, candidate.spec, {wordsData});
+      console.log('  ' + [...rules, ...tagged].join('\n').split('\n').slice(0, full ? undefined : 24).join('\n  '));
+      console.log(`  (all of it: recollector spec ${candidate.spec})`);
+    } else if ((full || candidate === firstProcedure) && body.trim() && body.trim() !== summary) {
       console.log('  ' + body.trim().split('\n').join('\n  '));
     }
     if (kind === 'procedure') for (const line of behindLines(body, wordsData)) console.log(line);
@@ -2195,6 +2348,14 @@ export function looseEnds(root, cfg, now, items, words, preloaded = null) {
 }
 
 
+// Uncited words older than the health limit (a day) are history to clear in one sitting, not the page's first lines.
+function splitUncited(ends, now) {
+  const cut = now.epochMs - HEALTH_LIMITS.uncitedHours * 3600e3, fresh = [], old = [];
+  for (const e of ends) if (e.kind === 'uncited') (e.epochMs < cut ? old : fresh).push(e);
+  return {fresh, old};
+}
+const oldUncitedLine = n => `- ${n} uncited word${n === 1 ? '' : 's'} over a day old: recollector now --full lists them`;
+
 async function cmdNow(root, cfg, flags) {
   const now = nowInZone(cfg);
   const full = Boolean(flags.full);
@@ -2241,18 +2402,19 @@ async function cmdNow(root, cfg, flags) {
   if (!full) {
     // About 6 KB: what a frontier agent needs to act, one line each. --full prints everything else.
     console.log(`recollector now — ${now.stamp}`);
-    printFundamentals(root, cfg);
+    printFundamentals(root, cfg, {rules: true});
     const mission = activeMission(allDecisions, wordsData.byCite, cfg);
     if (mission) console.log(clip(mission.title.replace(/^MISSION:?\s*/i, `MISSION (words ${citedWordsTime(mission, wordsData.byCite, cfg) || 'not cited'}): `), 400));
     {
-      // What each product is, in the person's words: one page per product. A page behind his newer words is fixed first.
+      // What each product is, in the person's words: one page per product. A page behind the person's newer words is fixed first.
       const products = loadProcedures(root, cfg).items.filter(p => p.id.startsWith('product-'));
       if (products.length) {
         console.log(`PRODUCTS (${products.length}, read the page before any work on it):`);
         for (const p of products) {
+          if (p.spec) { console.log(clip(`- ${p.id}: ${p.title.replace(/\s*\(read before.*\)$/, '')} — generated: recollector spec ${p.spec}`, 160)); continue; }
           const b = wordsBehind(p.body, wordsData);
           const n = b.newer.length + b.more + b.retired.length;
-          console.log(clip(`- ${p.id}: ${p.title.replace(/\s*\(read before.*\)$/, '')}${n ? ` — BEHIND HIS WORDS: ${n} newer or retired quotes, recollector brief ${p.id.replace(/^product-/, '')}` : ''}`, 160));
+          console.log(clip(`- ${p.id}: ${p.title.replace(/\s*\(read before.*\)$/, '')}${n ? ` — BEHIND THE OWNER'S WORDS: ${n} newer or retired quotes, recollector brief ${p.id.replace(/^product-/, '')}` : ''}`, 160));
         }
       }
     }
@@ -2272,14 +2434,19 @@ async function cmdNow(root, cfg, flags) {
       for (const w of promises.slice(0, 8)) console.log(`- ${clip(w.title, 90)}${w.due ? ` due ${w.due.slice(5, 16)}` : ''}${late(w) ? ' OVERDUE' : ''}`);
       if (promises.length > 8) console.log(`  + ${promises.length - 8} more: recollector now --full`);
     }
+    for (const l of shippedLines(shippedUnsaved(root, cfg, {fetch: true}))) console.log(l);
+    { const over = healthRows(root, cfg).filter(r => r.over); if (over.length) console.log(clip(`HEALTH: ${over.length} over their limit (${over.map(r => r.measure.replace(/ \(.*$/, '')).join(', ')}): recollector health`, 300)); }
     { const owed = lessonOwed(root, cfg); if (owed) console.log(clip(owedLine(owed), 220)); }
     const ends = looseEnds(root, cfg, now, workItems, recentWords, {procedureItems, gitState, decisions: allDecisions, wordsByCite: wordsData.byCite});
     if (ends.length) {
       console.log(`LOOSE ENDS (${ends.length}):`);
-      // The owner's words nobody cited come first (the newest three), then the first others.
-      const shown = [...ends.filter(e => e.kind === 'uncited').slice(-3), ...ends.filter(e => e.kind !== 'uncited').slice(0, 3)];
+      // The owner's words nobody cited come first (the newest three), then the first others. Words over a day old fold
+      // into one count, so hundreds of them never bury the rest (6 Dec: 602 loose ends on one lane).
+      const {fresh, old} = splitUncited(ends, now);
+      const shown = [...fresh.slice(-3), ...ends.filter(e => e.kind !== 'uncited').slice(0, 3)];
       for (const e of shown) console.log(`- ${clip(e.text, 120)}`);
-      if (ends.length > shown.length) console.log(`  + ${ends.length - shown.length} more: recollector now --full`);
+      if (old.length) console.log(oldUncitedLine(old.length));
+      if (ends.length > shown.length + old.length) console.log(`  + ${ends.length - shown.length - old.length} more: recollector now --full`);
     }
     const rank = w => (late(w) ? 0 : 1) + (hoursSince(w) > TRIAGE_STALE_HOURS[w.priority || 'P2'] ? 0 : 2);
     const order = [...live].sort((a, b) => String(a.priority || 'P3').localeCompare(String(b.priority || 'P3')) || rank(a) - rank(b) || hoursSince(b) - hoursSince(a));
@@ -2294,7 +2461,7 @@ async function cmdNow(root, cfg, flags) {
   }
 
   console.log(`recollector now — ${now.stamp}`);
-  printFundamentals(root, cfg);
+  printFundamentals(root, cfg, {rules: true});
   // Exactly one pinned MISSION prints, the newest, with the time of its cited words.
   const mission = activeMission(allDecisions, wordsData.byCite, cfg);
   if (mission) {
@@ -2453,13 +2620,14 @@ async function cmdNow(root, cfg, flags) {
     if (full) {
       for (const e of ends) console.log(`- ${e.text}`);
     } else {
-      const allUncited = ends.filter(e => e.kind === 'uncited');
+      const {fresh: allUncited, old: oldUncited} = splitUncited(ends, now);
       const uncitedEnds = allUncited.slice(-6);
       const restEnds = ends.filter(e => e.kind !== 'uncited');
       const budget = Math.max(0, 12 - uncitedEnds.length);
       const shown = [...uncitedEnds, ...restEnds.slice(0, budget)];
       const hidden = [...allUncited.slice(0, -6), ...restEnds.slice(budget)];
       for (const e of shown) console.log(`- ${e.text}`);
+      if (oldUncited.length) console.log(oldUncitedLine(oldUncited.length));
       if (hidden.length) {
         const labelOf = k => k === 'unassessed' ? 'arrivals' : k === 'untouched' ? 'overdue' : k;
         const counts = new Map();
@@ -2571,6 +2739,7 @@ function cmdWord(root, cfg, flags, pos, quiet = false) {
   if (tags) blockLines.push(`tags: ${tags}`);
   if (context) blockLines.push(`context: ${context}`);
   if (flags.source) blockLines.push(`source: ${String(flags.source).replace(/[\r\n]+/g, ' ').trim()}`);
+  if (optionText(flags.lane)) blockLines.push(`lane: ${optionText(flags.lane).replace(/\s+/g, ' ')}`);
   if (optionText(flags.note)) blockLines.push(`note: ${optionText(flags.note).replace(/\s+/g, ' ')}`);
   if (optionText(flags.supersedes)) blockLines.push(`supersedes: ${formatList(parseList(flags.supersedes))}`);
   blockLines.push('');
@@ -2774,7 +2943,9 @@ function citedWords(root, cfg, ids) {
   if (!ids.length) return new Map();
   const {byCite} = loadWords(root, cfg);
   for (const id of ids) {
-    if (!byCite.has(id)) console.warn(`Warning: cited words entry does not exist: ${id}`);
+    // A cite is the authority a record rests on, so one that names no recorded words is refused, never kept with a warning
+    // (5 Dec 03:2x: a lead typed a cite that did not exist on a decision). Copy cites from the words file.
+    if (!byCite.has(id)) fail(`no recorded words have the cite ${id}: copy it from records/words/<day>.md (grep -n "## w-")`);
   }
   return byCite;
 }
@@ -2788,14 +2959,20 @@ function findRecord(root, cfg, folder, id, load) {
     if (parsed.error) fail(`${id}: ${parsed.error}`);
     if (!parsed.meta.id || parsed.meta.id === id) return {...parsed, absPath: file};
   }
-  return load(root, cfg).byId.get(id);
+  const all = load(root, cfg).byId, exact = all.get(id);
+  if (exact || /[\\/]/.test(id) || id.length < 12) return exact;
+  // The board and other views print ids cut to fit. What a tool prints is what an agent pastes back, so a unique start of an
+  // id finds its record (5 Dec: two closes failed on board ids cut at 40 characters).
+  const hits = [...all.keys()].filter(k => k.startsWith(id));
+  if (hits.length > 1) fail(`${id} starts ${hits.length} ids: ${hits.slice(0, 4).join(', ')}`);
+  return hits.length ? all.get(hits[0]) : undefined;
 }
 
 function cmdItem(root, cfg, flags, pos) {
   rejectInventedTimeFlags(flags);
   const now = nowInZone(cfg);
   const sub = pos[0] || (flags.title ? 'open' : '');
-  if (!sub) fail('usage: recollector item <open|idea|move|update|done|close|decline> ...');
+  if (!sub) fail('usage: recollector item <open|idea|move|update|done|close|decline|merge> ...');
   const isNewIdea = sub === 'idea' && (Boolean(flags.title) || !findRecord(root, cfg, 'work', pos[1] || '', loadWork));
 
   if (sub === 'open' || sub === 'add' || sub === 'new' || isNewIdea) {
@@ -2820,7 +2997,7 @@ function cmdItem(root, cfg, flags, pos) {
       priority: workPriority(flags.priority, parseList(flags.tags).includes('promise') ? 'P0' : ''),
       holder,
       where: String(flags.where || '').trim(),
-      next: String(flags.next || '').trim(),
+      next: nextWithoutTime(flags.next || ''),
       due: flags.due !== undefined ? (flags.due === true ? fail('--due requires a value') : parseDue(flags.due, now, cfg)) : '',
       done_when: String(flags['done-when'] || flags.done_when || '').trim(),
       updated: now.stamp,
@@ -2846,6 +3023,25 @@ function cmdItem(root, cfg, flags, pos) {
     return;
   }
 
+  // merge: one deliverable split across items (a job's queue, a sub-step) becomes one item. The source's title, next and log
+  // move into the target's log, its words join the target's, and the source leaves the records. Not done and not declined:
+  // no LANDED row and no proof, because nothing finished.
+  if (sub === 'merge') {
+    const from = findRecord(root, cfg, 'work', pos[1] || '', loadWork), into = findRecord(root, cfg, 'work', optionText(flags.into), loadWork);
+    if (!from || !into) fail('usage: recollector item merge <id> --into <id>');
+    const fid = from.meta.id || basename(from.absPath, '.md'), tid = into.meta.id || basename(into.absPath, '.md');
+    if (fid === tid) fail('an item cannot merge into itself');
+    const fromLog = (from.body.split(/^## Log\b.*$/m)[1] || '').trim().split('\n').filter(l => l.startsWith('- ')).slice(-3);
+    const moved = [`- ${now.stamp}: merged in ${fid}: ${clip(from.meta.title || '', 160)}${from.meta.next ? `. Its next: ${clip(from.meta.next, 300)}` : ''}`, ...fromLog.map(l => `  ${l}`)];
+    let body = into.body.trim();
+    body = /^## Log\b/m.test(body) ? `${body}\n${moved.join('\n')}` : `${body}\n\n## Log\n\n${moved.join('\n')}`;
+    const words = formatList([...parseList(into.meta.words), ...parseList(from.meta.words)]);
+    writeFileAtomic(into.absPath, serializeFrontMatter({...into.meta, ...(words ? {words} : {}), updated: now.stamp}, body, WORK_KEY_ORDER));
+    keepAssessed(root, cfg, [readFileSync(from.absPath, 'utf8')]);
+    unlinkSync(from.absPath);
+    console.log(`merged work item ${fid} into ${tid} (${now.stamp})`);
+    return;
+  }
   const isActionWord = ['move', 'update', 'done', 'close', 'decline', 'declined', 'idea'].includes(sub);
   const id = isActionWord ? pos[1] : sub;
   if (!id) fail(`usage: recollector item ${sub} <id> [options]`);
@@ -2873,7 +3069,7 @@ function cmdItem(root, cfg, flags, pos) {
   if (flags.priority !== undefined) { entry.meta.priority = workPriority(flags.priority, ''); changes.push(`priority -> ${entry.meta.priority}`); }
   if (flags.title !== undefined) { entry.meta.title = String(flags.title).trim(); changes.push('title updated'); }
   if (flags.where !== undefined) { entry.meta.where = String(flags.where).trim(); changes.push('where updated'); }
-  if (flags.next !== undefined) { entry.meta.next = String(flags.next).trim(); changes.push(`next -> ${entry.meta.next}`); }
+  if (flags.next !== undefined) { entry.meta.next = nextWithoutTime(flags.next); changes.push(`next -> ${entry.meta.next}`); }
   if (flags.due !== undefined) {
     if (flags.due === true) fail('--due requires a value');
     const nextDue = parseDue(flags.due, now, cfg);
@@ -2934,6 +3130,8 @@ function cmdItem(root, cfg, flags, pos) {
     else { entry.meta.evidence = 'true'; changes.push('evidence -> true'); }
   }
 
+  // Done is evidence the tool checks, never a typed claim: --proof names it and a proof that does not hold is refused.
+  const proof = flags.proof !== undefined ? checkProofs(root, cfg, parseList(optionText(flags.proof))) : '';
   const outcome = flags.outcome ? String(flags.outcome).trim() : '';
   const note = flags.note ? String(flags.note).trim() : '';
   // Triage is not progress: a change of priority, tags or section alone keeps the last-touched time, so a re-triaged item
@@ -2955,7 +3153,7 @@ function cmdItem(root, cfg, flags, pos) {
 
   // A closed item leaves the records the moment it closes: Git keeps its history, the records keep only what is live.
   if (CLOSED_STATUSES.has(newStatus)) {
-    if (newStatus === 'done' && entry.meta.lane) appendLanded(root, cfg, entry.meta.lane, now.stamp, entry.meta.title, outcome || note);
+    if (newStatus === 'done') appendLanded(root, cfg, entry.meta.lane || '', now.stamp, entry.meta.title, outcome || note, proof);
     keepAssessed(root, cfg, [readFileSync(entry.absPath, 'utf8')]);
     unlinkSync(entry.absPath);
     console.log(`closed work item ${id} (${newStatus}${outcome ? `: ${outcome}` : ''}): removed, Git keeps it`);
@@ -3011,6 +3209,13 @@ function cmdTidy(root, cfg, flags) {
   const moved = [];
   for (const w of items) {
     if (CLOSED_STATUSES.has(w.status)) { keepAssessed(root, cfg, [w.rawText]); unlinkSync(w.absPath); removed++; continue; }
+    // An idea is not work: it always becomes one backlog line, with the owner's words it cites kept on the line so the cite
+    // still counts (DESIGN-1.2: ideas are a backlog, and the board shows their count).
+    if (w.status === 'idea') {
+      const ts = latestItemTimestamp(w, now, cfg), cites = parseList(w.words);
+      moved.push(clip(`- ${w.id}: ${clip(w.title, 120)}${cites.length ? ` {words ${cites.join(' ')}}` : ''}${w.holder ? ` [${w.holder}]` : ''}${w.next ? ` -> ${w.next}` : ''} (${ts ? ts.stamp : 'undated'})`, 400));
+      unlinkSync(w.absPath); continue;
+    }
     if (w.status === 'waiting on the owner' || parseList(w.words).length || parseList(w.tags).includes('promise') || ['P0', 'P1'].includes(w.priority)) continue;
     const ts = latestItemTimestamp(w, now, cfg);
     if (ts && now.epochMs - ts.epochMs <= days * 86400000) continue;
@@ -3020,7 +3225,7 @@ function cmdTidy(root, cfg, flags) {
   if (moved.length) {
     const head = existsSync(backlogPath) ? readFileSync(backlogPath, 'utf8').trimEnd() + '\n'
       : '# Backlog\n\nOne line per item nobody is working on. Open one again with `recollector item open`. Git keeps each item\'s history.\n\n';
-    writeFileAtomic(backlogPath, head + moved.map(l => clip(l, 220)).join('\n') + '\n');
+    writeFileAtomic(backlogPath, head + moved.map(l => l.includes(' {words ') ? l : clip(l, 220)).join('\n') + '\n');
   }
   // Decisions leave the matching set when they stop deciding anything: a superseded one, and a one-off (--once <work id or tag>)
   // whose work has no live item left. They move to <records>/archive/decisions/.
@@ -3068,6 +3273,7 @@ function cmdProcedure(root, cfg, flags, pos) {
     title: title || entry?.meta.title,
     when: flags.when ?? entry?.meta.when,
     on: flags.on ?? entry?.meta.on,
+    tool: flags.tool ?? entry?.meta.tool,
     words: formatList([...parseList(entry?.meta.words), ...words]),
     tags: formatList([...parseList(entry?.meta.tags), ...parseList(flags.tags)]),
     updated: now.stamp,
@@ -3100,6 +3306,15 @@ function cmdCheck(root, cfg, flags, hooks) {
   const warnings = words.parseErrors.map(({file, error}) => `${file}: ${error}`);
   for (const records of [work, procedures]) warnings.push(...recordProblems(records));
   const fundamentals = loadFundamentals(root, cfg);
+  // A procedure is the judgment steps for one job, short enough to follow. Mechanical lessons go into the job's one tool.
+  for (const p of procedures.items) {
+    const nums = [...p.body.matchAll(/^(\d+)\. /gm)].map(m => Number(m[1]));
+    const dup = nums.filter((n, i) => nums.indexOf(n) !== i);
+    if (dup.length && !/^Retired:/.test(p.title || '')) warnings.push(`procedure ${p.id}: step numbers repeat (${[...new Set(dup)].join(', ')}): renumber it`);
+    // A product page's numbered lines are the owner's words, and a retired place's are history: neither is steps to follow.
+    if (nums.length > PROCEDURE_STEPS_MAX && !p.id.startsWith('product-') && !/^Retired:/.test(p.title || '')) warnings.push(`procedure ${p.id}: ${nums.length} steps, keep ${PROCEDURE_STEPS_MAX} or fewer: move the mechanical ones into its tool${p.tool ? '' : ' (it names none: give it a tool: line)'}`);
+  }
+  for (const r of shippedUnsaved(root, cfg, {fetch: true})) warnings.push(`NOT SAVED: ${r.what} shipped ${r.stamp.slice(0, 16)} from ${r.commit.slice(0, 12)}, ${r.state}`);
   if (fundamentals.length > FUNDAMENTALS_MAX) warnings.push(`fundamentals: ${fundamentals.length} lines, keep ${FUNDAMENTALS_MAX} or fewer`);
   for (const line of fundamentals) {
     if (line.split(/\s+/).length > FUNDAMENTAL_WORDS) warnings.push(`fundamentals: over ${FUNDAMENTAL_WORDS} words: ${line.slice(0, 60)}`);
@@ -3173,6 +3388,13 @@ function cmdCheck(root, cfg, flags, hooks) {
   if (silent.length) warnings.push(`${silent.length} running item(s) silent for over 24h (first 10: ${silent.slice(0, 10).join(', ')})`);
   const extra = hooks?.extraCheck?.(root, cfg, {words, work, procedures, flags, now});
   warnings.push(...(extra?.errors || []), ...(extra?.warnings || []));
+  // Two clones render the same views and append to the same day of words. Without the union lines every push conflicts
+  // on them (6 Dec: three by hand in one morning). init adds the lines to a project made before them.
+  const attrs = existsSync(join(root, '.gitattributes')) ? readFileSync(join(root, '.gitattributes'), 'utf8') : '';
+  const unmerged = [`${cfg.recordsDir}/words/*.md`, ...cfg.views.map(view => view.path)].filter(path => !attrs.includes(`${path} merge=union`));
+  if (unmerged.length) warnings.push(`.gitattributes lacks merge=union for ${unmerged.join(', ')}, so merges conflict on them: recollector init adds the lines`);
+  // A record a merge left markers in is named first: until it is resolved render leaves it out of every view.
+  warnings.sort((a, b) => /: conflict markers at line/.test(b) - /: conflict markers at line/.test(a));
 
   console.log(`recollector check: ${words.allEntries.length} words, ${work.items.length} work items, ${procedures.items.length} procedures — ${warnings.length} warning(s) (${Date.now() - started} ms)`);
   for (const warning of warnings) console.log(`  WARN: ${warning}`);
@@ -3282,7 +3504,9 @@ function renderWorkView(workItems, viewCfg, hooks) {
 export function renderAllViews(root, cfg, hooks) {
   const work = loadWork(root, cfg);
   const procedures = loadProcedures(root, cfg);
-  const problems = [work, procedures].flatMap(recordProblems);
+  // A record that does not parse is left out of the views and named, so one bad merge never stops every view.
+  for (const {file, error} of [work, procedures].flatMap(r => r.parseErrors)) console.error(`skipped ${file}: ${error}`);
+  const problems = [work, procedures].flatMap(r => recordProblems({...r, parseErrors: []}));
   if (problems.length) fail(`Cannot render until record problems are resolved. ${problems[0]}`);
   const out = {};
   for (const viewCfg of cfg.views) {
@@ -3324,16 +3548,19 @@ function usage(command) {
   init [--config] [--mail] [--claude-code] [--starter]   (mail, hooks and starter procedures are optional add-ons)
   ${word}
   note <cite> <what it decides> [--supersedes CITE]
-  decide <the decision in one line> --words CITES [--topics a,b] [--area AREA] [--supersedes ID] [--beside [ID]] [--pin] [--once WORK]
+  decide <the decision in one line> --words CITES [--topics a,b] [--area AREA] [--supersedes ID] [--beside [ID]] [--pin] [--once WORK] [--spec PRODUCT [--test TEST]]
+  spec [<product>] [--full]   (a product's spec, generated: the rules decided into it, the rulings with their tests, the person's words tagged with it)
   item open|idea <title> [--status TEXT] [--holder TEXT] [--words CITES] [--evidence]
-  item update|done|decline <id> [--next TEXT] [--due WHEN] [--note TEXT] [--outcome TEXT] [--untag a,b]  (done and decline remove the item)
+  item update|done|decline <id> [--next TEXT] [--due WHEN] [--note TEXT] [--outcome TEXT] [--proof commit:<sha>@<branch>|run:<log>|mail:<commit>] [--untag a,b]  (done and decline remove the item)
   tidy [--days N]   remove closed items, move items untouched for N days (3) to records/backlog.md
   procedure --title TEXT --body TEXT [--when TEXT]
   procedure update <id> [--title TEXT] [--body TEXT]
-  before <draft file...|-|text> [--kind KIND] [--ok WHY] [--show]   (check a draft before it leaves you: stops only on a broken rule, shows related rules as reminders; --show prints all it checked)
+  before <draft file...|-|text> [--kind KIND] [--ok WHY] [--show]   (check a draft before it leaves you: stops only on an exact check, shows related rules as reminders; --show prints all it checked)
   before --stamped <file|->     (exit 0 if that exact text passed before in the last 24 hours, else 4)
   brief [--all] [--limit N] [--full] <words...>   (decisions, procedures, work and the person's words on it: run before a task and before asking the person anything)
   settled [--check FILE|-]      (fundamentals and pinned decisions: paste into every packet, and check a draft before it reaches them)
+  shipped "<what shipped>" --commit SHA --home BRANCH | shipped --list   (the tool that ships writes it: boards show NOT SAVED until the commit is on its home)
+  health [--quick]   (one line per measure with its limit: what passed its budget and the command that clears it)
   now [--days N] [--holder NAME] [--full]   (about 6 KB: --full prints everything)
   check
   render [--check]
@@ -3363,11 +3590,92 @@ function loadFundamentals(root, cfg) {
   return readFileSync(path, 'utf8').split('\n').map(line => line.trim())
     .filter(line => /^(?:[-*]|\d+\.)\s+\S/.test(line)).map(line => line.replace(/^(?:[-*]|\d+\.)\s+/, ''));
 }
-function printFundamentals(root, cfg) {
+// Recollector's own rules: how any team of agents works with it, the same in every project and kept in the tool, never in a
+// project's fundamentals.
+// Each line is a mechanism the tool runs: words recorded by the hook, stamps and cites resolved by the tool, the repeated
+// work line, playbooks printed by the hook, shipped and NOT SAVED, stale items, the money guard.
+export const RECOLLECTOR_RULES = [
+  "Only the owner's recorded words approve anything. Newest words win. Cite them, never put words in their mouth.",
+  'Times, hashes, cites and done come from tools, never typed.',
+  'One tool per job. Work done three times becomes its tool that turn, named on its playbook. A lesson becomes a line of the tool.',
+  'A rule lives in one playbook and prints when its job runs.',
+  'Done is evidence: a commit on its home branch, a green run, a file the person has. What ships is built from its home branch.',
+  'Never idle. A stopped job moves at once. A wait is a watcher.',
+  'What bills the owner and what people see change only on their words.',
+];
+export const recollectorRuleLines = () => ['RECOLLECTOR (the same in every project):', ...RECOLLECTOR_RULES.map((line, i) => `${i + 1}. ${line}`)];
+function printFundamentals(root, cfg, {rules = false} = {}) {
+  if (rules) for (const line of recollectorRuleLines()) console.log(line);
   const items = loadFundamentals(root, cfg);
   if (!items.length) return;
-  console.log('FUNDAMENTALS:');
+  console.log('FUNDAMENTALS (this project):');
   items.forEach((line, i) => console.log(`${i + 1}. ${line}`));
+}
+
+// ── Command: spec ──────────────────────────────────────────────────────────────
+// A product's spec is generated, never hand-kept (Recollector 1.2): the rules decided into it with `decide --spec`, the
+// leads' rulings each naming its test, and the person's words tagged with it, newest first and at most 4 KB.
+const SPEC_MAX_BYTES = 4096;
+export function specLines(root, cfg, product, {wordsData = null, decisions = null, procedures = null} = {}) {
+  const id = slugify(product);
+  const words = wordsData || loadWords(root, cfg);
+  // The names the person calls the product (`names:` on its page): every word of theirs that says one belongs to the spec,
+  // with no one tagging it. A spec word nobody tagged was lost (6 Dec 10:17: "my verbatim words for specs for projects need
+  // to be kept with the projects").
+  const names = (procedures || loadProcedures(root, cfg).items).filter(p => p.spec === id).flatMap(p => p.names).filter(Boolean);
+  const nameRe = names.length ? new RegExp(`(^|[^a-z0-9])(${names.map(n => n.toLowerCase().replace(/[.*+?^${}()|[\]\\]/g, '\\$&').replace(/\s+/g, '\\s*')).join('|')})(?![a-z0-9])`, 'i') : null;
+  // An upload's message is the worker's report the person passed on, not the person's words.
+  const naming = w => nameRe && !/^@["\/]/.test(w.quote) && nameRe.test(w.quote);
+  // The sentence that names the product, never the opening of a long dictation about something else.
+  const excerpt = w => {
+    const at = w.quote.search(nameRe);
+    const start = Math.max(0, w.quote.lastIndexOf('. ', at) + 1, w.quote.lastIndexOf('? ', at) + 1, w.quote.lastIndexOf('! ', at) + 1);
+    return (start ? '...' : '') + w.quote.slice(start).trim();
+  };
+  const live = (decisions || loadDecisions(root, cfg).items).filter(d => d.status === 'live' && d.specs.includes(id));
+  // Newest of the person's words first (a lead's ruling by its own date): tagging a rule never moves it.
+  const newest = d => d.words.map(c => words.byCite.get(c)).filter(Boolean).sort((a, b) => wordTime(b).localeCompare(wordTime(a)))[0] || null;
+  const wordTime = w => `${w.date} ${String(w.time || '').replace(/^\d{4}-\d{2}-\d{2}\s*/, '')}`;
+  const when = d => { const w = newest(d); return w ? wordTime(w) : String(d.updated || '').slice(0, 16); };
+  const rules = live.sort((a, b) => when(b).localeCompare(when(a))).map(d => {
+    const w = newest(d);
+    const by = w ? `words ${w.time || w.date}` : "lead's call";
+    // The decision's own quote is the part of the words that decides it; the whole message can be long and about more.
+    const quote = /^> ?(.+)$/m.exec(d.body || '')?.[1] || w?.quote || '';
+    // A decision's quote line already carries its cite: "words" (cite, time). Print it as written, else add the cite.
+    const line = /^".*"\s*\(\d{4}-\d{2}-\d{2}#w-[^)]*\)\s*$/.test(quote) ? clip(quote, 240)
+      : `"${clip(quote.replace(/^"|"$/g, ''), 180)}"${w ? ` (${w.cite})` : ''}`;
+    return `- ${d.title} [${[d.id, by, d.test ? `test: ${d.test}` : ''].filter(Boolean).join(', ')}]${quote ? `\n    ${line}` : ''}`;
+  });
+  const cited = new Set(live.flatMap(d => d.words));
+  const tagged = words.allEntries.filter(w => (w.tags.map(t => slugify(t)).includes(id) || naming(w)) && !cited.has(w.cite))
+    .sort((a, b) => `${b.date} ${b.time}`.localeCompare(`${a.date} ${a.time}`))
+    .map(w => `- ${w.time || w.date}: "${clip(naming(w) ? excerpt(w) : w.quote, 400)}" (${w.cite})`);
+  return {id, rules, tagged};
+}
+function cmdSpec(root, cfg, flags, rest) {
+  const product = rest.join(' ').trim();
+  const decisions = loadDecisions(root, cfg).items;
+  if (!product) {
+    const counts = new Map();
+    for (const d of decisions) if (d.status === 'live') for (const sp of d.specs) counts.set(sp, (counts.get(sp) || 0) + 1);
+    if (!counts.size) { console.log('No specs yet: `decide "<rule>" --words <cite> --spec <product>` starts one.'); return; }
+    console.log('SPECS (recollector spec <product>):');
+    for (const [id, n] of [...counts].sort()) console.log(`- ${id}: ${n} rules and rulings`);
+    return;
+  }
+  const {id, rules, tagged} = specLines(root, cfg, product, {decisions});
+  if (!rules.length && !tagged.length) fail(`no spec for "${id}": decide "<rule>" --words <cite> --spec ${id}, or tag the person's words with ${id}`);
+  const out = [`SPEC ${id} (generated from the records, newest first)`];
+  if (rules.length) out.push('RULES AND RULINGS:', ...rules);
+  if (tagged.length) out.push("THE PERSON'S WORDS ON IT:", ...tagged);
+  let text = '', cut = 0;
+  for (const line of out) {
+    if (!flags.full && Buffer.byteLength(text + line + '\n') > SPEC_MAX_BYTES) { cut++; continue; }
+    text += line + '\n';
+  }
+  process.stdout.write(text);
+  if (cut) console.log(`+ ${cut} more lines: recollector spec ${id} --full`);
 }
 
 function cmdSettled(root, cfg, flags, rest = []) {
@@ -3696,6 +4004,36 @@ function splitOrAlts(phrase) {
 const RULE_NEG_RE = /\b(?:never|nothing|must\s+not|do\s+not|don't|cannot|can't|nobody|no\s+one)\b/i;
 const AGENT_ROLE_RE = /\b(?:agents?|the\s+lead|lead|workers?|we)\s*$/i;
 const SPEECH_FRAME_RE = /^(?:ask|tell)\s+(?:him|her|them|you|the\s+(?:person|user|owner|\w+)|[a-z]+)\s+(?:to\s+|that\s+)?/i;
+// The person decides four things alone (Recollector 1.2). A question to them names which one it is about, by a word on
+// these lists, or it is ours to decide and do. A project can replace the lists with before.theirs in records/config.json.
+const THEIRS_ALONE_LINE = 'Ask the person only about what is theirs alone, and name which in the question: what a release contains, what comes first or waits, what they made or chose and what people see, or what bills them. Everything else is ours to decide, do and tell them after.';
+const THEIRS_ALONE = {
+  release: ['release', 'releases', 'released', 'ship', 'ships', 'shipped', 'shipping', 'version', 'scope', 'launch', 'live', 'store', 'submit', 'submission', 'publish', 'deploy'],
+  order: ['first', 'later', 'wait', 'waits', 'park', 'parked', 'priority', 'order', 'mission', 'focus', 'next'],
+  made: ['logo', 'logos', 'icon', 'icons', 'wording', 'words', 'name', 'screen', 'screens', 'picture', 'pictures', 'design', 'color', 'colour', 'yours', 'you made', 'you chose', 'your word'],
+  bills: ['bill', 'bills', 'billing', 'cost', 'costs', 'pay', 'paid', 'price', 'pricing', 'spend', 'subscription', 'money', 'charge', 'card', '$'],
+};
+function theirsAloneTopics(cfg) {
+  const lists = cfg?.raw?.before?.theirs || THEIRS_ALONE;
+  return Object.entries(lists).map(([name, words]) => ({name, re: new RegExp(
+    [].concat(words).map(w => /^\w/.test(w) ? `\\b${escRegex(w)}\\b` : escRegex(w)).join('|'), 'i')}));
+}
+// Each question in a draft with the two sentences before it, so "Shall I?" is read with what it refers to. Code, links,
+// quoted lines and quoted words are not the draft's own questions.
+export function draftQuestions(text) {
+  const body = String(text || '')
+    .replace(/```[\s\S]*?```/g, ' ')
+    .replace(/`[^`]*`/g, ' ')
+    .replace(/https?:\/\/\S+/g, ' ')
+    .replace(/^>.*$/gm, ' ')
+    .replace(/["“][^"”\n]*["”]/g, ' ');
+  const out = [];
+  for (const par of body.split(/\n\s*\n/)) {
+    const sents = splitProseSentences(par);
+    sents.forEach((s, i) => { if (/\?\s*$/.test(s)) out.push({text: s, context: sents.slice(Math.max(0, i - 2), i + 1).join(' ')}); });
+  }
+  return out;
+}
 const REASK_RULE_RE = /\bnever\s+ask\b[^.;:]*\b(?:already\s+answer|words\s+(?:already\s+)?answer|decided\b[^.;:]*\banswer|question\s+(?:already\s+)?answered)\b/i;
 const SEMICOLON_RULE_RE = /\b(?:no|never\s+(?:use|write))\s+semicolons?\b/i;
 const KEY_RULE_RE = /\b(?:never\s+(?:print|paste|send|commit|include|share)\b[^.\n]*\bkeys?\b|no\s+keys?\s+in\s+(?:chat|mail|records|repo))\b/i;
@@ -3853,7 +4191,7 @@ function stripOwnerQuoteLines(body) {
       continue;
     }
     if (inWordsSection && /^[-*]\s+/.test(trimmed)) continue;
-    // Strip attributed verbatim quotes from the owner/person inline (e.g. `His word (3 Dec 17:00): "..."`).
+    // Strip attributed verbatim quotes from the owner/person inline (e.g. `Their word (3 Dec 17:00): "..."`).
     const cleaned = line.replace(/((?:his|her|their|the\s+owner(?:'s)?|owner(?:'s)?|the\s+user(?:'s)?)\s+(?:words?|goal|quote|point)[^"\n]{0,60}:\s*)"[^"\n]+"/gi, '$1""')
       .replace(/(\(\d{1,2}\s+(?:Jan|Feb|Mar|Apr|May|Jun|Jul|Aug|Sep|Oct|Nov|Dec)\b[^)\n]{0,30}\)\s*:\s*)"[^"\n]+"/gi, '$1""');
     out.push(cleaned);
@@ -4297,19 +4635,37 @@ export function beforeReport(root, cfg, text, opts = {}) {
             if (REASK_RULE_RE.test(step)) { askProc = p; askLine = step; break outerAsk; }
           }
         }
+        // A topic match is never exact, so it reminds (1.2: 1.1's prose stops were waved through more than they caught).
         hits.push({
           p: askProc,
-          line: askLine,
+          line: `${askLine} It may be answered by: ${clip(bestMatch.d.title, 140)} [${bestMatch.d.id}]`,
           distinct: bestMatch.directHits.slice(0, 4),
-          rule: true,
+          rule: false,
+          reminder: true,
+          likely: true,
           score: 18,
-          hard: true,
         });
       }
     }
   }
 
-  // 5. Procedure checks: literal forbidden commands/paths first, then scoped prose rules, plus non-blocking reminders.
+  // 4b. Exact check: a question to the person asks only about what is theirs alone and names which of the four it is.
+  if (draftKind === 'message' || draftKind === 'general') {
+    const topics = theirsAloneTopics(cfg);
+    const bare = draftQuestions(proseBody).filter(q => !topics.some(t => t.re.test(q.context)));
+    if (bare.length) {
+      hits.push({
+        p: {id: 'theirs-alone', file: ''},
+        line: THEIRS_ALONE_LINE,
+        distinct: bare.slice(0, 2).map(q => clip(q.text, 90)),
+        rule: true,
+        score: 19,
+        hard: true,
+      });
+    }
+  }
+
+  // 5. Procedure checks: literal forbidden commands/paths stop, prose rules that look broken remind first.
   for (const p of procs) {
     const scopes = procedureScopes(p);
     const inScope = !scopes || scopes.has(draftKind);
@@ -4333,17 +4689,18 @@ export function beforeReport(root, cfg, text, opts = {}) {
             matchedLits.push(lf.literal);
           }
         }
-        if (matchedLits.length) broken = {score: 16, distinct: matchedLits.slice(0, 4)};
+        if (matchedLits.length) broken = {score: 16, distinct: matchedLits.slice(0, 4), literal: true};
       }
       if (!broken && inScope && RULE_WORD_RE.test(line)) {
         broken = matchBrokenRule(extractStepRules(p, line, ruleWeight, litForbids), draftInfo, ruleWeight);
       }
-      const rule = Boolean(broken);
-      if (!rule && (shared.length < 2 || score < BEFORE_HIT)) continue;
+      // Only a forbidden literal is exact enough to stop. A prose rule that reads as broken is the first reminder.
+      const rule = Boolean(broken?.literal);
+      if (!broken && (shared.length < 2 || score < BEFORE_HIT)) continue;
       const finalScore = broken ? Math.max(score, broken.score) : score;
       const distinct = broken ? broken.distinct : shared.slice(0, 4);
       const isRuleLine = RULE_WORD_RE.test(line) && inScope;
-      const hit = {p, line, distinct, rule, score: finalScore, reminder: !rule && isRuleLine};
+      const hit = {p, line, distinct, rule, score: finalScore, reminder: !rule && isRuleLine, likely: Boolean(broken) && !rule};
       hits.push(hit);
       perProc.set(p, (perProc.get(p) || 0) + hit.score);
     }
@@ -4409,7 +4766,7 @@ export function beforeReport(root, cfg, text, opts = {}) {
 
   hits.sort((a, b) => Number(b.rule) - Number(a.rule) || b.score - a.score);
   const rules = hits.filter(h => h.rule);
-  const reminders = hits.filter(h => h.reminder).slice(0, 3);
+  const reminders = hits.filter(h => h.reminder).sort((a, b) => Number(Boolean(b.likely)) - Number(Boolean(a.likely)) || b.score - a.score).slice(0, 3);
   const out = [];
   const read = [...perProc].sort((a, b) => b[1] - a[1]).slice(0, 3).map(([p]) => p.file);
   if (hits.length) {
@@ -4456,7 +4813,7 @@ export function beforeReport(root, cfg, text, opts = {}) {
     }
     if (contradicted.length) ruleOut.push('DECISIONS CONTRADICTED:', ...contradicted.slice(0, 3).map(d => `- ${clip(d.title, 220)} [${d.id}]`));
   }
-  const reminderOut = reminders.map(h => `  [${h.p.id}] ${clip(h.line, 160)}`);
+  const reminderOut = reminders.map(h => `  ${h.likely ? 'MAY BREAK ' : ''}[${h.p.id}] ${clip(h.line, h.likely ? 300 : 160)}${h.likely ? `   (on: ${h.distinct.join(', ')})` : ''}`);
   const parkedOut = hits.filter(h => String(h.p.id).startsWith('parked:')).slice(0, 3).map(h => `  ${clip(h.line, 220)}`);
   return {out, rules, hits, decided, ruleOut, reminderOut, parkedOut, draftKind};
 }
@@ -4484,7 +4841,7 @@ function cmdBefore(root, cfg, flags, rest) {
   const {text, paths} = readDraftWithPaths(root, rest);
   if (!text.trim()) fail('usage: recollector before <draft file...|-|text> [--kind KIND] [--ok "<why it obeys the rules it prints>"] [--show]');
   const {out, rules, ruleOut, reminderOut, parkedOut} = beforeReport(root, cfg, text, {paths, kind: optionText(flags.kind)});
-  for (const p of proceduresOn(root, cfg, text)) console.log(procedureSteps(p) + '\n');
+  for (const p of proceduresOn(root, cfg, text)) console.log(procedureSteps(p, root, cfg) + '\n');
   if (flags.show) console.log(out.join('\n'));
   else {
     if (rules.length && flags.ok === undefined) console.log(ruleOut.join('\n'));
@@ -4519,6 +4876,7 @@ export async function main(argv = process.argv.slice(2), opts = {}) {
       case 'init': return locked(cfg => cmdInit(root, cfg, flags));
       case 'brief': return cmdBrief(root, config(), flags, rest, hooks);
       case 'settled': return cmdSettled(root, config(), flags, rest);
+      case 'spec': return cmdSpec(root, config(), flags, rest);
       case 'before': return cmdBefore(root, flags.stamped !== undefined ? null : config(), flags, rest);
       case 'now': return await cmdNow(root, config(), flags);
       case 'tidy': return locked(cfg => cmdTidy(root, cfg, flags));
@@ -4531,6 +4889,8 @@ export async function main(argv = process.argv.slice(2), opts = {}) {
       case 'render': return flags.check ? cmdRender(root, config(), flags, hooks) : locked(cfg => cmdRender(root, cfg, flags, hooks));
       case 'hook': return await cmdHook(root, config(), rest[0], flags);
       case 'board': return cmdBoard(root, config(), flags, rest);
+      case 'health': return cmdHealth(root, config(), flags);
+      case 'shipped': return flags.list ? cmdShipped(root, config(), flags, rest) : locked(cfg => cmdShipped(root, cfg, flags, rest));
       case 'lane': return locked(cfg => cmdLane(root, cfg, flags, rest));
       case 'mail': {
         const {mail} = config();
@@ -4569,10 +4929,14 @@ const CORRECTION_RE = /\b(?:why\s+(?:is|are|did|didn't|does|doesn't|do|would|isn
 export function isRelayPrompt(text) {
   return /^@["“]/.test(String(text || '').trim());
 }
+// A correction also opens with a plain no, restates what was meant, or asks that something never happen again (5 Dec:
+// "no but you have to think...", "I mean this for the whole recollector system" and "a new Gemini procedure to avoid this
+// happening ever" each corrected the agent and printed nothing).
+const CORRECTION_OPEN_RE = /^(?:no|nope|nah)\b(?![,.!]?\s+(?:rush|worries|problem|need)\b)|^i\s+mean(?:t)?\b|\bi\s+said\b|\b(?:avoid|prevent)\s+this\b|\bever\s+again\b|\bhappening\s+ever\b|\bthat'?s\s+not\s+(?:what|how|it)\b/i;
 export function isCorrection(text) {
   const t = String(text || '').trim();
   if (!t || isRelayPrompt(t)) return false; // a pasted return or an attachment reports work, it does not correct the agent
-  return CORRECTION_RE.test(t.slice(0, 2000));
+  return CORRECTION_RE.test(t.slice(0, 2000)) || CORRECTION_OPEN_RE.test(t.slice(0, 2000));
 }
 // The procedures a message touches, by their `when` triggers: printed whole so the agent follows them before it acts.
 export function proceduresFor(root, cfg, text, limit = 2) {
@@ -4590,7 +4954,7 @@ export function proceduresFor(root, cfg, text, limit = 2) {
 
 // ── Lanes and the board ──────────────────────────────────────────────────────
 // A lane is one lead's share of the work (config.json "lanes"). The board is that lane on one screen: the person's own
-// words that set its goal (verbatim, from cites, never an agent's paraphrase), his newest words on it, what is in flight,
+// words that set its goal (verbatim, from cites, never an agent's paraphrase), the owner's newest words on it, what is in flight,
 // waiting and next, and what landed. It is what a lead reads at every start, after every compaction and when asked how
 // the work is going. Only items carrying `lane: <id>` are on it, so the lead keeps it short and true by hand.
 const LANE_STALE_HOURS = {flight: 6, waiting: 24};
@@ -4607,11 +4971,43 @@ function myLaneFile(root) { return beforeStampFile(root).replace(/recollector-be
 function readMyLane(root) { try { return readFileSync(myLaneFile(root), 'utf8').trim(); } catch { return ''; } }
 function laneGoals(lane) { return (lane.goal || []).map(g => typeof g === 'string' ? {cite: g} : g); }
 function laneLogFile(root, cfg) { return join(root, cfg.recordsDir, 'lanes', 'landed.tsv'); }
-function appendLanded(root, cfg, lane, stamp, title, outcome) {
+function appendLanded(root, cfg, lane, stamp, title, outcome, proof = '') {
   const file = laneLogFile(root, cfg);
   mkdirSync(dirname(file), {recursive: true});
   const clean = s => String(s || '').replace(/[\t\r\n]+/g, ' ').trim();
-  appendFileSync(file, `${clean(stamp)}\t${clean(lane)}\t${clean(title)}\t${clean(outcome)}\n`);
+  appendFileSync(file, `${clean(stamp)}\t${clean(lane)}\t${clean(title)}\t${clean(outcome)}\t${clean(proof)}\n`);
+}
+// The proofs `item done --proof` takes, each checked here: a commit on its branch (fetched by name), a log that passed,
+// or a sent mail commit in this clone. What is returned is written beside the done item in the landed log.
+export function checkProofs(root, cfg, proofs) {
+  if (!proofs.length) fail('--proof needs commit:<sha>@<branch>, run:<log file> or mail:<commit>');
+  const git = (...a) => spawnSync('git', ['-C', root, ...a], {encoding: 'utf8', timeout: 90000});
+  const out = [];
+  for (const p of proofs) {
+    const [kind, ...restParts] = p.split(':'); const rest = restParts.join(':');
+    if (kind === 'commit') {
+      const [sha, branch] = rest.split('@');
+      if (!sha || !branch) fail(`proof ${p}: write commit:<sha>@<branch>`);
+      git('fetch', '-q', 'origin', `+refs/heads/${branch}:refs/remotes/origin/${branch}`);
+      const full = git('rev-parse', '--verify', '-q', `${sha}^{commit}`);
+      if (full.status !== 0) fail(`proof ${p}: no commit ${sha} in this clone`);
+      if (git('rev-parse', '--verify', '-q', `refs/remotes/origin/${branch}`).status !== 0) fail(`proof ${p}: no branch ${branch} on origin`);
+      if (git('merge-base', '--is-ancestor', full.stdout.trim(), `refs/remotes/origin/${branch}`).status !== 0) fail(`proof ${p}: ${sha.slice(0, 12)} is not on ${branch}: it is not done until it is there`);
+      out.push(`commit:${full.stdout.trim().slice(0, 12)}@${branch}`);
+    } else if (kind === 'run') {
+      const path = resolve(rest);
+      if (!rest || !existsSync(path)) fail(`proof ${p}: no log at ${rest}`);
+      const text = readFileSync(path, 'utf8');
+      const bad = /^not ok\b|^# fail [1-9]|\bFAULT\b|\bFAILED\b|\*\* (?:BUILD|TEST) FAILED|exit(?:ed)?(?: code)?[ :=]+[1-9]/m.exec(text);
+      if (bad) fail(`proof ${p}: the log says "${clip(bad[0], 60)}"`);
+      if (!/^# fail 0\b|\bPASS\b|\*\* (?:BUILD|TEST) SUCCEEDED|exit(?:ed)?(?: code)?[ :=]+0\b|\bpassed\b/m.test(text)) fail(`proof ${p}: the log shows no pass (# fail 0, PASS, SUCCEEDED or exit 0)`);
+      out.push(`run:${rest}`);
+    } else if (kind === 'mail') {
+      if (git('cat-file', '-e', `${rest}^{commit}`).status !== 0) fail(`proof ${p}: no mail commit ${rest} in this clone`);
+      out.push(`mail:${rest.slice(0, 12)}`);
+    } else fail(`proof ${p}: a proof is commit:<sha>@<branch>, run:<log file> or mail:<commit>`);
+  }
+  return out.join(', ');
 }
 function laneWordsMatch(lane) {
   const pattern = lane.match || (lane.topics || []).map(t => String(t).replace(/[.*+?^${}()|[\]\\]/g, '\\$&')).join('|');
@@ -4638,45 +5034,80 @@ function laneGroup(w) {
   if (/waiting|blocked|held/.test(s)) return 'waiting';
   return 'flight';
 }
-function laneLine(w, cfg, nowZ, compact = false) {
+function laneLine(w, cfg, nowZ, compact = false, L = compact ? BOARD_LEVELS[0] : null) {
   const ms = stampMs(w.updated, cfg, nowZ);
   const age = ms ? nowZ.epochMs - ms : 0;
   const group = laneGroup(w);
   const staleH = group === 'waiting' ? LANE_STALE_HOURS.waiting : LANE_STALE_HOURS.flight;
   const stale = ms && (group === 'flight' || group === 'waiting') && age > staleH * 3600000 ? ' STALE' : '';
-  const parts = [clip(w.title, compact ? 80 : 120)];
-  if (w.holder) parts.push(clip(w.holder, compact ? 20 : 40));
-  if (w.next) parts.push(`next: ${clip(w.next, compact ? 70 : 110)}`);
+  const parts = [clip(w.title, L ? L.title : 120)];
+  if (w.holder && (!L || L.holder)) parts.push(clip(w.holder, L ? L.holder : 40));
+  if (w.next && (!L || L.next)) parts.push(`next: ${clip(w.next, L ? L.next : 110)}`);
   if (w.due) parts.push(`due ${shortStamp(w.due)}`);
   return `- ${parts.join(' | ')} (${ms ? formatAge(age) : 'no time'} ago${stale}) [${w.id.slice(0, 40)}]`;
 }
-function laneBoard(root, cfg, lane, {compact = false} = {}) {
+// The board an agent reads at start fits in 4 KB (DESIGN-1.2): a compact board too big at one level is printed at the next,
+// shorter one, and only the full `board` command prints everything.
+const BOARD_LEVELS = [
+  {title: 80, holder: 20, next: 70, flight: 10, words: 3, wordLen: 180, goalLen: 260, landed: 4, activity: 5, other: 4, act: 140},
+  {title: 64, holder: 16, next: 56, flight: 8, words: 3, wordLen: 140, goalLen: 200, landed: 3, activity: 4, other: 3, act: 110},
+  {title: 52, holder: 0, next: 44, flight: 7, words: 2, wordLen: 110, goalLen: 150, landed: 2, activity: 3, other: 2, act: 90},
+  {title: 44, holder: 0, next: 0, flight: 6, words: 2, wordLen: 90, goalLen: 110, landed: 2, activity: 2, other: 2, act: 80},
+];
+export function laneBoardFit(root, cfg, lane, budget = HEALTH_LIMITS.boardBytes) {
+  let lines = [];
+  for (let level = 0; level < BOARD_LEVELS.length; level++) {
+    lines = laneBoard(root, cfg, lane, {compact: true, level});
+    if (Buffer.byteLength(lines.join('\n')) <= budget) break;
+  }
+  return lines;
+}
+function laneBoard(root, cfg, lane, {compact = false, level = 0} = {}) {
+  const L = compact ? BOARD_LEVELS[level] : null;
   const nowZ = nowInZone(cfg);
   const out = [];
   const {byCite, allEntries} = loadWords(root, cfg);
   out.push(`BOARD: ${lane.name} (lane ${lane.id}, ${lane.holder || 'the lead'}), ${nowZ.stamp}`);
-  // His goal words: verbatim from the cites the lead keeps in config (recollector lane <id> --goal <cite>).
+  // The owner's goal words: verbatim from the cites the lead keeps in config (recollector lane <id> --goal <cite>).
   const goal = laneGoals(lane).map(g => ({...g, w: byCite.get(g.cite)})).filter(g => g.w);
   if (goal.length) {
-    out.push('HIS GOAL WORDS (verbatim. Anything not in his words is our call, never his):');
+    out.push("THE OWNER'S GOAL WORDS (verbatim. Anything not in their words is our call, never theirs):");
     for (const {w, excerpt} of goal) {
       const text = excerpt ? `...${excerpt}...` : w.quote.replace(/\s+/g, ' ');
-      out.push(`- ${shortStamp(w.time || w.date)}: "${clip(text, compact ? 260 : 420)}"`);
+      out.push(`- ${shortStamp(w.time || w.date)}: "${clip(text, L ? L.goalLen : 420)}"`);
     }
   }
-  // His newest words that touch the lane, so a new instruction shows the turn after he gives it.
+  // The owner's newest words that touch the lane, so a new instruction shows the turn after it is given. Only words sent to this
+  // lane's lead, or older words with no lane: a word to another lead is that lead's to carry.
   const re = laneWordsMatch(lane);
   const goalSet = new Set(laneGoals(lane).map(g => g.cite));
   const recent = allEntries
-    .filter(w => w.source !== 'relay' && !isRelayPrompt(w.quote) && !/^\S+ return\b|^I've (?:packaged|completed|finished)\b/i.test(w.quote) && !goalSet.has(w.cite) && re && re.test(w.quote))
+    .filter(w => w.source !== 'relay' && (!w.lane || w.lane === lane.id) && !isRelayPrompt(w.quote) && !/^\S+ return\b|^I've (?:packaged|completed|finished)\b/i.test(w.quote) && !goalSet.has(w.cite) && re && re.test(w.quote))
     .map(w => ({w, ms: stampMs(w.time || w.date, cfg, nowZ)}))
     .filter(x => x.ms && nowZ.epochMs - x.ms < 36 * 3600000)
     .sort((a, b) => b.ms - a.ms)
-    .slice(0, compact ? 3 : 5);
-  if (recent.length) {
-    out.push('HIS NEWEST WORDS ON THIS LANE (36h, verbatim):');
-    for (const {w} of recent) out.push(`- ${shortStamp(w.time || w.date)}: "${clip(w.quote.replace(/\s+/g, ' '), compact ? 180 : 260)}"`);
+    .slice(0, L ? L.words : 5);
+  // A word of the owner's that no item, decision or procedure cites is an idea or order nobody is carrying: it is marked, so it
+  // is put on an item or a decision that turn, never left in the words file (4 Dec 19:55: "recollector is still failing to
+  // help us reliably execute on and keep track of work and ideas").
+  const work = loadWork(root, cfg).items;
+  const cited = new Set();
+  for (const r of [...work, ...loadDecisions(root, cfg).items, ...loadProcedures(root, cfg).items]) {
+    for (const c of extractCitedWordIds(r.rawText || `${Object.values(r.meta || {}).join('\n')}\n${r.body || ''}`)) cited.add(c);
   }
+  if (recent.length) {
+    out.push("THE OWNER'S NEWEST WORDS ON THIS LANE (36h, verbatim):");
+    for (const {w} of recent) {
+      const carried = w.note || cited.has(w.cite) ? '' : ` [ON NO ITEM: item open or update --note ${w.cite}, or decide --words ${w.cite}]`;
+      out.push(`- ${shortStamp(w.time || w.date)}: "${clip(w.quote.replace(/\s+/g, ' '), L ? L.wordLen : 260)}"${carried}`);
+    }
+  }
+  // Work another lane holds that names this lane's subjects (an idea the owner gave one lead that needs the other), so the
+  // other lead sees it the turn it is opened, not when the owner forwards it (an idea given to one lead can have a half for
+  // the other lead's lane, which then shows on no board of the lane that holds it).
+  const touching = re ? work.filter(w => (w.meta.lane || '') !== lane.id && !CLOSED_STATUSES.has(w.status) && laneGroup(w) !== 'parked'
+    && re.test(`${w.title} ${w.next || ''}`) && nowZ.epochMs - stampMs(w.updated, cfg, nowZ) < 48 * 3600000)
+    .sort((a, b) => stampMs(b.updated, cfg, nowZ) - stampMs(a.updated, cfg, nowZ)) : [];
   const items = laneItems(root, cfg, lane);
   const groups = {flight: [], waiting: [], next: [], idea: [], parked: []};
   for (const w of items) groups[laneGroup(w)].push(w);
@@ -4687,12 +5118,14 @@ function laneBoard(root, cfg, lane, {compact = false} = {}) {
   const section = (label, list, max = Infinity) => {
     if (!list.length) return;
     out.push(`${label} (${list.length}):`);
-    for (const w of list.slice(0, max)) out.push(laneLine(w, cfg, nowZ, compact));
+    for (const w of list.slice(0, max)) out.push(laneLine(w, cfg, nowZ, compact, L));
     if (list.length > max) out.push(`  + ${list.length - max} more: recollector board ${lane.id}`);
   };
-  section('IN FLIGHT', groups.flight, compact ? 10 : Infinity);
+  out.push(...shippedLines(shippedUnsaved(root, cfg), compact ? 4 : 8));
+  section('IN FLIGHT', groups.flight, L ? L.flight : Infinity);
   section('WAITING', groups.waiting, compact ? 4 : Infinity);
   section('NEXT, in order', groups.next, compact ? 4 : Infinity);
+  section('OTHER LANES\' WORK THAT TOUCHES THIS LANE (48h, take your part onto an item of this lane)', touching, L ? L.other : 12);
   if (!items.length) out.push(`No items carry lane ${lane.id}. Put the live work on the board: recollector item update <id> --lane ${lane.id}`);
   const file = laneLogFile(root, cfg);
   if (existsSync(file)) {
@@ -4700,39 +5133,39 @@ function laneBoard(root, cfg, lane, {compact = false} = {}) {
       .filter(([stamp, id]) => id === lane.id && nowZ.epochMs - stampMs(stamp, cfg, nowZ) < 48 * 3600000).reverse();
     if (landed.length) {
       out.push(`LANDED (48h, ${landed.length}):`);
-      for (const [stamp, , title, outcome] of landed.slice(0, compact ? 4 : 8)) out.push(`- ${shortStamp(stamp)}: ${clip(title, 100)}${outcome ? `: ${clip(outcome, 120)}` : ''}`);
+      for (const [stamp, , title, outcome] of landed.slice(0, L ? L.landed : 8)) out.push(`- ${shortStamp(stamp)}: ${clip(title, L ? L.title : 100)}${outcome && (!L || L.next) ? `: ${clip(outcome, L ? L.next : 120)}` : ''}`);
     }
   }
-  const activity = laneActivity(root, cfg, lane, 12, compact ? 5 : 10);
+  const activity = laneActivity(root, cfg, lane, 12, L ? L.activity : 10);
   if (activity.length) {
     out.push('ACTIVITY (logged by the hook as it happened, 12h):');
-    for (const [stamp, , what] of activity) out.push(`- ${shortStamp(stamp)}: ${clip(what, 140)}`);
+    for (const [stamp, , what] of activity) out.push(`- ${shortStamp(stamp)}: ${clip(what, L ? L.act : 140)}`);
   }
   const rest = [groups.idea.length && `${groups.idea.length} ideas`, groups.parked.length && `${groups.parked.length} parked`].filter(Boolean);
   if (rest.length) out.push(`Also on the lane: ${rest.join(', ')} (recollector board ${lane.id} --all).`);
-  out.push(`Keep it true the turn things change: item update <id> --next/--status --note, item done <id> --outcome (logs LANDED), item open --lane ${lane.id}.`);
+  out.push(`Keep it true the turn things change: item update <id> --next/--status --note, item done <id> --outcome --proof <commit:sha@branch|run:log|mail:commit> (logs LANDED), item open --lane ${lane.id}.`);
   return out;
 }
-// hook tool (Claude Code PostToolUse on Bash): the lane's events write themselves. A root gate push, a bank, a mail, a
-// packet build or an iOS run is logged to records/lanes/journal.tsv as it happens, so the board's ACTIVITY is current with
-// no step to remember. It never blocks and never prints.
+// hook tool (Claude Code PostToolUse on Bash): the lane's events write themselves. A command the project names in
+// records/config.json `journal` (its landing, its packets, its builds) is logged to records/lanes/journal.tsv as it
+// happens, so the board's ACTIVITY is current with no step to remember. It never blocks and never prints. Which commands
+// matter is the project's, so the patterns live in its config, never in the package: each is {"match": "<regex after the
+// command's start>", "say": "<line, $1 for a capture>"}.
 // A command counts only where it starts a shell command (line start, after && ; | or a subshell), past env assignments
 // and a bash, timeout or nohup prefix: text that merely quotes a command (a test, a heredoc) logs nothing.
 const AT_CMD = String.raw`(?:^|[\n;&|(]\s*)(?:[A-Za-z_]\w*=\S*\s+)*(?:(?:bash|nohup|timeout\s+\S+)\s+)*`;
-const JOURNAL_EVENTS = [
-  [new RegExp(AT_CMD + String.raw`git push\b[^\n]*?([0-9a-f]{12,40}):refs\/heads\/lead\/root-pending`), m => `root gate started on ${m[1].slice(0, 12)}`],
-  [new RegExp(AT_CMD + String.raw`\S*bank-package\.sh\s+([0-9a-f]{12,40})`), m => `bank started for ${m[1].slice(0, 12)}`],
-  [new RegExp(AT_CMD + String.raw`\S*mail-send[\w-]*\.sh\s+(?:"([^"]+)"|'([^']+)')\s+mail\/([\w-]+)\/`), m => `mail to ${m[3]}: ${m[1] || m[2]}`],
-  [new RegExp(AT_CMD + String.raw`(?:\S+=\S+\s+)*\S*build-860[a-z]?\.sh\s+([A-Z0-9][\w-]+)`), m => `Carbon packet built: ${m[1]}`],
-  [new RegExp(AT_CMD + String.raw`git push\b[^\n]*?refs\/heads\/ci\/ios-(testflight|sim)-(\w+)`), m => `iOS ${m[1] === 'sim' ? 'simulator' : 'TestFlight'} run pushed: ${m[2]}`],
-];
+function journalEvents(cfg) {
+  return (cfg.journal || []).filter(e => e && typeof e.match === 'string' && typeof e.say === 'string').flatMap(e => {
+    try { return [[new RegExp(AT_CMD + e.match), m => e.say.replace(/\$(\d)/g, (_, i) => m[Number(i)] || '')]]; } catch { return []; }
+  });
+}
 function journalFile(root, cfg) { return join(root, cfg.recordsDir, 'lanes', 'journal.tsv'); }
 function hookTool(root, cfg, lane, input) {
   if (!lane) return;
   const command = String(input.tool_input?.command || '');
   if (!command) return;
   const nowZ = nowInZone(cfg);
-  for (const [re, say] of JOURNAL_EVENTS) {
+  for (const [re, say] of journalEvents(cfg)) {
     const m = re.exec(command);
     if (!m) continue;
     const file = journalFile(root, cfg);
@@ -4764,16 +5197,104 @@ function withinBudget(lines, budget, lane) {
   }
   return out;
 }
+// health: the company's dashboard. One line per measure with its limit and the command that clears it, so a lead sees what
+// passed its budget instead of reading the whole store. Views that grow past what an agent reads whole are the failure
+// 1.1 showed (5 Dec: 450 live decisions, 8 of them named by any procedure, 1,069 idea items among the work).
+export const HEALTH_LIMITS = {boardBytes: 4096, pinned: 12, fundamentals: 12, steps: 12, uncitedHours: 24};
+export function healthRows(root, cfg, {fetch = false} = {}) {
+  const nowZ = nowInZone(cfg), rows = [];
+  const add = (measure, value, limit, fix, over = value > limit) => rows.push({measure, value, limit, fix, over});
+  const decisions = loadDecisions(root, cfg).items.filter(d => (d.meta?.status || d.status || 'live') === 'live');
+  const procedures = loadProcedures(root, cfg).items;
+  const procText = procedures.map(p => p.rawText || `${JSON.stringify(p.meta || {})}\n${p.body || ''}`).join('\n');
+  const pinned = decisions.filter(d => d.meta?.pin === 'true' || d.pin === true).length;
+  add('pinned decisions (shown to every agent at start)', pinned, HEALTH_LIMITS.pinned, 'move each into a playbook it governs, or the charter');
+  add('fundamentals', loadFundamentals(root, cfg).length, HEALTH_LIMITS.fundamentals, 'merge or drop one in records/fundamentals.md');
+  const homeless = decisions.filter(d => !(d.meta?.pin === 'true' || d.pin === true) && !d.meta?.home && !procText.includes(d.id)).length;
+  add('live rules with no home (a rule nobody reads before acting)', homeless, 0, 'recollector decide --name <id> --into <playbook>:<step>, or supersede it');
+  {
+    // Hooks run Recollector at the moments an agent forgets (claude-code.md). Each one stamps this clone when it runs, so
+    // the evidence is whether they ran here, whatever harness or wrapper calls them: some hook in the last day, and once
+    // hooks have run here for a day, the prompt hook that records the owner's words (4 Dec: a lead ran 24 hours with none).
+    const stamps = existsSync(hookStampFile(root)) ? readFileSync(hookStampFile(root), 'utf8').split('\n').filter(Boolean).map(l => l.split('\t')) : [];
+    const times = stamps.map(([, at]) => Date.parse(at) || 0).filter(Boolean), day = 24 * 3600e3, nowMs = Date.now();
+    const lastPrompt = Math.max(0, ...stamps.filter(([s]) => s === 'prompt').map(([, at]) => Date.parse(at) || 0));
+    const missing = [...(!times.length || nowMs - Math.max(...times) > day ? ['every hook'] : []),
+      ...(times.length && nowMs - Math.min(...times) > day && nowMs - lastPrompt > day ? ['the prompt hook'] : [])];
+    add('hooks that have not run on this machine in a day', missing.length, 0, missing.length ? `install them (recollector init --claude-code, or the project's install script, claude-code.md): ${missing.join(', ')}` : '');
+  }
+  // The guard against what bills the owner: config `guard` is a regex the matcher of a PreToolUse hook must match in the
+  // project's or the user's Claude Code settings. A guard lost from settings is said at once, never found after the bill.
+  if (cfg.raw.guard) {
+    const re = new RegExp(cfg.raw.guard);
+    const has = [join(root, '.claude', 'settings.json'), join(homedir(), '.claude', 'settings.json')].some(f => {
+      try { return (JSON.parse(readFileSync(f, 'utf8')).hooks?.PreToolUse || []).some(e => re.test(e.matcher || '')); } catch { return false; }
+    });
+    add('the guard against what bills the owner, missing from settings', has ? 0 : 1, 0, has ? '' : `put back the PreToolUse hook whose matcher matches ${cfg.raw.guard} (.claude/settings.json)`);
+  }
+  {
+    // Done is evidence: work closed in the last day without a proof the tool checked.
+    const file = laneLogFile(root, cfg), nowZ = nowInZone(cfg);
+    const rows = existsSync(file) ? readFileSync(file, 'utf8').split('\n').filter(Boolean).map(l => l.split('\t'))
+      .filter(([stamp]) => nowZ.epochMs - stampMs(stamp, cfg, nowZ) < 24 * 3600000) : [];
+    const bare = rows.filter(r => !r[4]);
+    add('work done in a day with no proof the tool checked', bare.length, 0, bare.length ? `close with item done <id> --proof commit:<sha>@<branch>|run:<log>|mail:<commit>: ${bare.slice(-3).map(r => clip(r[2], 50)).join(', ')}` : '');
+  }
+  const longSteps = procedures.filter(p => !p.id.startsWith('product-') && !/^Retired:/.test(p.title || '')
+    && [...(p.body || '').matchAll(/^\d+\. /gm)].length > HEALTH_LIMITS.steps).map(p => p.id);
+  add('playbooks over twelve steps', longSteps.length, 0, longSteps.length ? `move mechanical steps into the tool: ${longSteps.join(', ')}` : '');
+  const toolDirs = cfg.raw?.health?.toolDirs || [];
+  const orphans = [];
+  for (const dir of toolDirs) {
+    const abs = join(root, dir);
+    if (!existsSync(abs)) continue;
+    for (const f of readdirSync(abs)) if (/\.(sh|mjs|js|py)$/.test(f) && !/\.test\./.test(f) && !procText.includes(f)) orphans.push(`${dir}/${f}`);
+  }
+  if (toolDirs.length) add('tools no playbook names (a second way to do a job)', orphans.length, 0, orphans.length ? `name it on its playbook's tool: line, or delete it: ${orphans.slice(0, 6).join(', ')}${orphans.length > 6 ? ' ...' : ''}` : '');
+  const work = loadWork(root, cfg).items.filter(w => isLiveWork(w, cfg));
+  const ideas = loadWork(root, cfg).items.filter(w => w.status === 'idea' && !CLOSED_STATUSES.has(w.status)).length;
+  add('idea items among the work', ideas, 0, 'an idea is a backlog line, not an item: recollector item close <id> after writing it to records/backlog.md');
+  const lanes = Object.keys(cfg.raw?.lanes || {});
+  for (const id of lanes) {
+    const lane = {id, ...cfg.raw.lanes[id]};
+    const bytes = Buffer.byteLength(laneBoardFit(root, cfg, lane).join('\n'));
+    add(`board ${id} bytes`, bytes, HEALTH_LIMITS.boardBytes, 'close finished items, merge duplicates, shorten next lines');
+    const stale = laneItems(root, cfg, lane).filter(w => / STALE/.test(laneLine(w, cfg, nowZ))).length;
+    add(`board ${id} stale items`, stale, 0, `recollector board ${id}: update or close each STALE line`);
+  }
+  const {allEntries, byCite} = loadWords(root, cfg);
+  const cited = new Set();
+  for (const r of [...work, ...decisions, ...procedures]) for (const c of extractCitedWordIds(r.rawText || `${Object.values(r.meta || {}).join('\n')}\n${r.body || ''}`)) cited.add(c);
+  // An idea moved to the backlog keeps its cites on its line, and they still count as cited.
+  const backlogPath = join(root, cfg.recordsDir, 'backlog.md');
+  if (existsSync(backlogPath)) for (const c of extractCitedWordIds(readFileSync(backlogPath, 'utf8'))) cited.add(c);
+  const old = allEntries.filter(w => !w.note && !cited.has(w.cite) && w.source !== 'relay' && w.source !== 'prompt'
+    && nowZ.epochMs - (stampMs(w.time || w.date, cfg, nowZ) || nowZ.epochMs) > HEALTH_LIMITS.uncitedHours * 3600e3
+    && nowZ.epochMs - (stampMs(w.time || w.date, cfg, nowZ) || 0) < 7 * 24 * 3600e3);
+  add("the owner's words no record cites (last 7 days, older than a day)", old.length, 0, old.length ? `item update <id> --note ${old[0].cite}, or decide --words ${old[0].cite}` : '');
+  add('NOT SAVED (shipped, not on its home branch)', shippedUnsaved(root, cfg, {fetch}).length, 0, 'recollector shipped --list, then merge each into its home today');
+  const rep = repeatedUnnamed(root, cfg, procText);
+  add('work run three times in a day that no playbook\'s tool covers', rep.length, 0, rep.length ? `make each the job's one tool and name it on its playbook: ${rep.slice(0, 5).map(r => `${repeatName(r.path)} (${r.n})`).join(', ')}` : '');
+  const t = beforeTally(root);
+  add('before waivers against stops (24h)', t.waved, Math.max(t.stopped, 1), 'a rule waved through twice is rewritten to stop only on what it can check', t.waved > t.stopped);
+  return rows;
+}
+function cmdHealth(root, cfg, flags) {
+  const rows = healthRows(root, cfg, {fetch: !flags.quick});
+  for (const r of rows) console.log(`${r.over ? 'OVER' : 'ok  '}  ${r.measure}: ${r.value} (limit ${r.limit})${r.over && r.fix ? `\n      -> ${r.fix}` : ''}`);
+  const over = rows.filter(r => r.over).length;
+  console.log(over ? `health: ${over} of ${rows.length} over their limit` : `health: all ${rows.length} within their limits`);
+}
 function cmdBoard(root, cfg, flags, pos) {
   const lane = laneConfig(cfg, pos[0] || flags.lane, root);
   if (!lane) fail('usage: recollector board <lane>, or name this machine\'s lane once: recollector lane <id> --mine');
-  for (const l of laneBoard(root, cfg, lane, {compact: Boolean(flags.compact)})) console.log(l);
+  for (const l of flags.compact ? laneBoardFit(root, cfg, lane) : laneBoard(root, cfg, lane)) console.log(l);
   if (flags.all) {
     for (const w of laneItems(root, cfg, lane).filter(w => ['idea', 'parked'].includes(laneGroup(w)))) console.log(`${laneGroup(w).toUpperCase()} ${laneLine(w, cfg, nowInZone(cfg))}`);
   }
 }
 // recollector lane <id> --goal <cite>[,<cite>]: keep the person's goal words for a lane (verbatim cites only).
-// --drop-goal <cite> removes one. No cite, no goal: the board never shows an agent's paraphrase as his.
+// --drop-goal <cite> removes one. No cite, no goal: the board never shows an agent's paraphrase as the owner's.
 function cmdLane(root, cfg, flags, pos) {
   const id = pos[0];
   if (!id) fail('usage: recollector lane <id> [--goal <cite>] [--drop-goal <cite>] [--name ...] [--holder ...] [--match <regex>]');
@@ -4786,13 +5307,13 @@ function cmdLane(root, cfg, flags, pos) {
   if (flags.holder !== undefined) lane.holder = optionText(flags.holder);
   if (flags.match !== undefined) lane.match = optionText(flags.match);
   if (flags.goal !== undefined) {
-    // One cite, optionally with --excerpt: a verbatim part of his words (checked here) when the whole message is long.
+    // One cite, optionally with --excerpt: a verbatim part of the owner's words (checked here) when the whole message is long.
     const cite = optionText(flags.goal);
     const w = citedWords(root, cfg, [cite]).get(cite);
-    if (!w) fail(`no words entry ${cite}: a goal is his words, cited`);
+    if (!w) fail(`no words entry ${cite}: a goal is the owner's words, cited`);
     const norm = t => String(t || '').replace(/\s+/g, ' ').trim();
     const excerpt = flags.excerpt !== undefined ? norm(optionText(flags.excerpt)) : '';
-    if (excerpt && w && !norm(w.quote).includes(excerpt)) fail(`--excerpt is not verbatim in ${cite}: copy it from his words`);
+    if (excerpt && w && !norm(w.quote).includes(excerpt)) fail(`--excerpt is not verbatim in ${cite}: copy it from their words`);
     lane.goal = laneGoals(lane).filter(g => !(g.cite === cite && (g.excerpt || '') === excerpt));
     lane.goal.push(excerpt ? {cite, excerpt} : {cite});
   }
@@ -4816,8 +5337,7 @@ function writeBoardShown(root) { try { writeFileSync(boardStateFile(root), JSON.
 // A procedure's `on:` names the commands it governs: comma-separated plain substrings (case-insensitive) or /regex/
 // entries, matched against a tool call (its name and command) or a draft. The pre hook prints the procedure's steps
 // before such a call runs, and `before` prints them for a draft that names one. Nothing here refuses: a rule the project
-// already learned is simply in front of the agent when it acts. (4 Dec 13:57: a Fable API packet went out with
-// hand-picked files although "whole files, big context" was recorded. Nothing showed the rule at the send.)
+// already learned is simply in front of the agent when it acts, because a rule recorded but not shown at the send is missed.
 export function onMatchers(on) {
   // A /regex/ entry holds no comma: write alternatives with | instead.
   return String(on || '').split(',').map(part => part.trim()).filter(Boolean).map(part => {
@@ -4833,8 +5353,20 @@ export function proceduresOn(root, cfg, text) {
   return loadProcedures(root, cfg).items.filter(p => onMatchers(p.on).some(m => m.test(text)));
 }
 
-function procedureSteps(p) {
-  return `PROCEDURE ${p.id} (${p.title}) governs this. Every step applies:\n${p.body.trim()}`;
+// A job has one tool. Every place a procedure shows, its tool shows first, so nobody builds a second way.
+export function oneTool(p) {
+  return p.tool ? `THE ONE TOOL for this job: ${p.tool}. Use only it. A lesson about this job goes into it, never into a second tool, template or step.` : '';
+}
+
+// A product page converted to a spec reads as its generated spec everywhere a page is printed whole.
+function pageBody(root, cfg, p) {
+  if (!p.spec || !root) return p.body.trim();
+  const {rules, tagged} = specLines(root, cfg, p.spec);
+  return [...rules, ...tagged].join('\n').split('\n').slice(0, 24).join('\n') + `\n(all of it: recollector spec ${p.spec})`;
+}
+function procedureSteps(p, root = '', cfg = null) {
+  const t = oneTool(p);
+  return `PROCEDURE ${p.id} (${p.title}) governs this.${t ? ` ${t}` : ''} Every step applies:\n${pageBody(root, cfg, p)}`;
 }
 
 export function toolCallText(input) {
@@ -4844,17 +5376,90 @@ export function toolCallText(input) {
 }
 
 const PRE_REPEAT_MS = 10 * 60 * 1000;
+// Work done often becomes one tool at once. This is Recollector's own rule, the same in every project. The tool hook sees every command, so it counts what agents run: a script, or the same long hand-made command.
+// The third run in a day that no playbook's tool covers prints one line saying to make it the job's tool, and health counts
+// what is still uncovered. A test run and Recollector's own commands are never counted.
+const REPEAT_RUNS = 3, REPEAT_HOURS = 24;
+const INTERPRETERS = new Set(['bash', 'sh', 'node', 'python', 'python3', 'bun', 'deno']);
+const WRAPPERS = new Set(['timeout', 'nohup', 'env', 'time', 'exec', 'setsid', 'nice']);
+// The scripts a shell command runs: each segment's program, past env assignments and wrappers, when it is an interpreter
+// with a script file or a script path itself. `cat x.sh` reads a script and runs none. A test run is never counted.
+export function scriptsRun(command) {
+  const out = new Set(), text = String(command);
+  if (/\s--test\b/.test(text)) return [];
+  for (const segment of text.split(/&&|\|\||[;&|\n()]/)) {
+    const tokens = segment.trim().split(/\s+/).filter(Boolean);
+    while (tokens.length && (/^[A-Za-z_]\w*=/.test(tokens[0]) || WRAPPERS.has(tokens[0]) || /^\d+[smh]?$/.test(tokens[0]))) tokens.shift();
+    if (!tokens.length) continue;
+    let path = '';
+    if (INTERPRETERS.has(tokens[0].replace(/^.*\//, ''))) path = tokens.slice(1).find(t => !t.startsWith('-')) || '';
+    else if (/\//.test(tokens[0])) path = tokens[0];
+    path = path.replace(/^["']|["']$/g, '');
+    if (!/\.(?:sh|mjs|cjs|js|py)$/.test(path) || /node_modules|\.test\.(?:mjs|js)$|\brecollector\.mjs$/.test(path)) continue;
+    out.add(path.replace(/^\.\//, ''));
+  }
+  return [...out];
+}
+// A hand-made command an agent may be repeating: three or more steps and 120 characters or more, with quoted text, hashes and
+// numbers made general so the same labor on another commit counts as the same. A heredoc counts by its first line.
+export function commandShape(command) {
+  let text = String(command).trim();
+  if (/<</.test(text)) text = text.split('\n')[0];
+  if (/\s--test\b|\brecollector\.mjs\b/.test(text) || text.length < 120 || text.split(/&&|\|\||[;|\n]/).filter(x => x.trim()).length < 3) return null;
+  return text.replace(/'[^']*'|"(?:[^"\\]|\\.)*"/g, 'Q').replace(/\b[0-9a-f]{7,40}\b/g, 'H').replace(/\d+/g, 'N').replace(/\s+/g, ' ').slice(0, 300);
+}
+function hookStampFile(root) { return beforeStampFile(root).replace(/recollector-before\.tsv$/, 'recollector-hooks.tsv'); }
+function commandsFile(root) { return beforeStampFile(root).replace(/recollector-before\.tsv$/, 'recollector-commands.tsv'); }
+const REPEAT_SHAPE = 'shape:';
+export function repeatedUnnamed(root, cfg, procText = null) {
+  const file = commandsFile(root);
+  if (!existsSync(file)) return [];
+  const since = Date.now() - REPEAT_HOURS * 3600e3, counts = new Map();
+  for (const line of readFileSync(file, 'utf8').split('\n')) {
+    const [at, path] = line.split('\t');
+    if (!path || !(Date.parse(at) >= since)) continue;
+    counts.set(path, (counts.get(path) || 0) + 1);
+  }
+  const text = procText ?? loadProcedures(root, cfg).items.map(p => p.rawText || `${JSON.stringify(p.meta || {})}\n${p.body || ''}`).join('\n');
+  // A script is covered when a playbook names it. A repeated command is covered when every script it runs is named, and a
+  // command that runs no script is never covered: it is labor waiting for its tool.
+  const covered = path => {
+    if (!path.startsWith(REPEAT_SHAPE)) return text.includes(basename(path));
+    const scripts = scriptsRun(path.slice(REPEAT_SHAPE.length));
+    return scripts.length > 0 && scripts.every(s => text.includes(basename(s)));
+  };
+  return [...counts].filter(([path, n]) => n >= REPEAT_RUNS && !covered(path)).map(([path, n]) => ({path, n}));
+}
+const repeatName = path => path.startsWith(REPEAT_SHAPE) ? `the command \`${clip(path.slice(REPEAT_SHAPE.length), 110)}\`` : path;
+function noteRepeats(root, cfg, input) {
+  const command = input.tool_input?.command || '';
+  const shape = commandShape(command);
+  const keys = [...scriptsRun(command), ...(shape ? [REPEAT_SHAPE + shape] : [])];
+  if (!keys.length) return '';
+  const file = commandsFile(root), at = new Date().toISOString();
+  try { appendFileSync(file, keys.map(p => `${at}\t${p}`).join('\n') + '\n'); } catch { return ''; }
+  const hits = repeatedUnnamed(root, cfg).filter(r => keys.includes(r.path) && r.n === REPEAT_RUNS);
+  return hits.map(r => `REPEATED WORK: ${repeatName(r.path)} ran ${r.n} times in ${REPEAT_HOURS} hours and no playbook's tool covers it. Recollector: work done often becomes the job's one tool, that turn. Make it now (in the tools folder, named on its playbook's tool: line), or use the tool its playbook already names.`).join('\n');
+}
+
 function hookPre(root, cfg, input) {
+  const repeats = noteRepeats(root, cfg, input);
   const hits = proceduresOn(root, cfg, toolCallText(input));
-  if (!hits.length) return;
+  if (!hits.length) {
+    if (repeats) console.log(JSON.stringify({hookSpecificOutput: {hookEventName: 'PreToolUse', additionalContext: repeats}}));
+    return;
+  }
   const file = beforeStampFile(root).replace(/recollector-before\.tsv$/, 'recollector-pre-shown.json');
   let shown = {};
   try { shown = JSON.parse(readFileSync(file, 'utf8')); } catch {}
   const nowMs = Date.now(), fresh = hits.filter(p => !(nowMs - (shown[p.id] || 0) < PRE_REPEAT_MS));
-  if (!fresh.length) return;
+  if (!fresh.length) {
+    if (repeats) console.log(JSON.stringify({hookSpecificOutput: {hookEventName: 'PreToolUse', additionalContext: repeats}}));
+    return;
+  }
   for (const p of fresh) shown[p.id] = nowMs;
   try { writeFileSync(file, JSON.stringify(shown)); } catch {}
-  const context = fresh.map(procedureSteps).join('\n\n');
+  const context = [repeats, ...fresh.map(procedureSteps)].filter(Boolean).join('\n\n');
   console.log(JSON.stringify({hookSpecificOutput: {hookEventName: 'PreToolUse', additionalContext: context.slice(0, HOOK_BUDGET)}}));
 }
 
@@ -4866,6 +5471,8 @@ async function cmdHook(root, cfg, sub, flags = {}) {
     if (!input || typeof input !== 'object') input = {prompt: raw};
   }
   const lane = laneConfig(cfg, flags.lane, root);
+  // Each hook leaves a stamp in this clone when it runs, so health can tell from evidence whether this machine's hooks work.
+  try { appendFileSync(hookStampFile(root), `${sub}\t${new Date().toISOString()}\n`); } catch {}
   if (sub === 'tool') return hookTool(root, cfg, lane, input);
   if (sub === 'pre') return hookPre(root, cfg, input);
   if (sub === 'start') {
@@ -4881,9 +5488,9 @@ async function cmdHook(root, cfg, sub, flags = {}) {
     const head = loadFundamentals(root, cfg).map((line, i) => `${i + 1}. ${line}`);
     const allDecs = loadDecisions(root, cfg).items;
     const mission = activeMission(allDecs, loadWords(root, cfg).byCite, cfg);
-    const top = ['FUNDAMENTALS:', ...head, ...(mission ? [clip(mission.title.replace(/^MISSION:?\s*/i, 'MISSION: '), 400)] : []), ''];
+    const top = [...recollectorRuleLines(), 'FUNDAMENTALS (this project):', ...head, ...(mission ? [clip(mission.title.replace(/^MISSION:?\s*/i, 'MISSION: '), 400)] : []), ''];
     const used = top.join('\n').length + 400;
-    for (const l of [...top, ...withinBudget(laneBoard(root, cfg, lane, {compact: true}), HOOK_BUDGET - used, lane)]) console.log(l);
+    for (const l of [...top, ...withinBudget(laneBoardFit(root, cfg, lane, Math.min(HEALTH_LIMITS.boardBytes, HOOK_BUDGET - used)), HOOK_BUDGET - used, lane)]) console.log(l);
     writeBoardShown(root);
     const source = String(input.source || 'startup');
     if (source === 'startup') {
@@ -4899,7 +5506,10 @@ async function cmdHook(root, cfg, sub, flags = {}) {
     const skipped = [].concat(cfg.raw.hookSkip || []).some(pattern => new RegExp(pattern, 'i').test(text));
     if (!text || text.startsWith('/') || skipped) return;
     const relay = isRelayPrompt(text);
-    const cite = withRecordsLock(root, () => cmdWord(root, cfg, {source: relay ? 'relay' : 'prompt', ...(isCorrection(text) ? {tags: 'correction'} : {})}, [text], true));
+    // The lane of the lead the owner sent it to, so only that lead's board lists it as the owner's newest words, and another
+    // lead never starts work that was sent to someone else.
+    const toLane = process.env.RECOLLECTOR_LANE || readMyLane(root);
+    const cite = withRecordsLock(root, () => cmdWord(root, cfg, {source: relay ? 'relay' : 'prompt', ...(toLane ? {lane: toLane} : {}), ...(isCorrection(text) ? {tags: 'correction'} : {})}, [text], true));
     const allDecs = loadDecisions(root, cfg).items;
     const wordsByCite = loadWords(root, cfg).byCite;
     const workItems = loadWork(root, cfg).items;
@@ -4910,10 +5520,10 @@ async function cmdHook(root, cfg, sub, flags = {}) {
     if (!lane) printFundamentals(root, cfg);
     if (mission) console.log(clip(mission.title.replace(/^MISSION:?\s*/i, 'MISSION: '), 160));
     if (lane) {
-      // The board when he asks how it goes, names the lane's work, or it has not been shown for two hours. One line otherwise.
+      // The board when the owner asks how it goes, names the lane's work, or it has not been shown for two hours. One line otherwise.
       const re = laneWordsMatch(lane);
       if (!relay && (STATUS_ASK.test(text) || (re && re.test(text)) || boardShownAgoMs(root) > 2 * 3600000)) {
-        for (const l of withinBudget(laneBoard(root, cfg, lane, {compact: true}), HOOK_BUDGET - 1500, lane)) console.log(l);
+        for (const l of withinBudget(laneBoardFit(root, cfg, lane, Math.min(HEALTH_LIMITS.boardBytes, HOOK_BUDGET - 1500)), HOOK_BUDGET - 1500, lane)) console.log(l);
         writeBoardShown(root);
       } else {
         const items = laneItems(root, cfg, lane);
@@ -4925,12 +5535,12 @@ async function cmdHook(root, cfg, sub, flags = {}) {
     }
     const found = findDecisions(root, cfg, text, {decisions: allDecs, wordsByCite, minScore: HOOK_DECISION_SCORE}).filter(d => d.id !== mission?.id).slice(0, lane ? 2 : 3);
     if (found.length) {
-      // A decision's title is an agent's line. Only the quoted words are his: say as his only what the quote holds.
-      console.log('RECORDED DECISIONS (the line is ours, the quote is his):');
+      // A decision's title is an agent's line. Only the quoted words are the owner's: say as theirs only what the quote holds.
+      console.log("RECORDED DECISIONS (the line is ours, the quote is the owner's):");
       for (const d of found) {
         console.log(`- ${clip(d.title, 140)}`);
         const w = (d.words || []).map(c => wordsByCite.get(c)).find(x => x && x.source !== 'relay');
-        if (w) console.log(`  his words ${shortStamp(w.time || w.date)}: "${clip(w.quote.replace(/\s+/g, ' '), 200)}"`);
+        if (w) console.log(`  their words ${shortStamp(w.time || w.date)}: "${clip(w.quote.replace(/\s+/g, ' '), 200)}"`);
       }
     }
     const nowZ = nowInZone(cfg);
@@ -4945,10 +5555,11 @@ async function cmdHook(root, cfg, sub, flags = {}) {
     }
     if (isCorrection(text)) {
       for (const p of proceduresFor(root, cfg, text, lane ? 1 : 2)) {
-        console.log(`HOW WE DO IT (${p.file}: follow every step before you act on this message):\n  ${p.body.trim().split('\n').map(l => clip(l, 320)).join('\n  ')}`);
+        if (oneTool(p)) console.log(oneTool(p));
+        console.log(`HOW WE DO IT (${p.file}: follow every step before you act on this message):\n  ${pageBody(root, cfg, p).split('\n').map(l => clip(l, 320)).join('\n  ')}`);
       }
       markLesson(root, {cite});
-      console.log(`CORRECTION: find the procedure this mistake belongs to (\`recollector brief <topic>\`), add the line that would have prevented it, dated, then fix it.`);
+      console.log(`CORRECTION: the lesson goes where it is read first, then the fix: \`recollector decide "<the rule>" --words ${cite} --into <playbook>:<step>\`, or a line of the job's tool with a test.`);
     }
     if (!relay) console.log(`Decides something? recollector decide "<one line>" --words ${cite}`);
     return;
