@@ -1,5 +1,32 @@
 # Changelog
 
+## 2.0.0 (2026-12-08)
+
+- `recollector orders` lists the person's requests no item, decision or note holds, and `now` prints them. `recollector owed`
+  lists product rules no test checks yet, marked OWED in specs and briefs.
+- Every hook path stays fast on large records: `hook start`, `hook prompt`, `board sync` and `now` run in about a second
+  to two and a half seconds where 1.x could take minutes.
+- `before` prints the steps and decisions a draft touches, focused on its sentences, and warns about a figure in
+  `decide --words` that the person never said.
+- The cite check never stops a correct draft: a quote clipped with `...`, an approximate time and a label quoted from a
+  record all pass, and a spec keeps each quote's cite whole.
+- Shared zips sent twice or rebuilt are caught before they go.
+
+### Also in 2.0.0
+
+- Recollector is now one small core with zero dependencies (`core.mjs`) and plug-ins you turn on: `claude-code` (hooks),
+  `mail` (team mail), `billing-guard`, `packets`, `deploy-notes` and `budgets`. The core never imports a plug-in.
+- Five records (words, decisions, procedures, specs, work) and five verbs (`brief`, `before`, `decide`, `item`, `board`).
+- `init` turns the billing guard on by default and says so. It refuses starting a Fable session or any session at
+  `xhigh` or `max` effort and allows Sonnet and Opus at `medium` or `high`.
+- `board` puts YOUR MOVES first, and shows `STALE` for items past due or quiet too long and `PROOF ON BRANCH: close it`
+  for an open item whose proof commit is already home.
+- `packets` counts a packet as launched five minutes after the person next writes, never at the send time, and counts a
+  shared zip as on their machine once they have written after it was sent.
+- `shipped` in a shallow clone deepens the home branch before it calls a commit NOT SAVED, and `shipped --list` stamps
+  the rows that are now home.
+- The README is written for someone new to the tool.
+
 ## 1.2.0 (2026-12-06)
 
 - Recollector's seven rules print first in every project, each carried by something the tool runs.

@@ -49,6 +49,8 @@ describe('recollector standalone CLI', () => {
     const cfgPath = join(root, 'records', 'config.json');
     mkdirSync(join(root, 'records'), {recursive: true});
     writeFileSync(cfgPath, JSON.stringify({...(existsSync(cfgPath) ? JSON.parse(readFileSync(cfgPath, 'utf8')) : {}), guard: 'create_session'}, null, 2));
+    assert.match(runCmd(root, ['health', '--quick'], false, {HOME: root}).stdout, /ok\s+the guard against what bills the owner, missing from settings: 0/);
+    rmSync(join(root, '.claude', 'settings.json'), {force: true});
     assert.match(runCmd(root, ['health', '--quick'], false, {HOME: root}).stdout, /OVER\s+the guard against what bills the owner, missing from settings: 1/);
     mkdirSync(join(root, '.claude'), {recursive: true});
     writeFileSync(join(root, '.claude', 'settings.json'), JSON.stringify({hooks: {PreToolUse: [{matcher: 'mcp__remote__create_session|Agent', hooks: [{type: 'command', command: 'true'}]}]}}));
@@ -163,17 +165,25 @@ describe('recollector standalone CLI', () => {
     runCmd(root, ['word', '--tags', 'other', 'unrelated words']);
     const out = runCmd(root, ['spec', 'editor']).stdout;
     assert.match(out, /^SPEC editor/);
-    assert.match(out, /- The editor opens offline from one file \[the-editor-opens-offline-from-one-file, words [\d-]+ [\d:]+[^\]]*\]\n    "the editor opens offline from one file"/);
+    assert.match(out, /- OWED The editor opens offline from one file \[the-editor-opens-offline-from-one-file, words [\d-]+ [\d:]+[^\]]*, no test checks it yet\]\n    "the editor opens offline from one file"/);
     assert.match(out, /- Paste keeps tables \[paste-keeps-tables, lead's call, test: tests\/paste.test.mjs\]/);
     assert.match(out, /THE PERSON'S WORDS ON IT:\n- [^\n]*"tables should paste as tables"/);
     assert.doesNotMatch(out, /unrelated words/);
-    assert.match(runCmd(root, ['spec']).stdout, /- editor: 2 rules and rulings/);
+    assert.match(runCmd(root, ['spec']).stdout, /- editor: 2 rules and rulings, 1 OWED \(recollector owed editor\)/);
     // A rule can belong to two products: a second --spec adds, never replaces
     runCmd(root, ['decide', '--name', 'paste-keeps-tables', '--spec', 'reader']);
     assert.match(readFileSync(join(root, 'records', 'decisions', 'paste-keeps-tables.md'), 'utf8'), /^spec: editor, reader$/m);
     assert.match(runCmd(root, ['spec', 'reader']).stdout, /Paste keeps tables/);
     assert.match(runCmd(root, ['spec', 'editor']).stdout, /Paste keeps tables/);
     assert.match(runCmd(root, ['spec', 'nothing'], true).stderr, /no spec for "nothing"/);
+    // A long (300+ char) decision quote clips the quote text while keeping its cite intact so `before` passes on the spec
+    const longQuote = 'every offline document must open cleanly from a single file with zero network calls and preserve every embedded image drawing table heading code block footnote and metadata entry across desktop mobile and browser environments without asking the user to install anything extra or upload their private notes anywhere else on the web';
+    assert.ok(longQuote.length >= 300);
+    const longCite = /recorded (\S+)/.exec(runCmd(root, ['word', longQuote]).stdout)[1];
+    runCmd(root, ['decide', 'Long quote stays whole with its cite', '--name', 'long-quote-rule', '--words', longCite, '--spec', 'editor']);
+    const longSpec = runCmd(root, ['spec', 'editor']).stdout;
+    assert.ok(longSpec.includes(`(${longCite}`), `expected intact cite ${longCite} in spec:\n${longSpec}`);
+    assert.match(runCmd(root, ['before', '--kind', 'packet', longSpec]).stdout, /PASS/);
     // A product page's names gather every word of the person's that says one, untagged, from the sentence that names it
     writeFileSync(join(root, 'records', 'procedures', 'product-shrink.md'),
       '---\nid: product-shrink\ntitle: What Shrink is\nwhen: shrink\nnames: Shrink App, shrink.site\nspec: shrink\n---\nGenerated: recollector spec shrink\n');
@@ -382,7 +392,8 @@ describe('recollector standalone CLI', () => {
     assert.doesNotMatch(runCmd(root, ['check']).stdout, /WARN:/);
     assert.ok(!existsSync(join(root, 'records', 'config.json')));
     assert.ok(!existsSync(join(root, '.github')));
-    assert.ok(!existsSync(join(root, '.claude')));
+    const settingsRaw = existsSync(join(root, '.claude', 'settings.json')) ? readFileSync(join(root, '.claude', 'settings.json'), 'utf8') : '';
+    assert.doesNotMatch(settingsRaw, /recollector hook (?:start|prompt|send|stop)/);
   });
 
   it('starter init keeps existing and edited procedures while restoring missing starters', () => {
