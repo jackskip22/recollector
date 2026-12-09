@@ -7,14 +7,14 @@ import {
   CLOCK_GRACE_MS, CLOSED_STATUSES, COMMON, DATE_PAREN_RE, DECISION_KEY_ORDER, DEFAULT_STATUSES,
   FUNDAMENTAL_WORDS, FUNDAMENTALS_MAX, PROCEDURE_KEY_ORDER, PROCEDURE_STEPS_MAX, RULE_STOP,
   RULE_WORD_RE, TIME_FLAGS, TRIAGE_STALE_HOURS, WORK_KEY_ORDER, activeMission, beforeReport,
-  behindLines, checkProofs, citedWords, citedWordsTime, clearLesson, clip, cmdBefore, cmdBoard,
+  behindLines, checkProofs, citedWords, citedWordsTime, clip, cmdBefore, cmdBoard,
   cmdBrief, cmdDecide, cmdItem, cmdSpec, compareDecisionsNewestFirst, decisionCitedMs, decisionDate,
   decisionUpdatedMs, detectDraftKind, draftQuestions, escRegex, extractCitedWordIds,
   extractLatestDateFromText, fail, findDecisions, findRecord, formatAge, formatList, getClockParts,
   gitStateFile, hasPersonCite, isLiveWork, isMissionDecision, isRelayPrompt, isValidYmd,
-  laneBoardFit, laneGoals, latestItemTimestamp, lessonOwed, loadConfig as loadCoreConfig,
+  laneBoardFit, laneGoals, latestItemTimestamp, loadConfig as loadCoreConfig,
   loadDecisions, loadFundamentals, loadProcedures, loadWords, loadWork, myLaneFile,
-  normalizeStatus, noteClock, nowInZone, onMatchers, oneTool, optionBody, optionText, owedLine,
+  normalizeStatus, noteClock, nowInZone, onMatchers, oneTool, optionBody, optionText, 
   parseDue, parseDurationMs, parseFrontMatter, parseList, parseTimestamp, posix, printProcedure,
   procedureScopes, proceduresOn, proofsOnBranch, readRecords, recordSlug, redactKeys, rejectInventedTimeFlags,
   repoPath, searchTerms, searchText, serializeFrontMatter, slugify, specLines, splitProseSentences,
@@ -53,6 +53,7 @@ import {
 } from './plugins/claude-code.mjs';
 import {cmdDeployNotes, deployNotes} from './plugins/deploy-notes.mjs';
 import {cmdMail, ensureMailGuardWorkflow, mailAlertLines, mailConfig} from './plugins/mail.mjs';
+import {cmdReconcile, freshReconcile, reconcileBoardLine, reconcileCount, reconcileLines} from './reconcile.mjs';
 import {
   buildPacket, checkPacketInputs, cmdPackets, cmdSettled, fileReturn, inspectFindingsSection,
   isSharedZipOnMachine, keepAssessed, packetBoardLines, packetLaunchState, parseSharedSent,
@@ -86,7 +87,7 @@ export const RECOLLECTOR_RULES = [
   "Only the owner's recorded words approve anything. Newest words win. Cite them, never put words in their mouth.",
   'Times, hashes, cites and done come from tools, never typed.',
   'One tool per job. Work done three times becomes its tool that turn, named on its playbook. A lesson becomes a line of the tool.',
-  'A rule lives in one playbook and prints when its job runs. An order is held by an item, and a product rule by a test.',
+  'A procedure is a concise summary of how a job is done, rewritten when the job changes. Decisions stay in the records with the words behind them. An order is held by an item, and a product rule by a test.',
   'Done is evidence: a commit on its home branch, a green run, a file the person has. What ships is built from its home branch.',
   'Never idle. A stopped job moves at once. A wait is a watcher.',
   'What bills the owner and what people see change only on their words.',
@@ -102,8 +103,10 @@ function printFundamentals(root, cfg, {rules = false} = {}) {
 }
 
 export function redactSecrets(text, cfg) {
-  let out = String(text).replace(/\b(?:sk-|AIza|gh[pousr]_|github_pat_|xox[abprs]-)[A-Za-z0-9_-]{12,}|\b[A-Za-z0-9]{32,}\b/g, m =>
-    /^(?:sk-|AIza|gh[pousr]_|github_pat_|xox)/.test(m) || (/[a-z]/.test(m) && /[A-Z]/.test(m) && /\d/.test(m)) ? '[key removed]' : m);
+  // 4/0A...: a Google sign-in code (agy's). One reached NX5's words log on 8 Dec and its unpushable commits held the host
+  // in a stop-hook loop for three hours.
+  let out = String(text).replace(/\b(?:sk-|AIza|gh[pousr]_|github_pat_|xox[abprs]-|4\/0A)[A-Za-z0-9_-]{12,}|\b[A-Za-z0-9]{32,}\b/g, m =>
+    /^(?:sk-|AIza|gh[pousr]_|github_pat_|xox|4\/0A)/.test(m) || (/[a-z]/.test(m) && /[A-Z]/.test(m) && /\d/.test(m)) ? '[key removed]' : m);
   for (const pat of [].concat(cfg?.raw?.secretPatterns || [])) out = out.replace(new RegExp(pat, 'g'), '[key removed]');
   return out;
 }
@@ -394,9 +397,8 @@ function buildAgentsSection(withMail) {
     '- Before a task, run `recollector brief <the task>` and follow what it prints. Before you ask the user anything, run `recollector brief <your question>`, and if they already answered, use that answer.',
     '- Nothing leaves you unchecked: write anything going to the user or another agent (a message, a mail, a prompt, a file) as a draft and run `recollector before <draft>`. It stops only when the draft breaks a rule (a leaked key, a forbidden command or phrase, a public-text rule, a question a live decision already answers, or a positively asserted procedure prohibition) and shows other related rules as non-blocking reminders. Change a violating draft, or rerun with `--ok "<why it obeys>"` for a real exception. Send exactly what passed. Where the harness has hooks, `recollector hook send` and `hook stop` run the same check.',
     "- The user's messages are recorded as they arrive where the hooks are installed. Otherwise record their exact words yourself (`word`). Say in one line what a word decides (`note`), and open anything to do (`item`, with who does it and when it is done). Treat ideas and findings from anywhere, other agents and reports included, the same way: work, a note, or a recorded decision not to, with the reason.",
-    '- When the user corrects you or something goes wrong, the lesson goes into the how-to it came from (`procedure`) that turn, before you fix the thing itself, so no agent repeats it. When the lesson forbids something, write it as a never or only line: `before` then shows it beside every draft it touches. Add no check that refuses: the hooks show the goal, the procedures a message touches and the person\'s words, and you act on them.',
+    "- A procedure is a concise summary of how a job is done. When the user corrects you, fix the thing, and if it changes how the job is done, rewrite that step (`procedure`) so the procedure stays a concise summary: no dates, quotes or stories in it. The user's words and decisions stay in the records (`decide`) and are never copied into procedures.",
     "- A note, title or summary an agent writes is never the user's words. Quote them verbatim and never attribute to them a figure or rule they did not say.",
-    "- Every decision of the user's goes into the procedure for the work that could break it, the turn you record it, without being asked.",
     "- Keep to the user's order: read the goal and the parked items every turn. Work they put after something else is an item with `--status parked` saying what it waits for, and `before` names it beside any draft that touches it.",
     '- Before you stop, act on the loose ends `now` lists and update `HANDOFF.md` to how things stand.',
     "- Only the user's own recorded words count as their approval. Keep the records short and true, and close what is done.",
@@ -749,9 +751,8 @@ export function looseEnds(root, cfg, now, items, words, preloaded = null) {
   arrivalEnds.sort((a, b) => a.epochMs - b.epochMs || a.text.localeCompare(b.text));
   ends.push(...arrivalEnds);
 
-  for (const {newer, older, topics} of sameTopicConflicts(decisions, wordsByCite, cfg)) {
-    ends.push({kind: 'conflict', text: `two live decisions on ${topics.join(', ')}: ${newer.id}${decisionDate(newer) ? ` (${decisionDate(newer)})` : ''} and ${older.id}${decisionDate(older) ? ` (${decisionDate(older)})` : ''}: recollector decide --name ${newer.id} --supersedes ${older.id} (or --beside ${older.id})`});
-  }
+  // Two live decisions on one topic are usually both true (550 such pairs hid 32 real replacements, 9 Dec): reconcile's
+  // MAY BE REPLACED lists the close ones instead.
   const parked = items.filter(w => w.status === 'parked' && !/\d{4}-\d{2}-\d{2}#w-|\bw-\d{8}-\d+/.test(w.rawText || `${w.body || ''}\n${Object.values(w.meta || {}).join('\n')}`));
   if (parked.length) ends.push({kind: 'parked', text: `parked without the user's word: ${parked.length} item${parked.length === 1 ? '' : 's'} (e.g. ${parked.slice(0, 3).map(w => w.id).join(', ')}): recollector item update ${parked[0].id} --words <cite>`});
   const rank = {conflict: 0, uncited: 1, silent: 2, unassessed: 3, overdue: 4, untouched: 5, unmerged: 6, parked: 7};
@@ -854,8 +855,6 @@ async function cmdNow(root, cfg, flags) {
     for (const l of shippedLines(unsaved)) console.log(l);
     const over = healthRows(root, cfg, {...healthOpts(), pre: {wordsData, work: workItems, decisions: allDecisions, procs: procedureItems, unsaved}}).filter(r => r.over);
     if (over.length) console.log(clip(`HEALTH: ${over.length} over their limit (${over.map(r => r.measure.replace(/ \(.*$/, '')).join(', ')}): recollector health`, 300));
-    const owed = lessonOwed(root, cfg);
-    if (owed) console.log(clip(owedLine(owed), 220));
     const ends = looseEnds(root, cfg, now, workItems, recentWords, {procedureItems, gitState, decisions: allDecisions, wordsByCite: wordsData.byCite});
     if (ends.length) {
       console.log(`LOOSE ENDS (${ends.length}):`);
@@ -864,6 +863,9 @@ async function cmdNow(root, cfg, flags) {
       if (old.length) console.log(oldUncitedLine(old.length));
       if (ends.length > shown.length + old.length) console.log(`  + ${ends.length - shown.length - old.length} more: recollector now --full`);
     }
+    // What slipped through, without anyone asking: in place for an agent that runs now, in the background inside a hook.
+    const rec = freshReconcile(root, cfg, {background: Boolean(flags.hook)});
+    if (reconcileCount(rec)) for (const l of reconcileLines(rec, {full: flags.full === true}).slice(0, flags.full === true ? undefined : 16)) console.log(l);
     const rank = w => (late(w) ? 0 : 1) + (hoursSince(w) > TRIAGE_STALE_HOURS[w.priority || 'P2'] ? 0 : 2);
     const order = [...live].sort((a, b) => String(a.priority || 'P3').localeCompare(String(b.priority || 'P3')) || rank(a) - rank(b) || hoursSince(b) - hoursSince(a));
     console.log(`OPEN (${live.length}):`);
@@ -901,8 +903,6 @@ async function cmdNow(root, cfg, flags) {
     }
     for (const {label, total, notDone} of [...releaseCounts.values()].sort((a, b) => b.label.localeCompare(a.label))) console.log(`${label}: ${total} in scope, ${notDone} not done`);
   }
-  const owed = lessonOwed(root, cfg);
-  if (owed) console.log(owedLine(owed));
   const tally = beforeTally(root);
   if (tally.passed + tally.stopped + tally.waved) console.log(`BEFORE (24h): ${tally.passed} passed, ${tally.stopped} stopped, ${tally.waved} waved through with --ok${tally.by.size ? `. Stops by procedure: ${[...tally.by].sort((a, b) => b[1] - a[1]).map(([id, n]) => `${id} ${n}`).join(', ')}` : ''}${tally.wavedBy.size ? `. Waved with --ok: ${[...tally.wavedBy].sort((a, b) => b[1] - a[1]).map(([id, n]) => `${id} ${n}`).join(', ')}` : ''}`);
   if (cfg.state && !flags.nostate) {
@@ -1133,7 +1133,6 @@ function cmdNote(root, cfg, flags, pos) {
   if (note) { assertCites(root, cfg, note); set('note', note); }
   if (flags.supersedes !== undefined) { const old = parseList(optionText(flags.supersedes)); citedWords(root, cfg, old); set('supersedes', formatList(old)); }
   writeFileAtomic(file, lines.join('\n'));
-  if (flags['no-lesson']) clearLesson(root);
   console.log(`noted ${cite}`);
   if (note.length > 90) console.warn('Warning: now clips a note over 90 characters. Say it in fewer words.');
 }
@@ -1693,6 +1692,7 @@ const claudeHookOpts = () => ({
   sessionStartLines,
   matchingOrders,
   orderLine,
+  reconcileLine: (root, cfg) => reconcileBoardLine(root, freshReconcile(root, cfg, {background: true})),
 });
 
 // ── Usage & entrypoint ───────────────────────────────────────────────────────
@@ -1758,6 +1758,7 @@ export async function main(argv = process.argv.slice(2), opts = {}) {
       case 'spec': return cmdSpec(root, config(), flags, rest);
       case 'orders': return cmdOrders(root, config(), flags);
       case 'owed': return cmdOwed(root, config(), flags, rest);
+      case 'reconcile': return cmdReconcile(root, config(), flags);
       case 'before': return cmdBefore(root, flags.stamped !== undefined ? null : config(), flags, rest, legacyBeforeHooks);
       case 'now': return await cmdNow(root, config(), flags);
       case 'tidy': return locked(cfg => cmdTidy(root, cfg, flags));

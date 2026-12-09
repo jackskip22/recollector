@@ -20,7 +20,8 @@ const GENERIC_UPPER = new Set([
   'TODO', 'WIP', 'NOTE', 'NEXT', 'PASS', 'FAIL', 'FAULT', 'STALE', 'HEAD', 'README', 'CHANGELOG', 'REPORT',
   'OVERDUE', 'OPEN', 'DONE', 'OK', 'NO', 'YES', 'FINISHED', 'LANDED', 'ACTIVITY', 'WAITING', 'BLOCKED',
   'RUNNING', 'QUEUED', 'PARKED', 'DRAFT', 'SENT', 'FILED', 'MERGED', 'PUSHED', 'GREEN', 'RED', 'NONE',
-  'TRUE', 'FALSE', 'NULL', 'BASE', 'ROOT', 'MAIN', 'TIP', 'FIX',
+  'TRUE', 'FALSE', 'NULL', 'BASE', 'ROOT', 'MAIN', 'TIP', 'FIX', 'LANE', 'LANES', 'PACKET', 'CARBON', 'BRIEF',
+  'BUILD', 'TEST', 'TESTS', 'MISSION', 'BOARD', 'RETURN', 'RELEASE', 'PRO',
 ]);
 const GENERIC_HYPHEN = new Set([
   'follow-up', 'end-to-end', 'step-by-step', 'self-check', 're-run', 'non-blocking', 'well-known',
@@ -139,6 +140,8 @@ export function extractNextTargets(nextText, cfg = null) {
     const t = m[2].replace(/[.,;:!?)]+$/, '');
     const low = t.toLowerCase();
     if (WAIT_FILLER.has(low)) continue;
+    // A bare version (9.0, v1.3.0) names a release, and any log line that mentions the number would match it.
+    if (/^v?\d+(?:\.\d+)+$/i.test(t)) continue;
     if (!explicitKind && !/[A-Z0-9/_-]/.test(t)) continue;
     if (COMMON.has(low) && !/[0-9/_-]|^[A-Z]{2,}|[a-z][A-Z]/.test(t)) continue;
     add(t, 'name');

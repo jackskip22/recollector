@@ -405,7 +405,7 @@ describe('Recollector 2.0 item 1: person words checked, not trusted (tool/cite.m
     assert.match(afterBadRes.stdout, /STOP: "invented promise never spoken" is not in the person's recorded words/);
   });
 
-  it('15. decide --words warns when title adds an unquoted numeric figure, and --supersedes rewrites the retired rule in its playbook home', () => {
+  it('15. decide --words warns when title adds an unquoted numeric figure, and --supersedes leaves procedures untouched', () => {
     const cite = /recorded (\S+)/.exec(runCli(root, ['word', 'focus on visual quality rather than gaming one metric']).stdout)[1];
     const warnRes = runCli(root, ['decide', 'Metric gap must stay within +0.25% of reference', '--name', 'metric-gap', '--words', cite], 0);
     assert.match(warnRes.stderr, /Warning: title includes figure\(s\) not in the cited words \(\+0\.25%\)/);
@@ -414,16 +414,10 @@ describe('Recollector 2.0 item 1: person words checked, not trusted (tool/cite.m
     const cleanRes = runCli(root, ['decide', 'Quota runs from 100% to 0%', '--name', 'quota-zero', '--words', citeWithFig], 0);
     assert.doesNotMatch(cleanRes.stderr, /title includes figure/);
 
-    // Superseding a decision with a playbook home rewrites the old rule in that playbook step
+    // A decision is never copied into a procedure, so superseding one leaves the procedure as it was
     runCli(root, ['procedure', '--title', 'Runners', '--when', 'runner, quota', '--body', '1. Check runner status.\n']);
     runCli(root, ['decide', 'Hold a 10% runner reserve before reset', '--name', 'old-reserve', '--into', 'runners:1'], 0);
-    const procBefore = readFileSync(join(root, 'records', 'procedures', 'runners.md'), 'utf8');
-    assert.match(procBefore, /Hold a 10% runner reserve before reset/);
-
-    const supRes = runCli(root, ['decide', 'Quota runs from 100% to 0% with no reserve', '--name', 'new-zero', '--words', citeWithFig, '--supersedes', 'old-reserve'], 0);
-    assert.match(supRes.stdout, /HOME: rewritten in runners:1/);
-    const procAfter = readFileSync(join(root, 'records', 'procedures', 'runners.md'), 'utf8');
-    assert.match(procAfter, /Quota runs from 100% to 0% with no reserve/);
-    assert.doesNotMatch(procAfter, /Hold a 10% runner reserve before reset/);
+    runCli(root, ['decide', 'Quota runs from 100% to 0% with no reserve', '--name', 'new-zero', '--words', citeWithFig, '--supersedes', 'old-reserve'], 0);
+    assert.equal(readFileSync(join(root, 'records', 'procedures', 'runners.md'), 'utf8').includes('reserve'), false);
   });
 });

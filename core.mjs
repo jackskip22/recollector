@@ -713,50 +713,6 @@ export function cmdBrief(root, cfg, flags, pos, hooks) {
 
 // ── Verb 2: decide ───────────────────────────────────────────────────────────
 
-function rewriteRuleHome(root, cfg, home, oldRule, newRule, now) {
-  const strip = r => r.replace(/[.\s]+$/, '');
-  if (home === 'charter') { const p = join(root, cfg.recordsDir, 'fundamentals.md'); if (existsSync(p)) writeFileAtomic(p, readFileSync(p, 'utf8').replace(strip(oldRule), strip(newRule))); return; }
-  const entry = findRecord(root, cfg, 'procedures', home.split(':')[0], loadProcedures);
-  if (!entry || !entry.body.includes(strip(oldRule))) { console.warn(`Warning: the old rule is not in ${home} as written: rewrite it there by hand`); return; }
-  writeFileAtomic(entry.absPath, serializeFrontMatter({...entry.meta, updated: now.stamp}, entry.body.replace(strip(oldRule), strip(newRule)), PROCEDURE_KEY_ORDER));
-  console.log(`HOME: rewritten in ${home}`);
-}
-
-function writeRuleHome(root, cfg, into, rule, words, cite, now) {
-  const cleanRule = rule.replace(/[.\s]+$/, ''), line = `${cleanRule}${words ? ` (${shortStamp(words.time || words.date)}, ${cite})` : ''}.`;
-  if (into === 'charter') {
-    const p = join(root, cfg.recordsDir, 'fundamentals.md'), have = loadFundamentals(root, cfg);
-    if (have.some(f => f.startsWith(rule.slice(0, 40)))) return 'charter';
-    if (have.length >= FUNDAMENTALS_MAX) fail(`the charter has ${have.length} fundamentals: merge or drop one in ${cfg.recordsDir}/fundamentals.md first, or put the rule in its playbook (--into <playbook>:<step>)`);
-    if (rule.split(/\s+/).length > FUNDAMENTAL_WORDS) fail(`a fundamental is ${FUNDAMENTAL_WORDS} words at most: say the fact shorter, or put the rule in its playbook`);
-    const text = existsSync(p) ? readFileSync(p, 'utf8') : '';
-    writeFileAtomic(p, `${text}${text && !text.endsWith('\n') ? '\n' : ''}- ${cleanRule}.\n`);
-    return 'charter';
-  }
-  const [pid, stepText] = into.split(':'), found = findRecord(root, cfg, 'procedures', pid, loadProcedures);
-  if (!found) fail(`no playbook ${pid}: recollector brief <the job> names it`);
-  const entry = {...found, id: found.id || found.meta?.id || pid, body: found.body || ''}, lines = entry.body.split('\n');
-  const steps = lines.map((l, i) => [i, /^(\d+)\.\s/.exec(l)]).filter(([, m]) => m);
-  let body = entry.body, home;
-  if (stepText) {
-    const at = steps.find(([, m]) => m[1] === stepText);
-    if (!at) fail(`${entry.id} has no step ${stepText} (steps ${steps.map(([, m]) => m[1]).join(', ') || 'none'})`);
-    let last = (steps.find(([i]) => i > at[0])?.[0] ?? lines.length) - 1;
-    while (last > at[0] && !lines[last].trim()) last--;
-    const stepNow = lines.slice(at[0], last + 1).join('\n');
-    if (!stepNow.includes(cleanRule) && !(cite && stepNow.includes(cite))) lines[last] = `${lines[last].replace(/\s+$/, '')} ${line}`;
-    body = lines.join('\n'); home = `${entry.id}:${stepText}`;
-  } else {
-    const have = steps.find(([i]) => lines[i].includes(cleanRule));
-    if (have) return `${entry.id}:${have[1][1]}`;
-    if (steps.length >= PROCEDURE_STEPS_MAX) fail(`${entry.id} has ${steps.length} steps: name the step this rule changes (--into ${entry.id}:<step>), never a thirteenth`);
-    const n = steps.length ? Number(steps.at(-1)[1][1]) + 1 : 1;
-    body = `${body.replace(/\s+$/, '')}\n${n}. ${line}`; home = `${entry.id}:${n}`;
-  }
-  writeFileAtomic(entry.absPath, serializeFrontMatter({...entry.meta, words: formatList([...parseList(entry.meta.words), ...(cite ? [cite] : [])]), updated: now.stamp}, body, PROCEDURE_KEY_ORDER));
-  return home;
-}
-
 export function cmdDecide(root, cfg, flags, pos, opts = {}) {
   rejectInventedTimeFlags(flags);
   if (flags.chose !== undefined || flags.not !== undefined || flags.open !== undefined || flags.question !== undefined) return cmdDecideChoice(root, cfg, flags, pos, cmdDecide);
@@ -767,7 +723,9 @@ export function cmdDecide(root, cfg, flags, pos, opts = {}) {
   if (!prev && !title) fail(`decision not found: ${id}`);
   const cites = parseList(optionText(flags.words)), byCite = citedWords(root, cfg, cites), wordsMap = cites.length ? byCite : null, personCites = [];
   for (const c of cites) { if (byCite.get(c)?.source === 'relay') { console.warn(`Warning: ${c} is a relay (source: relay), not the person's words — not quoted`); continue; } personCites.push(c); }
-  const old = parseList(optionText(flags.supersedes)).map(o => slugify(o)).filter(o => o !== id);
+  const known = existsSync(dir) ? readdirSync(dir).filter(f => f.endsWith('.md')).map(f => f.slice(0, -3)) : [];
+  const resolveId = o => { if (known.includes(o)) return o; const hits = known.filter(k => k.startsWith(o)); if (hits.length === 1) return hits[0]; fail(`--supersedes ${o}: ${hits.length ? `starts ${hits.length} decisions (${hits.slice(0, 3).join(', ')})` : 'names no decision'}`); };
+  const old = parseList(optionText(flags.supersedes)).map(o => resolveId(slugify(o))).filter(o => o !== id);
   const topicsList = parseList(formatList([...parseList(prev?.meta.topics), ...parseList(optionText(flags.topics))])), topicSet = new Set(topicsList.map(t => t.toLowerCase()));
   const existingLive = loadDecisions(root, cfg).items.filter(d => d.status === 'live' && d.id !== id && !old.includes(d.id) && d.id !== 'charter');
   const sameTopicBefore = topicSet.size ? existingLive.filter(d => d.topics.some(t => topicSet.has(t.toLowerCase()))).sort((a, b) => compareDecisionsNewestFirst(a, b, wordsMap, cfg)) : [];
@@ -783,26 +741,35 @@ export function cmdDecide(root, cfg, flags, pos, opts = {}) {
   };
   if (flags.pin !== undefined) meta.pin = flags.pin === true || flags.pin === 'true' ? 'true' : '';
   if (flags.once !== undefined) meta.once = optionText(flags.once);
-  if (flags.spec !== undefined) meta.spec = formatList([...new Set([...parseList(meta.spec), slugify(optionText(flags.spec))])]);
+  if (flags.spec !== undefined) {
+    // --spec names the product page(s) a ruling belongs to (a procedure's spec: line), never the rule's text (9 Dec: a
+    // sentence given as --spec became eleven product names).
+    const given = parseList(optionText(flags.spec)).map(x => slugify(x)), known = new Set(loadProcedures(root, cfg).items.map(p => p.spec).filter(Boolean));
+    // A short new name may be a product page still to come. A long one is a rule written into the wrong flag.
+    const unknown = given.filter(x => !known.has(x) && x.split('-').length > 4);
+    if (unknown.length) fail(`--spec ${unknown.join(', ')}: names no product spec (known: ${[...known].sort().join(', ')}). The rule itself goes in the decision's line.`);
+    meta.spec = formatList([...new Set([...parseList(meta.spec), ...given])]);
+  }
   if (flags.test !== undefined) meta.test = optionText(flags.test);
   if (meta.spec && !personCites.length && !parseList(meta.words).length && !meta.test) fail(`a ruling on ${meta.spec} with no words of theirs names the test that proves it: --test <test file or name>`);
   delete meta.superseded_by;
   let body = flags.body !== undefined ? optionBody(flags.body) : (prev?.body.trim() || '');
   assertCites(root, cfg, `${title}\n${body}`);
-  for (const c of personCites) { const w = byCite.get(c); if (w && !body.includes(c)) body += `${body ? '\n\n' : ''}> "${clip(w.quote, 400)}" (${c}, ${w.time || w.date})`; }
+  // Every cite the decision holds keeps its quote, so a new --body never drops the words behind it.
+  const allCites = parseList(meta.words), quoted = allCites.length ? citedWords(root, cfg, allCites) : byCite;
+  for (const c of allCites) { const w = quoted.get(c); if (w && w.source !== 'relay' && !body.includes(c)) body += `${body ? '\n\n' : ''}> "${clip(w.quote, 400)}" (${c}, ${w.time || w.date})`; }
   const into = optionText(flags.into), homeCite = personCites[0] || parseList(meta.words)[0] || '', extraFigs = personCites.length ? unquotedFigures(meta.title, personCites.map(c => byCite.get(c)?.quote || '')) : [];
   if (extraFigs.length) console.warn(`Warning: title includes figure(s) not in the cited words (${extraFigs.join(', ')}) — verify this figure is the person's, or write it as the lead's target`);
-  if (into) meta.home = writeRuleHome(root, cfg, into, meta.title, homeCite ? citedWords(root, cfg, [homeCite]).get(homeCite) : null, homeCite, now);
-  else if (prev?.meta.home && title && prev.meta.title && title !== prev.meta.title) rewriteRuleHome(root, cfg, prev.meta.home, prev.meta.title, title, now);
+  // A decision stays in its own file with the person's words; `brief` prints it wherever the work runs. It is never copied into a
+  // procedure, which stays a concise summary of how a job is done (the owner, 9 Dec 01:26). --into is accepted and ignored.
+  void into; void homeCite;
   for (const o of old) {
     const p = join(dir, `${o}.md`), gone = existsSync(p) ? parseFrontMatter(readFileSync(p, 'utf8')) : null;
     if (!gone) { console.warn(`Warning: no decision ${o} to supersede`); continue; }
     writeFileAtomic(p, serializeFrontMatter({...gone.meta, status: 'superseded', superseded_by: id, updated: now.stamp}, gone.body, DECISION_KEY_ORDER));
-    if (gone.meta.home) { if (!meta.home && gone.meta.title) { rewriteRuleHome(root, cfg, gone.meta.home, gone.meta.title, meta.title, now); meta.home = gone.meta.home; } else if (meta.home && gone.meta.home !== meta.home) console.warn(`Warning: superseded ${o} still lives in ${gone.meta.home}: remove or update it there`); }
   }
   writeFileAtomic(file, serializeFrontMatter(meta, body, DECISION_KEY_ORDER));
   const rels = [...(old.length ? [`supersedes ${old.join(', ')}`] : []), ...(besideIds.length ? [`beside ${besideIds.join(', ')}`] : [])], savedBeside = parseList(meta.beside);
-  if (!meta.home && !opts.skipLesson) markLesson(root, {cite: personCites[0] || id, decision: id});
   if (meta.title.length > 140) console.warn('Warning: say the decision in under 140 characters. The quotes carry the rest.');
   if (sameTopicBefore.length) {
     const settled = sameTopicBefore.every(d => savedBeside.includes(d.id) || d.beside.includes(id) || savedBeside.includes('true') || d.beside.includes('true'));
@@ -811,7 +778,6 @@ export function cmdDecide(root, cfg, flags, pos, opts = {}) {
     for (const d of sameTopicBefore) console.log(`- ${d.title} [${d.id}${decisionDate(d) ? `, ${decisionDate(d)}` : ''}]`);
   }
   printDecided(root, cfg, meta.title, {limit: 5, skip: [id, ...old, ...sameTopicBefore.map(d => d.id)], wordsByCite: wordsMap, showMore: false, head: `NEAR (still live. If ${id} replaces one: recollector decide --name ${id} --supersedes <id>)`});
-  console.log(meta.home ? `HOME: written into ${meta.home}` : `PROCEDURE: put this rule where it is read, this turn: recollector decide --name ${id} --into <playbook>:<step> (or --into charter for a project fact).`);
   if (meta.spec && !meta.test) console.log(`OWED: a rule of ${meta.spec} that no test checks yet. Make it true, write the test that checks it, then: recollector decide --name ${id} --test <the test that checks it>`);
   console.log(`decided ${id}${rels.length ? ` (${rels.join('; ')})` : ''} (${now.stamp})`);
 }
@@ -955,6 +921,7 @@ export function writeItem(root, cfg, op, opts = {}) {
   const proof = opts.proof !== undefined && CLOSED_STATUSES.has(newStatus) ? checkProofs(root, c, rawProofs) : '';
   if (opts.proof !== undefined && !CLOSED_STATUSES.has(newStatus)) { const p = formatList([...parseList(entry.meta.proof), ...rawProofs]); if (p) { entry.meta.proof = p; changes.push(`proof -> ${p}`); } }
   const outcome = opts.outcome ? String(opts.outcome).trim() : '', note = opts.note ? String(opts.note).trim() : '';
+  if (newStatus === 'done' && !outcome && !note) fail(`item done ${id} needs --outcome "<what it did>": the LANDED log keeps it`);
   if (!(changes.length && !outcome && !note && changes.every(ch => /^(priority|tags|section|view|lane|order) /.test(ch)))) { noteClock(now, c, entry.meta.updated, id); entry.meta.updated = now.stamp; }
   delete entry.meta.status_inferred;
   const updateCites = [...addedWords, ...extractCitedWordIds(note), ...extractCitedWordIds(outcome)];
@@ -1257,6 +1224,9 @@ function extractLiteralForbids(stepText, scopes) {
     if (!seen.has(key)) { seen.add(key); out.push({literal: p, re: new RegExp(`\\b${escRegex(p).replace(/\\ /g, '\\s+')}\\b`, 'i'), scopes, ...extra}); }
   };
   for (const sent of splitProseSentences(stepText.replace(DATE_PAREN_RE, ' '))) {
+    // A forbid tied to a path its sentence names (`tools/witnesses/` ... never `node --test`) holds only where a draft names
+    // that path too (9 Dec: every packet's tail runs node --test, and the witness rule stopped each one).
+    const before = out.length, sentPaths = [...sent.matchAll(/`([^`\s]*\/[^`\s]*)`/g)].map(m => m[1].replace(/\/+$/, ''));
     for (const clause of sent.split(/\s*(?:;|(?<!https?):\s+|,\s+(?:and\s+)?(?=(?:(?:it|they|we|you)\s+)?(?:never|must\s+not|do\s+not|don't)\b))\s*/i)) {
       if (/\b(?:unless|without|before|after|until|except)\b/i.test(clause)) continue;
       for (const rm of clause.matchAll(/\b(?:never|must\s+not|do\s+not|don't|no)\b((?:\s+(?:use|run|call|send|push|fetch|to|for|with|a|an|the|wide|bare|even|any|form|in|or|and)|,|\s*`[^`\n]{4,60}`)+)/gi)) {
@@ -1273,6 +1243,9 @@ function extractLiteralForbids(stepText, scopes) {
         }
       }
     }
+    const forbidden = new Set(out.slice(before).map(lf => lf.literal.replace(/\/+$/, '')));
+    const context = sentPaths.filter(t => !forbidden.has(t));
+    if (context.length) for (const lf of out.slice(before)) lf.context = context;
   }
   return out;
 }
@@ -1337,15 +1310,6 @@ export function isStamped(root, text, hours = 24) {
 }
 export const stampDraft = (root, text, note = '') => appendFileSync(beforeStampFile(root), `${draftHash(text)}\t${new Date().toISOString()}\t${String(note).replace(/\s+/g, ' ')}\n`);
 export const logStop = (root, rules) => { try { appendFileSync(beforeStampFile(root), `stop\t${new Date().toISOString()}\t${[...new Set(rules.map(h => h.p.id))].join(',')}\n`); } catch {} };
-export const markLesson = (root, lesson) => { try { writeFileSync(gitStateFile(root, 'recollector-lesson.json'), JSON.stringify({...lesson, at: Date.now()})); } catch {} };
-export const clearLesson = root => { try { unlinkSync(gitStateFile(root, 'recollector-lesson.json')); } catch {} };
-export function lessonOwed(root, cfg) {
-  let lesson;
-  try { lesson = JSON.parse(readFileSync(gitStateFile(root, 'recollector-lesson.json'), 'utf8')); } catch { return null; }
-  if (loadProcedures(root, cfg).items.some(p => { try { return statSync(p.absPath || join(root, p.file)).mtimeMs > lesson.at; } catch { return false; } })) { clearLesson(root); return null; }
-  return lesson;
-}
-export const owedLine = l => `LESSON OWED (${l.decision ? `decision ${l.decision}` : `correction ${l.cite}`}): no procedure carries it yet. recollector procedure update <id> --body -, or recollector note ${l.cite} "<why none can>" --no-lesson`;
 
 export function beforeReport(root, cfg, text, opts = {}) {
   const rawText = String(text || ''), draftKind = detectDraftKind(rawText, opts.paths || [], opts.kind || ''), hooks = opts.hooks || null;
@@ -1397,7 +1361,7 @@ export function beforeReport(root, cfg, text, opts = {}) {
       const lineStems = [...stems(line)], litForbids = RULE_WORD_RE.test(line) ? extractLiteralForbids(line, scopes) : [];
       let shared = [], score = 0, broken = null;
       for (const chunk of chunks) { const here = lineStems.filter(s => chunk.has(s)), sum = here.reduce((a, s) => a + weight(s), 0); if (sum > score) { score = sum; shared = here.sort((a, b) => weight(b) - weight(a)); } }
-      if (inScope && litForbids.length) { const matched = litForbids.filter(lf => (!lf.scopes || lf.scopes.has(draftKind)) && literalSentences.some(s => s.pos.some(c => lf.re.test(c)))).map(lf => lf.literal); if (matched.length) broken = {score: 16, distinct: matched.slice(0, 4), literal: true}; }
+      if (inScope && litForbids.length) { const matched = litForbids.filter(lf => (!lf.scopes || lf.scopes.has(draftKind)) && (!lf.context || lf.context.some(t => rawText.includes(t))) && literalSentences.some(s => s.pos.some(c => lf.re.test(c)))).map(lf => lf.literal); if (matched.length) broken = {score: 16, distinct: matched.slice(0, 4), literal: true}; }
       if (!broken && inScope && RULE_WORD_RE.test(line) && proseCtx) broken = proseCtx.matchStep(p, line, litForbids);
       const rule = Boolean(broken?.literal);
       if (!broken && (shared.length < 2 || score < BEFORE_HIT)) continue;
@@ -1490,7 +1454,6 @@ export function cmdBefore(root, cfg, flags, rest, hooks = null) {
     if (reminderOut.length && (!rules.length || flags.ok !== undefined)) console.log(`REMINDERS (non-blocking):\n${reminderOut.join('\n')}`);
     if (parkedOut.length) console.log(`PARKED (this draft starts work that waits):\n${parkedOut.join('\n')}`);
   }
-  const owed = lessonOwed(root, cfg); if (owed) console.log(owedLine(owed));
   if (hardRules.length) { logStop(root, rules); console.log(`STOP: fix the ${hardRules.length} cite/quote stop(s) above (--ok does not clear them).`); process.exitCode = 3; return; }
   if (softRules.length && flags.ok === undefined) { logStop(root, softRules); console.log(`STOP: the draft breaks ${softRules.length} RULE line(s) above. Change the draft to obey each one. If it already obeys them, rerun with --ok "<why>".`); process.exitCode = 3; return; }
   const waived = flags.ok !== undefined && softRules.length ? ` [rules: ${[...new Set(softRules.map(h => h.p.id))].join(',')}]` : '';

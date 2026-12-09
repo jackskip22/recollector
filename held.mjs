@@ -141,6 +141,7 @@ export function cmdOwed(root, cfg, flags, rest) {
   if (!owed.length) { console.log(`No product rule is owed${product ? ` on ${slugify(product)}` : ''}: a test checks every one.`); return; }
   console.log(`OWED (${owed.length} product rules no test checks yet, oldest first. Make each true, write the test that checks it, then: ${owedHow('<id>')}):`);
   const cap = flags.full ? owed.length : 20;
-  for (const d of owed.slice(0, cap)) console.log(clip(`${owedRow(d)} [${d.id}]`, 220));
+  // The id comes last and is never clipped: a packet names each rule by it (9 Dec: 40 of 47 long rules lost their id).
+  for (const d of owed.slice(0, cap)) console.log(`${clip(owedRow(d), 200)} [${d.id}]`);
   if (owed.length > cap) console.log(`  + ${owed.length - cap} more: recollector owed${product ? ` ${product}` : ''} --full`);
 }

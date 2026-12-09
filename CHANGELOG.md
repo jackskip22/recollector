@@ -1,5 +1,28 @@
 # Changelog
 
+## 2.1.0 (2026-12-09)
+
+- `recollector reconcile` finds what slipped through, without anyone asking: open items whose branch is already home
+  (merged, copied in or named in a home commit), finished branches with work no home holds and no item names, filed
+  returns whose ideas no item names, a live decision a newer one may replace, and links to decisions that do not exist.
+  The Claude Code hook refreshes it in the background when the saved run is over 15 minutes old, `now` prints it, and the
+  board shows its count every turn. `homeBranches` and `reconcile` in `records/config.json` set where work lands and what
+  counts as product.
+- A procedure is a concise summary of how a job is done. `decide` never pastes a decision into a procedure, and the
+  prompts that pushed every correction into another procedure sentence are gone.
+- Two live decisions on one topic are no longer a loose end each: most are both true. `reconcile` lists the close ones.
+- `decide --supersedes` resolves a cut-off id to the one decision it starts and refuses one that names none, so an old
+  decision never stays live unseen. `--spec a,b` is a list.
+- `item done` needs `--outcome`: the LANDED log keeps what the work did.
+- A decision keeps every cited quote when its body is replaced, so the words behind it never drop out.
+- `decide --spec` names a product page and refuses a rule written into it.
+- An item's next is no longer called done because a status word (LANE, FINISHED) or a bare version such as 9.0 appears
+  in a LANDED line.
+- A `never` in a procedure step tied to a path the step names (`tools/witnesses/` ... never `node --test`) stops only
+  drafts that name that path.
+- `owed` always prints each rule's id, so a long rule can still be named.
+- `reconcile` counts a return's ideas and next steps, not the checks it could not run: those are the lander's to run.
+
 ## 2.0.0 (2026-12-08)
 
 - `recollector orders` lists the person's requests no item, decision or note holds, and `now` prints them. `recollector owed`

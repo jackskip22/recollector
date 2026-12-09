@@ -75,10 +75,8 @@ export function healthRows(root, cfg, {fetch = false, shippedUnsaved = null, rep
 
   const procText = procedures.map(p => p.rawText || `${JSON.stringify(p.meta || {})}\n${p.body || ''}`).join('\n');
   const pinned = decisions.filter(d => d.meta?.pin === 'true' || d.pin === true).length;
-  add('pinned decisions (shown to every agent at start)', pinned, HEALTH_LIMITS.pinned, 'move each into a playbook it governs, or the charter');
+  add('pinned decisions (shown to every agent at start)', pinned, HEALTH_LIMITS.pinned, 'unpin the ones every agent does not need at start');
   add('fundamentals', fundamentals.length, HEALTH_LIMITS.fundamentals, 'merge or drop one in records/fundamentals.md');
-  const homeless = decisions.filter(d => !(d.meta?.pin === 'true' || d.pin === true) && !d.meta?.home && !procText.includes(d.id)).length;
-  add('live rules with no home (a rule nobody reads before acting)', homeless, 0, 'recollector decide --name <id> --into <playbook>:<step>, or supersede it');
 
   {
     const hookFile = gitStateFile(root, 'recollector-hooks.tsv');

@@ -188,6 +188,14 @@ describe('Recollector 2.0 item 3: brief shows where work stands', () => {
     ]);
     setItemTimes(root, cfg, 'sign-chat-extension-installer', {updatedHoursAgo: 4});
 
+    // Item H: next names only a status word (LANE FINISHED) and a bare version (9.0) -> must NOT flag on a row that mentions them
+    runCli(root, [
+      'item', 'open', 'Land chat extension lane',
+      '--status', 'open', '--holder', 'sync-lead',
+      '--next', 'LANE FINISHED; lands after 9.0 with CI',
+    ]);
+    setItemTimes(root, cfg, 'land-chat-extension-lane', {updatedHoursAgo: 4});
+
     // Write LANDED log
     const landedPath = join(root, 'records', 'lanes', 'landed.tsv');
     mkdirSync(dirname(landedPath), {recursive: true});
@@ -196,6 +204,7 @@ describe('Recollector 2.0 item 3: brief shows where work stands', () => {
     writeFileSync(landedPath, [
       `${oldStamp}\tsync\tOld branch OLD-BR\tmerged early\tcommit:999999999999@main`,
       `${recentStamp}\tsync\tDSVG tracing engine\tmerged feat/dsvg-trace into main\tcommit:deadbeef1234@main`,
+      `${recentStamp}\tsync\tCarbon packet FOLD-CC-9 (lane for 9.0)\tfolded\tcommit:abcdef123456@main`,
     ].join('\n') + '\n');
 
     // Write ACTIVITY journal.tsv
@@ -231,6 +240,9 @@ describe('Recollector 2.0 item 3: brief shows where work stands', () => {
 
     const blockD = blockFor('audit-chat-extension-icons');
     assert.doesNotMatch(blockD, /this item's next is done/, `older landing should not flag:\n${blockD}`);
+
+    const blockH = blockFor('land-chat-extension-lane');
+    assert.doesNotMatch(blockH, /this item's next is done/, `a status word or a bare version must not flag:\n${blockH}`);
 
     const blockE = blockFor('port-chat-extension-patch');
     assert.doesNotMatch(blockE, /this item's next is done/, `destination main branch should not falsely flag:\n${blockE}`);

@@ -4,10 +4,11 @@ import {basename, dirname, join, resolve} from 'node:path';
 import {
   BOARD_BUDGET_BYTES, activeMission, beforeReport, clip, escRegex, fail, findDecisions,
   gitStateFile, isLiveWork, isRelayPrompt, isStamped, laneBoard, laneBoardFit, laneConfig,
-  laneGroup, laneItems, laneLine, laneWordsMatch, logStop, markLesson, nowInZone, oneTool,
+  laneGroup, laneItems, laneLine, laneWordsMatch, logStop, nowInZone, oneTool,
   optionText, pageBody, parseTimestamp, printProcedure, proceduresOn, readMyLane, readRecords,
   redactKeys, shortStamp, stampDraft, stampMs, withRecordsLock, writeFileAtomic,
 } from '../core.mjs';
+const HARNESS_NOTICE = /^(?:This session's worker process was restarted|\[SYSTEM NOTIFICATION|<task-notification>)/;
 
 const CORRECTION_RE = /\b(?:why\s+(?:is|are|did|didn't|does|doesn't|do|would|isn't|aren't|wasn't|haven't|hasn't)|you\s+(?:didn't|did\s+not|forgot|keep|still|said|missed|broke|made|never)|still\s+(?:not|isn't|doesn't|broken|wrong)|not\s+what\s+i\s+asked|wrong|broken|failure|mistakes?|should\s+have|shouldn't\s+have|told\s+you|how\s+many\s+times|stop\s+(?:doing|saying)|don't\s+say|f+u+c+k\w*|shit|garbage)\b/i;
 const CORRECTION_OPEN_RE = /^(?:no|nope|nah)\b(?![,.!]?\s+(?:rush|worries|problem|need)\b)|^i\s+mean(?:t)?\b|\bi\s+said\b|\b(?:avoid|prevent)\s+this\b|\bever\s+again\b|\bhappening\s+ever\b|\bthat'?s\s+not\s+(?:what|how|it)\b/i;
@@ -241,7 +242,7 @@ export async function cmdHook(root, cfg, sub, flags = {}, opts = {}) {
     const source = sub === 'compact' ? 'compact' : String(input.source || 'startup');
     const startProcs = () => readRecords(root, cfg, 'procedures').items.filter(p => /\bsession start\b/i.test(p.when));
     if (!lane) {
-      if (opts.runNow) await opts.runNow(root, cfg, {});
+      if (opts.runNow) await opts.runNow(root, cfg, {hook: true});
       else for (const l of laneBoard(root, cfg, null, {hooks: getBoardHooks()})) console.log(l);
       if (sub === 'start') for (const l of opts.sessionStartLines?.(root, cfg) || []) console.log(l);
       for (const p of startProcs()) console.log(`\nSTART PROCEDURE (${p.file}, do every step now):\n${p.body.trim()}`);
@@ -254,6 +255,7 @@ export async function cmdHook(root, cfg, sub, flags = {}, opts = {}) {
     const used = top.join('\n').length + 400;
     for (const l of [...top, ...withinBudget(laneBoardFit(root, cfg, lane, Math.min(BOARD_BUDGET_BYTES, HOOK_BUDGET - used), getBoardHooks()), HOOK_BUDGET - used, lane)]) console.log(l);
     writeBoardShown(root);
+    const rec = opts.reconcileLine?.(root, cfg); if (rec) console.log(rec);
     if (sub === 'start') for (const l of opts.sessionStartLines?.(root, cfg) || []) console.log(l);
     if (source === 'startup') for (const p of startProcs()) console.log(`\nA fresh session: run \`recollector brief ${p.id}\` and do every step (${p.file}). Other lanes and promises: recollector now.`);
     else console.log(`\n(${source}: the board above is where the lane stands. Other lanes, loose ends and promises: recollector now. Before a task: recollector brief <task>.)`);
@@ -261,7 +263,9 @@ export async function cmdHook(root, cfg, sub, flags = {}, opts = {}) {
   }
   if (sub === 'prompt') {
     const text = redactKeys(String(input.prompt ?? '').trim());
-    if (!text || text.startsWith('/') || [].concat(cfg.raw.hookSkip || []).some(pat => new RegExp(pat, 'i').test(text))) return;
+    // The harness writes some notices into the prompt itself; they are not the person's words (9 Dec: a worker restart
+    // notice was recorded as the owner's).
+    if (!text || text.startsWith('/') || HARNESS_NOTICE.test(text) || [].concat(cfg.raw.hookSkip || []).some(pat => new RegExp(pat, 'i').test(text))) return;
     const relay = isRelayPrompt(text), toLane = process.env.RECOLLECTOR_LANE || readMyLane(root);
     if (!opts.recordWord) fail('hook prompt requires a word recorder');
     const cite = withRecordsLock(root, () => opts.recordWord(root, cfg, {source: relay ? 'relay' : 'prompt', ...(toLane ? {lane: toLane} : {}), ...(isCorrection(text) ? {tags: 'correction'} : {})}, [text], true));
@@ -286,6 +290,8 @@ export async function cmdHook(root, cfg, sub, flags = {}, opts = {}) {
         console.log(`BOARD ${lane.id}: ${n('flight')} in flight, ${n('waiting')} waiting, ${n('next')} next${stale ? `, ${stale} STALE (fix them this turn)` : ''} (recollector board ${lane.id}).`);
       }
     }
+    const rec = !relay && opts.reconcileLine ? opts.reconcileLine(root, cfg) : '';
+    if (rec) console.log(rec);
     const nowZ = nowInZone(cfg);
     if (!relay && opts.matchingOrders) {
       const unheld = opts.matchingOrders(root, cfg, text, {wordsData, items: workItems, decisions: allDecs, now: nowZ, limit: 2, excludeCite: cite});
@@ -320,8 +326,7 @@ export async function cmdHook(root, cfg, sub, flags = {}, opts = {}) {
         if (oneTool(p)) console.log(oneTool(p));
         console.log(`HOW WE DO IT (${p.file}: follow every step before you act on this message):\n  ${pageBody(root, cfg, p).split('\n').map(l => clip(l, 320)).join('\n  ')}`);
       }
-      markLesson(root, {cite});
-      console.log(`CORRECTION: the lesson goes where it is read first, then the fix: \`recollector decide "<the rule>" --words ${cite} --into <playbook>:<step>\`, or a line of the job's tool with a test.`);
+      console.log('CORRECTION: fix what they objected to. If it changes how a job is done, rewrite that procedure step so it stays a concise summary.');
     }
     if (!relay) console.log(`Decides something? recollector decide "<one line>" --words ${cite}`);
     return;

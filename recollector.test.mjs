@@ -209,30 +209,17 @@ describe('recollector standalone CLI', () => {
     assert.match(runCmd(root, ['now']).stdout, /- product-editor: What the editor is — generated: recollector spec editor/);
   });
 
-  it('decide --into writes the rule into the playbook step it governs, with the time and cite of the words', () => {
+  it('decide keeps the rule in its own record and never copies it into a procedure', () => {
     git(root, ['init', '-q']);
     runCmd(root, ['init']);
     const cite = /recorded (\S+)/.exec(runCmd(root, ['word', 'never deploy on a Friday']).stdout)[1];
     runCmd(root, ['procedure', '--title', 'Deploy', '--body', '1. Build it.\n2. Ship it.']);
     const out = runCmd(root, ['decide', 'Never deploy on a Friday', '--words', cite, '--into', 'deploy:2']).stdout;
-    assert.match(out, /HOME: written into deploy:2/);
-    const page = readFileSync(join(root, 'records', 'procedures', 'deploy.md'), 'utf8');
-    assert.match(page, new RegExp(`2\\. Ship it\\. Never deploy on a Friday \\(\\d+ [A-Z][a-z]{2} \\d{2}:\\d{2}, ${cite}\\)\\.`));
-    assert.match(page, new RegExp(`^words: .*${cite}`, 'm'));
-    assert.match(readFileSync(join(root, 'records', 'decisions', 'never-deploy-on-a-friday.md'), 'utf8'), /^home: deploy:2$/m);
-    runCmd(root, ['decide', '--name', 'never-deploy-on-a-friday', '--into', 'deploy:2']);
-    assert.equal(readFileSync(join(root, 'records', 'procedures', 'deploy.md'), 'utf8').split('Never deploy on a Friday').length, 2);
-    assert.match(runCmd(root, ['health', '--quick']).stdout, /ok\s+live rules with no home[^\n]*: 0/);
-    assert.match(runCmd(root, ['decide', '--name', 'never-deploy-on-a-friday', 'Never deploy on a Friday or a holiday']).stdout, /HOME: rewritten in deploy:2/);
-    assert.match(readFileSync(join(root, 'records', 'procedures', 'deploy.md'), 'utf8'), /Ship it\. Never deploy on a Friday or a holiday \(/);
-    runCmd(root, ['decide', 'Roll back first', '--words', cite, '--into', 'deploy']);
-    assert.match(readFileSync(join(root, 'records', 'procedures', 'deploy.md'), 'utf8'), /\n3\. Roll back first \(/);
-    runCmd(root, ['decide', 'The site serves one page', '--words', cite, '--into', 'charter']);
-    assert.match(readFileSync(join(root, 'records', 'fundamentals.md'), 'utf8'), /^- The site serves one page\.$/m);
-    runCmd(root, ['procedure', '--title', 'Long', '--body', Array.from({length: 12}, (_, i) => `${i + 1}. Step.`).join('\n')]);
-    assert.match(runCmd(root, ['decide', 'A thirteenth', '--words', cite, '--into', 'long'], true).stderr, /name the step this rule changes/);
+    assert.match(out, /decided never-deploy-on-a-friday/);
+    assert.doesNotMatch(out, /HOME:|PROCEDURE: put this rule/);
+    assert.equal(readFileSync(join(root, 'records', 'procedures', 'deploy.md'), 'utf8').includes('Friday'), false);
+    assert.match(readFileSync(join(root, 'records', 'decisions', 'never-deploy-on-a-friday.md'), 'utf8'), /never deploy on a Friday/);
   });
-
   it('item done --proof checks the proof: a commit on its branch, a log that passed, and refuses one that does not hold', () => {
     git(root, ['init', '-q', '-b', 'main']);
     runCmd(root, ['init']);
@@ -251,7 +238,8 @@ describe('recollector standalone CLI', () => {
     writeFileSync(join(root, 'red.log'), 'ok 1\nnot ok 2 - broken\n# fail 1\n');
     writeFileSync(join(root, 'green.log'), 'ok 1\n# pass 1\n# fail 0\n');
     assert.match(runCmd(root, ['item', 'done', 'run-the-suite', '--proof', `run:${join(root, 'red.log')}`], true).stderr, /the log says "not ok/);
-    runCmd(root, ['item', 'done', 'run-the-suite', '--proof', `run:${join(root, 'green.log')}`]);
+    assert.match(runCmd(root, ['item', 'done', 'run-the-suite', '--proof', `run:${join(root, 'green.log')}`], true).stderr, /needs --outcome/, 'done with no outcome is refused: the LANDED log keeps it');
+    runCmd(root, ['item', 'done', 'run-the-suite', '--outcome', 'suite green', '--proof', `run:${join(root, 'green.log')}`]);
     const landed = readFileSync(join(root, 'records', 'lanes', 'landed.tsv'), 'utf8');
     assert.match(landed, new RegExp(`Ship the fix\\ton main\\tcommit:${sha.slice(0, 12)}@main`));
     assert.match(runCmd(root, ['health', '--quick']).stdout, /ok\s+work done in a day with no proof the tool checked[^\n]*: 0/);
@@ -551,8 +539,8 @@ describe('recollector standalone CLI', () => {
 
     const invented = runCmd(root, ['decide', 'New rule', '--area', 'policy', '--words', '2026-01-01#w-20260101-99'], true);
     assert.match(invented.stderr, /no recorded words have the cite 2026-01-01#w-20260101-99/);
-    const missing = runCmd(root, ['decide', 'New rule', '--area', 'policy', '--words', cite1, '--supersedes', 'missing']);
-    assert.match(missing.stderr, /no decision missing to supersede/);
+    assert.match(runCmd(root, ['decide', 'New rule', '--area', 'policy', '--words', cite1, '--supersedes', 'missing'], true).stderr, /--supersedes missing: names no decision/, 'a supersedes id that names no decision is refused, so the old one never stays live unseen');
+    assert.match(runCmd(root, ['decide', 'Spec rule', '--area', 'policy', '--words', cite1, '--spec', 'the list has no border and the panel dims behind it'], true).stderr, /names no product spec/, 'a rule written into --spec is refused, never stored as product names');
     for (const flag of ['--time', '--date', '--updated']) {
       assert.match(runCmd(root, ['decide', 'Future', flag, '2099-01-01'], true).stderr, /Refused/);
     }
@@ -845,7 +833,10 @@ describe('recollector standalone CLI', () => {
     runCmd(root, ['decide', '--name', 'draft-rules', '--words', cite]);
     assert.equal(readFileSync(file, 'utf8').split('> "Keep the original draft."').length - 1, 1, 'an existing quote is not appended twice');
     runCmd(root, ['decide', '--name', 'draft-rules', '--body', '-'], false, {}, '- Replaced draft.\n');
-    assert.equal(parseFrontMatter(readFileSync(file, 'utf8')).body.trim(), '- Replaced draft.');
+    const replaced = parseFrontMatter(readFileSync(file, 'utf8')).body.trim();
+    assert.ok(replaced.startsWith('- Replaced draft.'), 'a new body replaces the old one');
+    assert.ok(!replaced.includes('Original draft'), 'the old body is gone');
+    assert.equal(replaced.split('> "Keep the original draft."').length - 1, 1, 'a new body keeps every cited quote, once');
   });
 
   it('notes words without changing quotes, and settled prints the pinned decisions until a newer one supersedes them', () => {
@@ -1912,9 +1903,9 @@ describe('recollector draft checks and optional hooks', () => {
     assert.equal(stop([user('why is the phone test so long'), assistant('Fixed.')]), '');
   });
 
-  it('a recorded decision prints a procedure reminder and never holds the turn', () => {
+  it('a recorded decision asks for no procedure copy and never holds the turn', () => {
     const cite = check(['word', 'Every model call goes through the half-price batch.']).match(/\d{4}-\d{2}-\d{2}#w-[\w-]+/)[0];
-    assert.match(check(['decide', 'Model calls go only through the half-price batch', '--words', cite]), /PROCEDURE: put this rule where it is read/);
+    assert.doesNotMatch(check(['decide', 'Model calls go only through the half-price batch', '--words', cite]), /PROCEDURE: put this rule where it is read/);
     assert.equal(stop([user('use the batch'), assistant('Done.')]), '');
   });
 
@@ -1925,15 +1916,12 @@ describe('recollector draft checks and optional hooks', () => {
     assert.match(out, /PASS/);
   });
 
-  it('an owed lesson shows in now and before until a procedure changes, and the stop tally counts stops', () => {
+  it('a correction owes no procedure sentence, and the stop tally counts stops', () => {
     check(['procedure', '--title', 'Worker restart', '--when', 'relaunch, dormant workers', '--body', 'Never use `relaunch dormant workers`.']);
     check(['hook', 'prompt'], 0, JSON.stringify({prompt: 'why did you ask me to relaunch them again, that is wrong'}));
-    assert.match(check(['before', 'The summary is ready.']), /LESSON OWED \(correction/);
-    assert.match(check(['now', '--full']), /LESSON OWED/);
+    assert.doesNotMatch(check(['before', 'The summary is ready.']), /LESSON OWED/);
     check(['before', 'Please relaunch dormant workers.'], 3);
     assert.match(check(['now', '--full']), /BEFORE \(24h\): \d+ passed, 1 stopped/);
-    check(['procedure', 'update', 'worker-restart', '--body', 'Never use `relaunch dormant workers`. Move their work instead.']);
-    assert.doesNotMatch(check(['now', '--full']), /LESSON OWED/);
   });
 
   it('hook prompt treats a pasted return as a report, not a correction', () => {
@@ -2074,6 +2062,11 @@ describe('recollector draft checks and optional hooks', () => {
     assert.match(check(['before', 'No request on the CPU queue is waiting on a host.']), /PASS/);
     assert.match(check(['before', 'Run git fetch origin main to update the branch.']), /PASS/);
     assert.match(check(['before', 'The check adds hard checks for the real breaks (keys, git stash, pkill -f).']), /PASS/);
+
+    check(['procedure', '--title', 'Browser witnesses', '--when', 'witness, browser check', '--body',
+      '1. Run a browser witness in `tools/witnesses/` only through `node tools/witness.mjs <name>`, never `node --test`.']);
+    assert.match(check(['before', 'Run tools/witnesses/sync-sheet.mjs with node --test sync-sheet.'], 3), /RULE \[browser-witnesses\]/);
+    assert.match(check(['before', 'Run the Node 22 tests with node --test tools/jxl-suite.mjs.']), /PASS/);
   });
 
   it('before enforces public-text semicolon and phrase rules only on public drafts and skips code blocks and entities', () => {
@@ -2285,7 +2278,7 @@ describe('recollector team-on-track core acceptance tests', () => {
     rmSync(root, {recursive: true, force: true});
   });
 
-  it('1. flags two live decisions on the same topic in decide and now LOOSE ENDS until settled with --supersedes or --beside', () => {
+  it('1. flags two live decisions on a rare shared topic in decide and reconcile MAY BE REPLACED until settled with --supersedes or --beside', () => {
     const c1 = runCmd(root, ['word', 'Hold mobile submission until desktop ships']).stdout.match(/recorded (\S+)/)[1];
     const c2 = runCmd(root, ['word', 'Submit Android bundle today']).stdout.match(/recorded (\S+)/)[1];
 
@@ -2305,21 +2298,20 @@ describe('recollector team-on-track core acceptance tests', () => {
     assert.match(lines[newerIdx], /\d{4}-\d{2}-\d{2}/, 'newer decision includes date');
     assert.match(lines[olderIdx], /2026-12-01/, 'older decision includes date');
 
-    const nowBefore = runCmd(root, ['now', '--full']).stdout;
-    assert.match(nowBefore, /LOOSE ENDS/, 'unsettled pair appears under LOOSE ENDS');
-    const looseSection = nowBefore.slice(nowBefore.indexOf('LOOSE ENDS'));
-    assert.match(looseSection, /play-parked/, 'LOOSE ENDS names first decision id');
-    assert.match(looseSection, /play-unparked/, 'LOOSE ENDS names second decision id');
+    const recBefore = runCmd(root, ['reconcile', '--full']).stdout;
+    assert.match(recBefore, /MAY BE REPLACED \(1\)/, 'the unsettled pair appears under MAY BE REPLACED');
+    assert.match(recBefore, /play-unparked vs older play-parked/, 'it names the newer and the older decision');
+    assert.doesNotMatch(runCmd(root, ['now', '--full']).stdout, /two live decisions/, 'now no longer lists every same-topic pair');
 
     runCmd(root, ['decide', '--name', 'play-unparked', '--supersedes', 'play-parked']);
     const briefAfter = runCmd(root, ['brief', 'play']).stdout;
     assert.match(briefAfter, /play-unparked/);
     assert.doesNotMatch(briefAfter, /play-parked/);
-    assert.doesNotMatch(runCmd(root, ['now', '--full']).stdout, /LOOSE ENDS/, 'LOOSE ENDS is empty after --supersedes');
+    assert.doesNotMatch(runCmd(root, ['reconcile', '--full']).stdout, /MAY BE REPLACED/, 'nothing is listed after --supersedes');
 
     const c3 = runCmd(root, ['word', 'Keep store screenshots current']).stdout.match(/recorded (\S+)/)[1];
     runCmd(root, ['decide', 'Store screenshots stay current', '--name', 'play-shots', '--topics', 'play', '--words', c3, '--beside', 'play-unparked']);
-    assert.doesNotMatch(runCmd(root, ['now', '--full']).stdout, /LOOSE ENDS/, '--beside settles a second live decision on the same topic');
+    assert.doesNotMatch(runCmd(root, ['reconcile', '--full']).stdout, /MAY BE REPLACED/, '--beside settles a second live decision on the same topic');
   });
 
   it('2. prints exactly one pinned MISSION in now and ORDER, the newest, with the time of its cited words', () => {

@@ -32,7 +32,7 @@ describe('before-focus: focused step reminders, public-only style reminders, IDF
     assert.match(snippet, /never hold back a reserve/);
   });
 
-  it('surfaces appended step rules, public-only style rules on --kind public only, IDF-ranked DECIDED in before & hook pre, and rare-stem decisions in short hook prompts', () => {
+  it('surfaces public-only style rules on --kind public only, IDF-ranked DECIDED in before & hook pre, and rare-stem decisions in short hook prompts', () => {
     const root = mkdtempSync(join(tmpdir(), 'recollector2-before-focus-'));
     try {
       runCli(root, ['init', '--no-billing-guard']);
@@ -76,9 +76,8 @@ describe('before-focus: focused step reminders, public-only style reminders, IDF
         runCli(root, ['decide', `General code free policy number ${i} about caps and limits`, '--name', `filler-${i}`, ...(i === 1 ? ['--pin'] : [])]);
       }
 
-      // `before` on a draft holding a reserve focuses on the appended rule at the end of step 1 (not char 0..160!)
+      // `before` on a draft holding a reserve shows the live decision itself (decisions are never copied into procedures)
       const reserveOut = runCli(root, ['before', '--kind', 'owner', 'Xenon quota is at 8% so I will keep an 8% reserve until reset.']).stdout;
-      assert.match(reserveOut, /\[xenon-runners\] 1\. \.\.\. Xenon quota is always used from 100% to 0%/);
       assert.match(reserveOut, /DECIDED \[xenon-use-to-zero\]/);
       assert.match(reserveOut, /PASS/);
 

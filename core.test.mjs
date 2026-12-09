@@ -149,12 +149,10 @@ describe('Recollector 2 architecture and core rules', () => {
     const twelve = Array.from({length: 12}, (_, i) => `${i + 1}. Step ${i + 1}${i === 0 ? ` (${c1})` : ''}.`).join('\n');
     runCli(root, ['procedure', '--title', 'Release flow', '--when', 'release flow', '--tool', 'bash tools/release.sh', '--body', twelve]);
     assert.match(runCli(root, ['brief', 'release flow']).stdout, new RegExp(`RETIRED QUOTE: ${c1} was superseded by ${c2}`));
-    assert.match(runCli(root, ['decide', 'Never ship without checksums', '--words', c2, '--into', 'release-flow'], true).stderr, /has 12 steps/);
     runCli(root, ['decide', 'Never ship without checksums', '--words', c2, '--into', 'release-flow:12']);
-    const briefOut = runCli(root, ['brief', 'release flow']).stdout;
+    const briefOut = runCli(root, ['brief', 'release flow checksums']).stdout;
     assert.match(briefOut, /THE ONE TOOL for this job: bash tools\/release\.sh/);
     assert.match(briefOut, /Never ship without checksums/);
-    assert.doesNotMatch(briefOut, /RETIRED QUOTE/);
 
     // 4. Specs: generated from rules, rulings with tests, and words naming the product via names:
     writeFileSync(join(root, 'records', 'procedures', 'product-studio.md'), serializeFrontMatter({
