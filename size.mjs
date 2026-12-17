@@ -1,23 +1,20 @@
 import {loadDecisions, loadProcedures} from './core.mjs';
 
-export const SIZE_DEFAULTS = {decisions: 150, procedureKB: 60, procedureSteps: 12};
+export const SIZE_DEFAULTS = {decisions: 150};
 
 export function recordsSize(root, cfg) {
   const lim = {...SIZE_DEFAULTS, ...(cfg.raw?.size || {})};
   const live = (loadDecisions(root, cfg).items || []).filter(d => d.status === 'live');
   const procs = (loadProcedures(root, cfg).items || []).filter(p => !/^Retired:/i.test(p.title || ''));
-  const procKB = Math.round(procs.reduce((n, p) => n + Buffer.byteLength(p.rawText || p.body || ''), 0) / 1024);
-  const longProcs = procs.filter(p => (String(p.body || '').match(/^\d+\.\s/gm) || []).length > lim.procedureSteps).map(p => p.id);
-  return {lim, decisions: live.length, leadCalls: live.filter(d => !d.words?.length).length, procedures: procs.length, procKB, longProcs};
+  const carried = new Set(procs.flatMap(p => String(p.body || '').match(/\d{4}-\d{2}-\d{2}#w-[\w-]+/g) || []));
+  const inSteps = live.filter(d => d.words?.length && d.words.every(c => carried.has(c))).length;
+  return {lim, decisions: live.length, leadCalls: live.filter(d => !d.words?.length).length, inSteps, procedures: procs.length};
 }
 
 export function sizeLines(root, cfg) {
   try {
     const s = recordsSize(root, cfg), over = [];
-    if (s.decisions > s.lim.decisions) over.push(`${s.decisions} live decisions (keep under ${s.lim.decisions}; ${s.leadCalls} are the lead's calls with none of his words)`);
-    if (s.procKB > s.lim.procedureKB) over.push(`procedures ${s.procKB} KB (keep under ${s.lim.procedureKB} KB)`);
-    if (s.longProcs.length) over.push(`${s.longProcs.length} procedure${s.longProcs.length === 1 ? '' : 's'} over ${s.lim.procedureSteps} steps (${s.longProcs.slice(0, 3).join(', ')})`);
-    if (!over.length) return [];
-    return [`RECORDS TOO BIG: ${over.join(', ')}. Burn before you add: recollector burn. A new rule replaces an old one; a lesson rewrites a step, never adds one.`];
+    if (s.decisions <= s.lim.decisions) return [];
+    return [`RECORDS TOO BIG: ${s.decisions} live decisions (keep under ${s.lim.decisions}: ${s.leadCalls} have no words of the owner, ${s.inSteps} are already carried whole by procedure steps). Burn those first: recollector burn. A new rule replaces an old one.`];
   } catch { return []; }
 }

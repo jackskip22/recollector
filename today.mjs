@@ -1,4 +1,5 @@
 import {existsSync, readFileSync} from 'node:fs';
+import {parkedTopicsLine} from './park.mjs';
 import {join} from 'node:path';
 import {clip, draftQuestions, formatAge, isHisWords, isLiveWork, laneLogFile, latestItemTimestamp, loadProcedures, loadWork, loadWords, nowInZone, readMyLane, shortStamp, splitProseSentences, stampMs} from './core.mjs';
 import {procedureFaultLines} from './procedures.mjs';
@@ -67,7 +68,8 @@ export function todayLines(root, cfg) {
     .sort((a, b) => at(a.time) - at(b.time));
   const asked = his.length ? draftQuestions(his.at(-1).quote).slice(0, 3) : [];
   if (asked.length) out.push(`HE ASKED, ${shortStamp(his.at(-1).time)} (answer these first):`, ...asked.map(q => `- ${clip(q.text, 200)}`));
-  out.push(...jobLines(root, cfg), ...unmovedLines(root, cfg, {now}));
+  const parkedLine = parkedTopicsLine(root, cfg, loadWork(root, cfg).items);
+  out.push(...jobLines(root, cfg), ...(parkedLine ? [parkedLine] : []), ...unmovedLines(root, cfg, {now}));
   const status = his.toReversed().flatMap(w => splitProseSentences(w.quote).filter(s => STATUS.test(s)).map(s => `- ${shortStamp(w.time)}: "${clip(s, 200)}"`)).slice(0, 5);
   if (status.length) out.push('HIS STATUS WORDS (24h):', ...status);
   const done = [...tsv(join(root, cfg.recordsDir, 'shipped.tsv')).map(r => [r[0], `shipped: ${r[1]}`]),

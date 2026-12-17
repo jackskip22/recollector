@@ -66,19 +66,21 @@ export function subjectWords(d, byCite) {
 
 export function burn(root, cfg) {
   const ground = grounds(root, cfg), found = [];
+  let byCite = null;
+  try { byCite = loadWords(root, cfg).byCite; } catch {}
+  const cites = t => [...String(t).matchAll(/\d{4}-\d{2}-\d{2}#w-[\w-]+/g)].map(m => m[0]);
+  const ownWords = t => !!byCite && cites(t).some(c => isHisWords(byCite.get(c)));
   for (const r of procedureRules(root, cfg)) {
     const why = [];
     const prose = r.text.replace(/`[^`]*`/g, '');
     if (STORY.test(prose)) why.push('tells a story (a date, a time or a quote) instead of how the job is done');
-    const bare = sentences(prose).filter(s => RESTRICT.test(s) && !covered(s, ground));
+    const bare = ownWords(r.text) ? [] : sentences(prose).filter(s => RESTRICT.test(s) && !covered(s, ground));
     if (bare.length) why.push(`restricts with nothing of his behind it: "${clip(bare[0], 110)}"`);
     if (why.length) found.push({...r, why});
   }
   for (const r of fileRules(root, cfg.raw?.burn?.paths)) if (!covered(r.text, ground)) found.push({...r, why: ['restricts with nothing of his behind it']});
   const rulings = rulingsLogs(cfg);
   const nowMs = nowInZone(cfg).epochMs;
-  let byCite = null;
-  try { byCite = loadWords(root, cfg).byCite; } catch {}
   for (const d of loadDecisions(root, cfg).items || []) {
     if (d.status !== 'live' || productContract(d, rulings)) continue;
     const where = `records/decisions/${d.id}.md`;

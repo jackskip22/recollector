@@ -55,12 +55,12 @@ describe('Recollector 2 architecture and core rules', () => {
     assert.ok(lineCount < 1500, `expected core.mjs under 1,500 lines, got ${lineCount}`);
     const imports = [...coreSrc.matchAll(/^\s*import\s+[\s\S]*?from\s+['"]([^'"]+)['"]/gm)].map(m => m[1]);
     assert.ok(imports.length > 0);
-    const coreSiblings = new Set(['./cite.mjs', './choice.mjs', './jobs-view.mjs']);
+    const coreSiblings = new Set(['./cite.mjs', './choice.mjs', './jobs-view.mjs', './park-topics.mjs']);
     for (const spec of imports) {
       assert.ok(spec.startsWith('node:') || coreSiblings.has(spec), `core.mjs must only import node:* builtins or core sibling modules, found "${spec}"`);
     }
     assert.doesNotMatch(coreSrc, /import\s*\(/, 'core.mjs must never dynamically import plug-ins');
-    for (const sib of ['cite.mjs', 'choice.mjs', 'jobs-view.mjs']) {
+    for (const sib of ['cite.mjs', 'choice.mjs', 'jobs-view.mjs', 'park-topics.mjs']) {
       const sibPath = join(HERE, sib);
       if (!existsSync(sibPath)) continue;
       const sibSrc = readFileSync(sibPath, 'utf8');

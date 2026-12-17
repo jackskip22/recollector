@@ -53,6 +53,10 @@ test('a rule is a step ending with its cites, a rule said again rewrites its own
   assert.match(readFileSync(file, 'utf8'), /^2\. Use the quota from 100% to 0%\. \(2026-12-17#w-a\)$/m);
   putStep(r, cfg, 'neon', 'Use the quota from 100% to 0%, never paced', ['2026-12-17#w-a', '2026-12-17#w-b']);
   assert.equal(readFileSync(file, 'utf8').match(/^\d+\. /gm).length, 2, 'said again, the same step');
+  putStep(r, cfg, 'neon', 'Brief each lane on its own branch', ['2026-12-17#w-a', '2026-12-17#w-b']);
+  putStep(r, cfg, 'neon', 'Opus checks each lane before it lands', ['2026-12-17#w-a', '2026-12-17#w-b']);
+  assert.equal(readFileSync(file, 'utf8').match(/^\d+\. /gm).length, 4, 'two rules from the same words are two steps');
+  writeFileSync(file, readFileSync(file, 'utf8').replace(/^[34]\. .*\n?/gm, ''));
   const res = putStep(r, cfg, 'neon', 'Pace lanes to the quota', ['2026-12-18#w-c'], {at: 2});
   assert.deepEqual(res.replaced, ['2026-12-17#w-a', '2026-12-17#w-b']);
   const text = readFileSync(file, 'utf8');

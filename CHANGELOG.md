@@ -1,5 +1,20 @@
 # Changelog
 
+## 2.5.0 (2026-12-18)
+
+- Parking a whole topic. `recollector park "<topic>" --match <regex> [--except <regex>] --words <cite>` keeps the work
+  on record and out of the way: every live item whose title, tags or area match reads as parked, `today` and `now` show
+  one PARKED line with a count per topic, `brief` warns before anyone starts parked work, and only the person's words
+  unpark it (`recollector unpark <id> --words <cite>`). `recollector parked [<id>]` lists them. An item tagged keep, or
+  a job, is never parked by a topic. Before this, parking worked one item at a time, so new work on a parked topic
+  looked as urgent as everything else.
+- Procedures have no total size any more. Each job has one procedure and each fits a page, so the old 60 KB and
+  12-step budgets only pushed rules the person gave out of their procedure. RECORDS TOO BIG now counts live decisions
+  alone, and says how many are carried whole by procedure steps: those burn first, their words stay in the steps.
+- Two rules from the same message are two steps. `decide --into` rewrote a step that only shared the new rule's cite,
+  so a second rule from one message replaced the first. A step is now rewritten only by the words or title a rule
+  supersedes, by the same rule said again, or by a rule that carries all its words and newer ones.
+
 ## 2.4.1 (2026-12-17)
 
 - Finished work closes itself. The saved reconcile run (the hooks start it every 15 minutes) closes an item the moment

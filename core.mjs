@@ -4,6 +4,7 @@ import {appendFileSync, existsSync, mkdirSync, readdirSync, readFileSync, rename
 import {basename, dirname, join, relative, resolve} from 'node:path';
 import {assertCites, checkDraftCites, unquotedFigures} from './cite.mjs';
 import {jobBoardLines} from './jobs-view.mjs';
+import {parkWork} from './park-topics.mjs';
 import {applyAskFields, choiceBoardLines, cmdDecideChoice, formatNoDecided, markLeftOpenShown, matchNoDecisions, parsePipeList, resolveParkStatus, unrecordedAskReminders} from './choice.mjs';
 
 const KEY_ONLY_RE = /\b(?:re_[A-Za-z0-9]{6,}_[A-Za-z0-9]{16,}|sk-(?:ant-|proj-)?[A-Za-z0-9_-]{20,}|gh[pousr]_[A-Za-z0-9]{30,}|github_pat_[A-Za-z0-9_]{40,}|AKIA[0-9A-Z]{16}|xox[abprs]-[A-Za-z0-9-]{10,}|AIza[A-Za-z0-9_-]{35}|glpat-[A-Za-z0-9_-]{20,})\b/g;
@@ -519,7 +520,7 @@ export const isLiveWork = (w, cfg) => !CLOSED_STATUSES.has(w.status) && (!w.view
 
 export function loadWork(root, cfg) {
   const defView = defaultWorkViewId(cfg);
-  return readRecordDir(root, cfg, 'work', base => {
+  return parkWork(root, cfg, CLOSED_STATUSES, readRecordDir(root, cfg, 'work', base => {
     const m = base.meta, mins = m.minutes !== undefined && m.minutes !== '' ? Number(m.minutes) : null;
     return {...base, title: m.title || '', area: m.area || cfg.areas[0] || 'general', status: m.status || 'running',
       priority: /^P[012]$/.test(m.priority || '') ? m.priority : '', holder: m.holder || '', where: m.where || '',
@@ -528,9 +529,8 @@ export function loadWork(root, cfg) {
       words: parseList(m.words), tags: parseList(m.tags), view: m.view || defView, section: m.section || '',
       order: m.order !== undefined ? Number(m.order) : 999999, spec: m.spec || '', proof: parseList(m.proof),
       question: m.question || '', options: parsePipeList(m.options), asked: m.asked || '', answered: m.answered || '', agent_note: m.agent_note || ''};
-  });
+  }));
 }
-
 export function findRecord(root, cfg, folder, id, load) {
   const file = join(root, cfg.recordsDir, folder, `${id}.md`);
   if (!/[\\/]/.test(id) && existsSync(file)) {

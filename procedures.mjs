@@ -28,7 +28,8 @@ export function putStep(root, cfg, id, rule, cites, {at = 0, replacing = [], rep
   const meta = entry.meta, lines = entry.body.trim().split('\n'), steps = lines.map((l, i) => [i, stepRe.exec(l)]).filter(([, m]) => m);
   const holding = cite => steps.find(([i]) => citesIn(lines[i]).includes(cite));
   const said = title => steps.find(([i]) => lines[i].replace(stepRe, '').replace(/\s*\([^)]*#w-[^)]*\)\s*$/, '').replace(/\.$/, '').trim() === String(title).trim().replace(/\.$/, ''));
-  const target = at ? steps.find(([, m]) => Number(m[1]) === Number(at)) : [...[...cites, ...replacing].map(holding), ...replacingTitles.map(said)].find(Boolean);
+  const restated = () => steps.find(([i]) => { const c = citesIn(lines[i]); return c.length && cites.length > c.length && c.every(x => cites.includes(x)); });
+  const target = at ? steps.find(([, m]) => Number(m[1]) === Number(at)) : [...replacing.map(holding), ...replacingTitles.map(said), said(rule), restated()].find(Boolean);
   if (at && !target) fail(`procedure ${id} has no step ${at}`);
   const text = `${String(rule).trim().replace(/\.?$/, '.')}${cites.length ? ` (${cites.join(', ')})` : ''}`;
   let step, gone = [];

@@ -103,3 +103,11 @@ test('a decision whose cited words have no source, or whose subject his words ca
   assert.match(why('tracer-curves'), /may rest on his words/);
   assert.match(why('lonely'), /no cite of his found: find his words for it and add the cite; it stands unless/);
 });
+
+test('a step that cites his own words stands on them once the decision it carried is archived', () => {
+  const r = root(false);
+  mkdirSync(join(r, 'records/words'), {recursive: true});
+  writeFileSync(join(r, 'records/words/2026-12-09.md'), '---\ndate: 2026-12-09\n---\n## w-1\nsource: prompt\n\n> never send pictures of a page you made by hand\n');
+  writeFileSync(join(r, 'records/procedures/pictures.md'), '---\nid: pictures\ntitle: Pictures\n---\n1. Never send pictures of a hand-made page from the packet chat. (2026-12-09#w-1)\n');
+  assert.ok(!burn(r, cfg).found.some(f => f.where === 'records/procedures/pictures.md step 1'));
+});

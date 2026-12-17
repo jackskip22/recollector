@@ -66,6 +66,7 @@ import {cmdHistory, forgetReads, historyForPre} from './history.mjs';
 import {CITE_RE, lostCites, PAGE_CHARS, PAGE_LINES, procedureMatches as proceduresSaying, putStep} from './procedures.mjs';
 import {cmdIncoming} from './incoming.mjs';
 import {cmdJob, cmdJobs, jobOpenFlags, keepOpen, requireJob} from './jobs.mjs';
+import {briefParkLines, cmdPark, cmdParked, cmdUnpark, parkedTopicsLine} from './park.mjs';
 import {deliveryGapHits, gapBoardLines, noteJobGap, openRewrite} from './gaps.mjs';
 import {cmdWorker, idleHookLines, idleTopLines, noteWorkerJob, noteWorkerWord, teamBlock, teamBoardLines} from './workers.mjs';
 import {
@@ -840,7 +841,8 @@ async function cmdNow(root, cfg, flags) {
         console.log(clip(`- ${p.id}: ${p.title.replace(/\s*\(read before.*\)$/, '')}${n ? ` — BEHIND THE OWNER'S WORDS: ${n} newer or retired quotes, recollector brief ${p.id.replace(/^product-/, '')}` : ''}`, 160));
       }
     }
-    const parked = workItems.filter(w => isLiveWork(w, cfg) && w.status === 'parked');
+    const parked = workItems.filter(w => isLiveWork(w, cfg) && w.status === 'parked'), topicLine = parkedTopicsLine(root, cfg, workItems);
+    if (topicLine) console.log(topicLine);
     if (parked.length) {
       console.log(`WAITS (${parked.length}):`);
       for (const w of parked.slice(0, 12)) console.log(`- ${clip(w.title, 90)}`);
@@ -886,6 +888,7 @@ async function cmdNow(root, cfg, flags) {
     console.log(`  ${mission.title} [${parts.join(', ')}]`);
   }
   const parkedItems = workItems.filter(w => isLiveWork(w, cfg) && w.status === 'parked').sort((a, b) => (latestItemTimestamp(b, now, cfg)?.epochMs ?? 0) - (latestItemTimestamp(a, now, cfg)?.epochMs ?? 0) || a.id.localeCompare(b.id));
+  { const topicLine = parkedTopicsLine(root, cfg, workItems); if (topicLine) console.log(topicLine); }
   if (parkedItems.length) {
     console.log(`WAITS (${parkedItems.length} parked):`);
     for (const w of parkedItems) {
@@ -1772,6 +1775,8 @@ function usage(command) {
   tidy
   job open <title> --holder <who> [--words CITES]   (a job: the work for one goal lives under it)
   jobs [<job-id>]                  (every job and what is open under it, or one job whole)
+  park "<topic>" --match <regex> [--except <regex>] --words CITES | unpark <id> --words CITES | parked [<id>]
+                                   (work kept on record but not done now: brief warns, views count it apart)
   item open|idea|update ... --job <job-id>   (new work opens under a job, or is a job: --tags job)
   procedure --title TEXT --body TEXT [--when TEXT] [--owner WHO] | procedure update <id> [--replaced CITES]
   procedures --lost               (the person's words procedures carried and none carries now)
@@ -1802,7 +1807,10 @@ export async function main(argv = process.argv.slice(2), opts = {}) {
     const itemHooks = {onOpen: (r, c, text, cites) => printSaid(r, c, text, {cites}), onClose: keepAssessed, onReleaseChange: printReleaseScope};
     switch (command) {
       case 'init': return locked(cfg => cmdInit(root, cfg, flags));
-      case 'brief': return cmdBrief(root, config(), flags, rest, briefHooks);
+      case 'brief': { const cfg = config(); for (const l of briefParkLines(root, cfg, rest.join(' '))) console.log(l); return cmdBrief(root, cfg, flags, rest, briefHooks); }
+      case 'park': return locked(cfg => cmdPark(root, cfg, flags, rest));
+      case 'unpark': return locked(cfg => cmdUnpark(root, cfg, flags, rest));
+      case 'parked': return cmdParked(root, config(), rest);
       case 'settled': return cmdSettled(root, config(), flags, rest);
       case 'spec': return cmdSpec(root, config(), flags, rest);
       case 'history': return cmdHistory(root, config(), flags, rest);
