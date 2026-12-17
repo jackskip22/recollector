@@ -3,7 +3,7 @@ import {existsSync, mkdirSync, readFileSync, readdirSync, rmSync, statSync, stat
 import {dirname, join} from 'node:path';
 import {tmpdir} from 'node:os';
 import {fileURLToPath} from 'node:url';
-import {CLOSED_STATUSES, clip, isMissionDecision, loadDecisions, loadWork, nowInZone, parseList, parseTimestamp} from './core.mjs';
+import {CLOSED_STATUSES, clip, isMissionDecision, loadDecisions, loadWork, nowInZone, parseList, parseTimestamp, writeItem} from './core.mjs';
 
 const HOUR = 3600000, FRESH_MS = 15 * 60000;
 const git = (root, args) => { const r = spawnSync('git', ['-C', root, ...args], {encoding: 'utf8', maxBuffer: 1 << 28, timeout: 120000}); return r.status === 0 ? r.stdout : ''; };
@@ -227,7 +227,7 @@ export function reconcileLines(r, {full = false, cap = full ? Infinity : 6} = {}
   const lines = [], more = n => n > cap ? [`  + ${n - cap} more: recollector reconcile --full`] : [];
   const n = reconcileCount(r);
   lines.push(`RECONCILE (${n}, ${r.at}, homes: ${r.homes.join(', ') || 'none fetched'}):`);
-  if (r.done.length) { lines.push(`LANDED, NOT DONE (${r.done.length}): its branches are home, which is not done; each stays open until what its next names is in the app`); for (const x of r.done.slice(0, cap)) lines.push(`- ${x.id}: ${x.branches.join(', ')}`, `  still to do: ${clip(x.next || 'its next is empty: write what is left, or what a person now sees in the app', 200)}`); lines.push(...more(r.done.length)); }
+  if (r.done.length) { lines.push(`LANDED (${r.done.length}): every branch each names is home, so the next saved run closes it`); for (const x of r.done.slice(0, cap)) lines.push(`- ${x.id}: ${x.branches.join(', ')}`, `  still to do: ${clip(x.next || 'its next is empty: write what is left, or what a person now sees in the app', 200)}`); lines.push(...more(r.done.length)); }
   if (r.unfolded.length) { lines.push(`UNFOLDED (${r.unfolded.length}): finished work no home holds; fold it, or record why not`); for (const x of sortUnfolded(r.unfolded).slice(0, cap)) lines.push(`- ${x.branch}: ${x.commits} commit${x.commits === 1 ? '' : 's'}, last ${x.last}, "${clip(x.subject, 90)}"; ${x.holders.length ? `held by ${x.holders.map(h => (x.stuck || []).includes(h) ? `${h} (unmoved a day or more)` : h).join(', ')}` : 'held by nobody'}`); lines.push(...more(r.unfolded.length)); }
   if (r.ideas.length) { lines.push(`IDEAS NOBODY HOLDS (${r.ideas.length} returns): write each idea's action (taken, merged or declined) on an item that names the return`); for (const x of r.ideas.slice(0, cap)) lines.push(`- ${x.ret} (${x.count}): ${x.idea}`); lines.push(...more(r.ideas.length)); }
   if (r.replaced.length) { lines.push(`MAY BE REPLACED (${r.replaced.length}): recollector decide --name <newer> --supersedes <older> or --beside <older>`); for (const x of r.replaced.slice(0, cap)) lines.push(`- ${x.newer} vs older ${x.older} (${x.score}): "${x.olderTitle}"`); lines.push(...more(r.replaced.length)); }
@@ -250,9 +250,22 @@ function fetchAll(root) {
   try { for (const f of readdirSync(packs)) if (f.startsWith('tmp_pack_') && statSync(join(packs, f)).mtimeMs >= started) rmSync(join(packs, f), {force: true}); } catch {}
 }
 
+export function settleItems(root, cfg, r, {items = null} = {}) {
+  const work = items || loadWork(root, cfg).items, byId = new Map(work.map(w => [w.id, w])), out = {done: []};
+  for (const x of r.done || []) {
+    const w = byId.get(x.id), landings = [...String(x.close || '').matchAll(/commit:([0-9a-f]{7,40})@(\S+)/g)].map(m => ({sha: m[1], home: m[2]}));
+    const own = x.branches.map(b => String(b).split(' ')[0].replace(/^[^/]+\//, '').replace(/(-return)?(-\d{8})?(-\d+)?$/, '').replace(/-return$/, ''));
+    if (!w || CLOSED_STATUSES.has(w.status) || !landings.length || !own.every(n => n.length >= 4 && w.id.includes(n))) continue;
+    writeItem(root, cfg, 'done', {id: w.id, outcome: `Landed on ${[...new Set(landings.map(l => l.home))].join(', ')}: ${x.branches.join(', ')} (closed by reconcile when its work reached home)`, proof: landings.map(l => `commit:${l.sha}@${l.home}`).join(',')});
+    out.done.push(w.id);
+  }
+  return out;
+}
+
 export function cmdReconcile(root, cfg, flags) {
   if (flags.fetch && hasRemote(root)) fetchAll(root);
   const r = reconcile(root, cfg);
+  if (flags.write || flags.settle) { const s = settleItems(root, cfg, r); if (!flags.quiet) console.log(`closed as landed: ${s.done.length}`); }
   if (flags.write) save(root, r);
   if (flags.quiet) return;
   if (flags.json) { console.log(JSON.stringify(r, null, 2)); return; }

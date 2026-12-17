@@ -1,6 +1,6 @@
 import {spawnSync} from 'node:child_process';
 import {join} from 'node:path';
-import {escRegex, fail, findRecord, formatList, loadProcedures, nowInZone, onMatchers, parseList, PROCEDURE_KEY_ORDER, serializeFrontMatter, writeFileAtomic} from './core.mjs';
+import {escRegex, fail, findRecord, formatList, loadDecisions, loadProcedures, nowInZone, onMatchers, parseList, PROCEDURE_KEY_ORDER, serializeFrontMatter, writeFileAtomic} from './core.mjs';
 
 export const PAGE_LINES = 40, PAGE_CHARS = 4000;
 export const CITE_RE = /\d{4}-\d\d-\d\d#w-[\w-]+/g;
@@ -59,6 +59,7 @@ export function lostCites(root, cfg, procedures = loadProcedures(root, cfg).item
     if (line.startsWith('+') && !line.startsWith('+++')) for (const c of citesIn(line)) if (!ever.has(c)) ever.set(c, at);
   }
   const specs = new Set(procedures.filter(p => p.spec).map(p => p.id)), now = new Set(), gone = new Set();
+  for (const d of loadDecisions(root, cfg).items) if (d.status === 'live' && d.specs?.length) for (const c of d.words) now.add(c);
   for (const p of procedures) {
     for (const c of citesIn(`${p.meta?.words || ''}\n${p.body}`)) now.add(c);
     for (const c of parseList(p.meta?.replaced)) gone.add(c);

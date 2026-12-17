@@ -233,15 +233,14 @@ describe('recollector standalone CLI', () => {
     runCmd(root, ['item', 'open', '--title', 'Ship the fix']);
     runCmd(root, ['item', 'open', '--title', 'Run the suite']);
     assert.match(runCmd(root, ['item', 'done', 'ship-the-fix', '--proof', `commit:${later.slice(0, 12)}@main`], true).stderr, /is not on main: it is not done until it is there/);
-    assert.match(runCmd(root, ['item', 'done', 'ship-the-fix', '--outcome', 'on main', '--proof', `commit:${sha.slice(0, 12)}@main`]).stdout, /kept open ship-the-fix: landed is not done/);
-    runCmd(root, ['item', 'done', 'ship-the-fix', '--outcome', 'on main', '--proof', `commit:${sha.slice(0, 12)}@main`, '--seen', 'in the released app']);
+    assert.match(runCmd(root, ['item', 'done', 'ship-the-fix', '--outcome', 'on main', '--proof', `commit:${sha.slice(0, 12)}@main`]).stdout, /closed work item ship-the-fix/);
     writeFileSync(join(root, 'red.log'), 'ok 1\nnot ok 2 - broken\n# fail 1\n');
     writeFileSync(join(root, 'green.log'), 'ok 1\n# pass 1\n# fail 0\n');
     assert.match(runCmd(root, ['item', 'done', 'run-the-suite', '--proof', `run:${join(root, 'red.log')}`], true).stderr, /the log says "not ok/);
     assert.match(runCmd(root, ['item', 'done', 'run-the-suite', '--proof', `run:${join(root, 'green.log')}`], true).stderr, /needs --outcome/, 'done with no outcome is refused: the LANDED log keeps it');
     runCmd(root, ['item', 'done', 'run-the-suite', '--outcome', 'suite green', '--proof', `run:${join(root, 'green.log')}`]);
     const landed = readFileSync(join(root, 'records', 'lanes', 'landed.tsv'), 'utf8');
-    assert.match(landed, new RegExp(`Ship the fix\\ton main; seen: in the released app\\tcommit:${sha.slice(0, 12)}@main`));
+    assert.match(landed, new RegExp(`Ship the fix\\ton main\\tcommit:${sha.slice(0, 12)}@main`));
     assert.match(runCmd(root, ['health', '--quick']).stdout, /ok\s+work done in a day with no proof the tool checked[^\n]*: 0/);
     runCmd(root, ['item', 'open', '--title', 'Said done']);
     runCmd(root, ['item', 'done', 'said-done', '--outcome', 'trust me']);

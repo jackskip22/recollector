@@ -68,16 +68,12 @@ test('a job stays open while a piece under it is open', () => {
   assert.match(late.stdout, /closed work item/);
 });
 
-test('landed is not done: a close on a landing alone keeps the item open with its next, and --seen closes it', () => {
+test('a landing closes its piece, and the job closes once its last piece has', () => {
   const root = project();
   const job = opened(run(root, ['job', 'open', 'Watercolor on every platform', '--holder', 'lead']).stdout);
   const piece = opened(run(root, ['item', 'open', 'Watercolor for iOS takes only its own code', '--job', job, '--next', 'switch iOS to the strict page and run the journey']).stdout);
-  const early = run(root, ['item', 'done', piece, '--outcome', 'Landed on app/next: docs: what only a real iPhone shows', '--proof', 'commit:abc123@app/next']);
-  assert.match(early.stdout, new RegExp(`kept open ${piece}: landed is not done[\\s\\S]*still to do: switch iOS to the strict page`));
-  assert.match(readFileSync(join(root, 'records/work', `${piece}.md`), 'utf8'), /^status: landed, not done$/m);
-  assert.match(run(root, ['item', 'done', job, '--outcome', 'shipped']).stdout, new RegExp(`kept open ${job} as closing[\\s\\S]*piece ${piece}`), 'the job stays open while the piece is');
-  const late = run(root, ['item', 'done', piece, '--outcome', 'iOS ships the strict page', '--seen', 'Watercolor for iOS on TestFlight, no editor code']);
-  assert.match(late.stdout, /closed work item/);
-  assert.match(readFileSync(join(root, 'records/lanes/landed.tsv'), 'utf8'), /iOS ships the strict page; seen: Watercolor for iOS on TestFlight/);
-  assert.equal(run(root, ['item', 'decline', job, '--note', 'dropped by name']).status, 0, 'dropping by name still ends work');
+  const early = run(root, ['item', 'done', piece, '--outcome', 'Landed on app/next: docs: what only a real iPhone shows']);
+  assert.match(early.stdout, /closed work item/);
+  assert.match(readFileSync(join(root, 'records/lanes/landed.tsv'), 'utf8'), /Landed on app\/next: docs: what only a real iPhone shows/);
+  assert.match(run(root, ['item', 'done', job, '--outcome', 'shipped']).stdout, /closed work item/, 'with its piece closed the job closes');
 });

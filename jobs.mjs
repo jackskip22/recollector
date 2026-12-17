@@ -35,12 +35,6 @@ export function keepOpen(root, cfg, id, {outcome = '', proof = '', seen = '', do
   const items = loadWork(root, cfg).items, item = items.find(w => w.id === (entry.meta.id || id));
   if (!item) return null;
   const {pieces, branches} = stillOpen(root, cfg, item, items, {nowMs});
-  if (!pieces.length && !branches.length && done && outcome && !String(seen || '').trim() && landingOnly(outcome, proof)) {
-    writeItem(root, cfg, 'update', {id: item.id, status: 'landed, not done', note: `Close asked on a landing alone${outcome ? ` (${clip(outcome, 200)})` : ''}; landed is not done, so it stays open`});
-    return [`kept open ${item.id}: landed is not done. It stays open until what its next names is in the app.`,
-      `- still to do: ${clip(item.next || 'its next is empty: write what is left', 300)}`,
-      'It closes when a person can see it done in the app: recollector item done <id> --outcome "<what shipped>" --seen "<where a person sees it, e.g. Watercolor for iOS 2.4 on the App Store>"'];
-  }
   if (!pieces.length && !branches.length) return null;
   const waits = [...pieces.map(p => `piece ${p.id} (${p.holder || 'no owner'})`), ...branches.map(b => `branch ${b} not landed`)];
   writeItem(root, cfg, 'update', {id: item.id, status: 'closing', note: `Close asked${outcome ? ` (${clip(outcome, 200)})` : ''}; open until each lands or is dropped by name: ${waits.join(', ')}`});

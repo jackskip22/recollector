@@ -10,7 +10,7 @@ import {readCache} from './reconcile.mjs';
 const DAY = 24 * 3600e3;
 const STATUS = /\b(?:(?:re)?submitted|in review|pending (?:approval|review)|approved|rejected|(?:is|are|now|went) live|released|published|cancel+ed)\b/i;
 const NOTICE = /^(?:Permission granted for this exact command|accept edits on)/i;
-const INACTIVE = new Set(['parked', 'idea', 'queued']);
+const INACTIVE = new Set(['parked', 'idea', 'queued', 'landed, not done']);
 const tsv = file => (existsSync(file) ? readFileSync(file, 'utf8').split('\n').filter(l => l && !l.startsWith('#')).map(l => l.split('\t')) : []);
 const branchMs = x => Date.parse(String(x?.last || '').replace(' ', 'T')) || 0;
 
@@ -44,6 +44,19 @@ export function unmovedLines(root, cfg, {now = null, items = null, rec} = {}) {
   return lines;
 }
 
+export function loadLines(root, cfg, {now, items = null} = {}) {
+  const work = items || loadWork(root, cfg).items, rows = tsv(laneLogFile(root, cfg));
+  const opened = span => work.filter(w => { const m = /^- (\d{4}-\d\d-\d\d \d\d:\d\d)/m.exec(w.body || ''); const ms = m ? stampMs(m[1], cfg, now) : 0; return ms && now.epochMs - ms < span; }).length;
+  const landed = span => rows.filter(r => { const ms = stampMs(r[0], cfg, now); return ms && now.epochMs - ms < span; }).length;
+  const o1 = opened(DAY), l1 = landed(DAY), o3 = opened(3 * DAY), l3 = landed(3 * DAY);
+  const live = work.filter(w => isLiveWork(w, cfg) && !INACTIVE.has(String(w.status || '').trim().toLowerCase()));
+  const holders = new Map();
+  for (const w of live) { const h = String(w.holder || 'nobody').replace(/\s*\(.*$/, '').trim() || 'nobody'; holders.set(h, (holders.get(h) || 0) + 1); }
+  const top = [...holders].sort((a, b) => b[1] - a[1]).slice(0, 3).map(([h, n]) => `${h} ${n}`).join(', ');
+  const piling = o3 > l3 * 1.2 + 5 || o1 > l1 + 15;
+  return [`${piling ? 'PILING UP' : 'LOAD'}: ${o1} opened and ${l1} landed in 24h, ${o3} and ${l3} in 3 days, ${live.length} active (most held: ${top}).${piling ? ' More work arrives than lands: tell the owner this turn who is the bottleneck and ask what to do.' : ''}`];
+}
+
 export function todayLines(root, cfg) {
   const now = nowInZone(cfg, new Date(Number(Date.parse(process.env.RECOLLECTOR_NOW || '')) || Date.now()));
   const at = stamp => stampMs(stamp, cfg, now);
@@ -65,7 +78,7 @@ export function todayLines(root, cfg) {
   out.push(...incomingLines(root, cfg, {nowMs: now.epochMs, counts}));
   const health = healthLines(root, cfg, {now, loose: counts.loose === undefined ? undefined : counts.loose + counts.incoming});
   out.push(...procedureFaultLines(loadProcedures(root, cfg).items, {root, cfg}));
-  return ['TODAY (facts, not rules):', ...health, ...out];
+  return ['TODAY (facts, not rules):', ...health, ...loadLines(root, cfg, {now}), ...out];
 }
 
 export function cmdToday(root, cfg) { for (const l of todayLines(root, cfg)) console.log(l); }

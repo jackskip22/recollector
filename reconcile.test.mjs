@@ -71,7 +71,7 @@ describe('reconcile', () => {
       writeFileSync(join(d, 'new-route.md'), '---\nid: new-route\ntitle: The new route replaces the old one\nstatus: live\nsupersedes: the-old-rou\nupdated: 2026-12-09 09:00 UTC\n---\n');
 
       const out = cli(root, 'reconcile', '--full');
-      assert.match(out, /LANDED, NOT DONE \(2\)[\s\S]*lane-fast-path[\s\S]*carbon\/neon-fast-path-20261201/, out);
+      assert.match(out, /LANDED \(2\)[\s\S]*lane-fast-path[\s\S]*carbon\/neon-fast-path-20261201/, out);
       assert.match(out, /still to do: LANE FINISHED, waits to merge/, out);
       assert.doesNotMatch(out, /item done|^  close: /m, out);
       assert.match(out, /UNFOLDED \(1\)[\s\S]*carbon\/neon-lost-idea-20261202: 1 commit[\s\S]*held by nobody/, out);
@@ -120,7 +120,7 @@ describe('reconcile', () => {
       const legacy = {at: '2026-12-14 12:00 UTC', homes: ['main'], done: [{id: 'd1', branches: ['b1'], close: ''}], unfolded: [], stuck: [{id: 's1'}], ideas: [], replaced: [], links: []};
       assert.equal(reconcileCount(legacy), 1);
       assert.doesNotMatch(reconcileLines(legacy).join('\n'), /STUCK/);
-      assert.match(reconcileLines(legacy).join('\n'), /LANDED, NOT DONE \(1\): its branches are home, which is not done/);
+      assert.match(reconcileLines(legacy).join('\n'), /LANDED \(1\): every branch each names is home, so the next saved run closes it/);
       assert.doesNotMatch(reconcileBoardLine(root, legacy), /stuck/);
     } finally { rmSync(base, {recursive: true, force: true}); }
   });
@@ -139,7 +139,7 @@ describe('reconcile', () => {
       };
       writeFileSync(p, JSON.stringify(rec));
       const out = cli(root, 'now');
-      assert.match(out, /LANDED, NOT DONE \(4\)[\s\S]*done-3[\s\S]*\+ 1 more: recollector reconcile --full/, out);
+      assert.match(out, /LANDED \(4\)[\s\S]*done-3[\s\S]*\+ 1 more: recollector reconcile --full/, out);
       assert.match(out, /UNFOLDED \(4\):[\s\S]*carbon\/unfolded-4[\s\S]*carbon\/unfolded-2[\s\S]*\+ 1 more: recollector reconcile --full/, out);
       assert.match(out, /IDEAS NOBODY HOLDS \(4 returns\):[\s\S]*20261213-ret[\s\S]*\+ 1 more: recollector reconcile --full/, out);
     } finally { rmSync(base, {recursive: true, force: true}); }

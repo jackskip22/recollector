@@ -1,5 +1,18 @@
 # Changelog
 
+## 2.4.1 (2026-12-17)
+
+- Finished work closes itself. The saved reconcile run (the hooks start it every 15 minutes) closes an item the moment
+  every branch it owns is on its home, with the landing commits as proof, so nothing finished waits to be assessed
+  again. A branch is an item's own when its name (without prefix, date or `-return`) is in the item's id: an item that
+  only mentions another piece's branch stays open with its holder. `item done` with a landing commit closes too.
+  `reconcile` lists these under LANDED until the next saved run closes them. This replaces "landed, not done".
+- `today` says whether work piles up: what was opened against what landed over a day and three days, and who holds the
+  most active work. When more arrives than lands it reads **PILING UP** and says to tell the owner that turn and ask
+  what to do.
+- `procedures --lost` no longer counts words a live product rule holds (a decision with `--spec`): a product's rules live on
+  its product page.
+
 ## 2.4.0 (2026-12-17)
 
 The procedure is the key record. Each job has one, one page long, with one owner, found by the words only that job
