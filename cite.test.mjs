@@ -392,7 +392,7 @@ describe('Recollector 2.0 item 1: person words checked, not trusted (tool/cite.m
     assert.match(afterBadRes.stdout, /STOP: "invented promise never spoken" is not in the person's recorded words/);
   });
 
-  it('15. decide --words warns when title adds an unquoted numeric figure, and --supersedes leaves procedures untouched', () => {
+  it('15. decide --words warns when title adds an unquoted numeric figure, and --supersedes rewrites the step it held', () => {
     const cite = /recorded (\S+)/.exec(runCli(root, ['word', 'focus on visual quality rather than gaming one metric']).stdout)[1];
     const warnRes = runCli(root, ['decide', 'Metric gap must stay within +0.25% of reference', '--name', 'metric-gap', '--words', cite], 0);
     assert.match(warnRes.stderr, /Warning: title includes figure\(s\) not in the cited words \(\+0\.25%\)/);
@@ -401,10 +401,14 @@ describe('Recollector 2.0 item 1: person words checked, not trusted (tool/cite.m
     const cleanRes = runCli(root, ['decide', 'Quota runs from 100% to 0%', '--name', 'quota-zero', '--words', citeWithFig], 0);
     assert.doesNotMatch(cleanRes.stderr, /title includes figure/);
 
-    runCli(root, ['procedure', '--title', 'Runners', '--when', 'runner, quota', '--body', '1. Check runner status.\n']);
-    runCli(root, ['decide', 'Hold a 10% runner reserve before reset', '--name', 'old-reserve', '--into', 'runners:1'], 0);
+    runCli(root, ['procedure', '--title', 'Runners', '--when', 'runner, quota', '--owner', 'the lead', '--body', '1. Check runner status.\n']);
+    runCli(root, ['decide', 'Hold a 10% runner reserve before reset', '--name', 'old-reserve', '--into', 'runners'], 0);
+    assert.match(readFileSync(join(root, 'records', 'procedures', 'runners.md'), 'utf8'), /^2\. Hold a 10% runner reserve before reset\.$/m);
     runCli(root, ['decide', 'Quota runs from 100% to 0% with no reserve', '--name', 'new-zero', '--words', citeWithFig, '--supersedes', 'old-reserve'], 0);
-    assert.equal(readFileSync(join(root, 'records', 'procedures', 'runners.md'), 'utf8').includes('reserve'), false);
+    const runners = readFileSync(join(root, 'records', 'procedures', 'runners.md'), 'utf8');
+    assert.equal(runners.includes('10% runner reserve'), false);
+    assert.match(runners, new RegExp(`^2\\. Quota runs from 100% to 0% with no reserve\\. \\(${citeWithFig}\\)$`, 'm'));
+    assert.match(runners, new RegExp(`^words: ${citeWithFig}$`, 'm'));
   });
   it('16. a quoted commit subject the records hook writes (config hookSubjects) is not a quote of the person', () => {
     const cfgPath = join(root, 'records', 'config.json');

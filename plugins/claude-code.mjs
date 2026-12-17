@@ -178,19 +178,11 @@ export function hookPre(root, cfg, input, lane = null, opts = {}) {
     if (history) console.log(JSON.stringify({hookSpecificOutput: {hookEventName: 'PreToolUse', additionalContext: history.slice(0, HOOK_BUDGET)}}));
     return;
   }
+  if (input.tool_name === 'Read') { opts.historyFor?.(root, cfg, input); return; }
   opts.workerJob?.(root, cfg, input);
   const hits = proceduresOn(root, cfg, toolCallText(input)), gap = input.tool_name === 'Bash' && !hits.length ? opts.jobGap?.(root, cfg, lane, input.tool_input?.command || '') || '' : '';
   const repeats = [opts.historyFor?.(root, cfg, input), idleForPre(root, cfg, opts), failureForPre(root, opts), noteRepeats(root, cfg, input), messageDecisions(root, cfg, input), gap].filter(Boolean).join('\n\n');
-  if (!hits.length) { if (repeats) console.log(JSON.stringify({hookSpecificOutput: {hookEventName: 'PreToolUse', additionalContext: repeats}})); return; }
-  const file = gitStateFile(root, 'recollector-pre-shown.json');
-  let shown = {};
-  try { shown = JSON.parse(readFileSync(file, 'utf8')); } catch {}
-  const nowMs = Date.now(), fresh = hits.filter(p => !(nowMs - (shown[p.id] || 0) < PRE_REPEAT_MS));
-  if (!fresh.length) { if (repeats) console.log(JSON.stringify({hookSpecificOutput: {hookEventName: 'PreToolUse', additionalContext: repeats}})); return; }
-  for (const p of fresh) shown[p.id] = nowMs;
-  try { writeFileSync(file, JSON.stringify(shown)); } catch {}
-  const context = [repeats, ...fresh.map(p => printProcedure(p, root, cfg))].filter(Boolean).join('\n\n');
-  console.log(JSON.stringify({hookSpecificOutput: {hookEventName: 'PreToolUse', additionalContext: context.slice(0, HOOK_BUDGET)}}));
+  if (repeats) console.log(JSON.stringify({hookSpecificOutput: {hookEventName: 'PreToolUse', additionalContext: repeats.slice(0, HOOK_BUDGET)}}));
 }
 
 function sendPieces(input) {
@@ -241,7 +233,7 @@ export function writeClaudeHooks(root, {settingsPath = '', command = 'npx recoll
   add('PreToolUse', 'send', CLAUDE_SEND_TOOLS);
   add('Stop', 'stop');
   if (includeAll) {
-    add('PreToolUse', 'pre', 'Bash|Write|Edit|MultiEdit|mcp__.*');
+    add('PreToolUse', 'pre', 'Bash|Read|Write|Edit|MultiEdit|mcp__.*');
     add('PostToolUse', 'tool', 'Bash');
   }
   if (added) writeFileAtomic(path, JSON.stringify(settings, null, 2) + '\n');
@@ -280,6 +272,7 @@ export async function cmdHook(root, cfg, sub, flags = {}, opts = {}) {
   }
   const getBoardHooks = () => opts.boardHooks?.() || {boardActivity: laneActivity};
   if (sub === 'start' || sub === 'compact') {
+    opts.forgetReads?.(root);
     for (const l of opts.idleLines?.(root, cfg) || []) console.log(l);
     const source = sub === 'compact' ? 'compact' : String(input.source || 'startup');
     const startProcs = () => readRecords(root, cfg, 'procedures').items.filter(p => /\bsession start\b/i.test(p.when));

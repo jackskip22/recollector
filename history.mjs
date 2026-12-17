@@ -121,22 +121,51 @@ export function historyLines(root, cfg, text, {nowMs = Date.now(), only = null, 
 
 export const runOnly = command => command.replace(/<<-?\s*(['"]?)(\w+)\1[^\n]*\n[^]*?\n\s*\2(?=\s|$)/g, '<<$2');
 
+const READ_MS = 2 * 60 * 60 * 1000;
+function readsOf(root, cfg, input) {
+  const ti = input?.tool_input || {}, name = String(input?.tool_name || ''), keys = [];
+  const said = name === 'Read' ? String(ti.file_path || '') : name === 'Bash' ? String(ti.command || '') : '';
+  for (const m of said.matchAll(/procedures\/([\w.-]+)\.md\b/g)) keys.push(`proc:${m[1]}`);
+  const run = name === 'Bash' && /\brecollector(?:\.mjs)?\s+(?:brief|history|spec)\s+([^\n|;&>]*)/.exec(said);
+  if (run) {
+    for (const x of procedureMatches(loadProcedures(root, cfg).items.filter(p => !p.spec), {text: run[1]}).slice(0, 1)) keys.push(`proc:${x.p.id}`);
+    for (const t of named(topics(root, cfg), run[1])) keys.push(`spec:${t.spec}`);
+  }
+  return keys;
+}
+export function forgetReads(root) {
+  const file = gitStateFile(root, 'recollector-history-shown.json');
+  try { writeFileSync(file, '{}'); } catch {}
+}
+
 export function historyFor(root, cfg, input, {nowMs = Date.now()} = {}) {
   const isPrompt = typeof input?.prompt === 'string';
-  const text = isPrompt ? input.prompt : jobText(input);
-  const command = !isPrompt && input?.tool_name === 'Bash' ? runOnly(String(input?.tool_input?.command || '')) : '';
-  if (!text && !command) return '';
-  if (isPrompt && /^\s*<task-notification>/.test(text)) return '';
   const file = gitStateFile(root, 'recollector-history-shown.json');
   let shown = {};
   try { shown = JSON.parse(readFileSync(file, 'utf8')); } catch {}
-  const lines = isPrompt ? saidBeforeLines(root, cfg, text, {nowMs, shown}) : [];
-  if (text) lines.push(...topicPart(root, cfg, input, text, {nowMs, shown, isPrompt}));
-  const printed = new Set([...lines.join('\n').matchAll(/PROCEDURE (\S+) \(/g)].map(m => m[1]));
-  lines.push(...procedurePart(root, cfg, {text, command, isPrompt}, {nowMs, shown, printed}));
-  if (!lines.length) return '';
-  try { writeFileSync(file, JSON.stringify(shown)); } catch {}
+  const reads = isPrompt ? [] : readsOf(root, cfg, input);
+  for (const key of reads) shown[`read:${key}`] = nowMs;
+  const save = () => { try { writeFileSync(file, JSON.stringify(shown)); } catch {} };
+  const text = isPrompt ? input.prompt : jobText(input);
+  const command = !isPrompt && input?.tool_name === 'Bash' ? runOnly(String(input?.tool_input?.command || '')) : '';
+  if ((!text && !command) || (isPrompt && /^\s*<task-notification>/.test(text))) { if (reads.length) save(); return ''; }
+  const upload = isPrompt && /^\s*@"/.test(text);
+  const lines = upload ? [] : [...(isPrompt ? saidBeforeLines(root, cfg, text, {nowMs, shown}) : []), ...reminderLines(root, cfg, {text, command}, {nowMs, shown})];
+  if (lines.length || reads.length) save();
   return lines.join('\n');
+}
+
+function reminderLines(root, cfg, {text, command}, {nowMs, shown}) {
+  const quiet = key => nowMs - (shown[`read:${key}`] || 0) < READ_MS || nowMs - (shown[`named:${key}`] || 0) < SHOWN_MS;
+  const procs = procedureMatches(loadProcedures(root, cfg).items.filter(p => !p.spec), {text, command})
+    .filter(x => text || x.on).map(x => x.p).filter(p => !quiet(`proc:${p.id}`)).slice(0, 3);
+  const prods = text ? named(topics(root, cfg), text).filter(t => !quiet(`spec:${t.spec}`)).slice(0, 3) : [];
+  for (const p of procs) shown[`named:proc:${p.id}`] = nowMs;
+  for (const t of prods) shown[`named:spec:${t.spec}`] = nowMs;
+  return [
+    ...(procs.length ? [`PROCEDURE FOR THIS (read it before the work unless you have this session): ${procs.map(p => `${p.title} (records/procedures/${p.id}.md${p.owner ? `, owner ${p.owner}` : ''})`).join('; ')}`] : []),
+    ...(prods.length ? [`PRODUCT RULES AND HISTORY FOR THIS (read before the work unless you have this session): ${prods.map(t => `recollector history ${t.spec}`).join('; ')}`] : []),
+  ];
 }
 
 export function saidBeforeLines(root, cfg, text, {nowMs = Date.now(), shown = {}} = {}) {
@@ -150,42 +179,6 @@ export function saidBeforeLines(root, cfg, text, {nowMs = Date.now(), shown = {}
     ...found.map(({d}) => { const ds = days(d); return `- ${clip(d.title, 160)} [${d.id}, his words ${ds.length} time${ds.length === 1 ? '' : 's'}, ${ds[0]} to ${ds.at(-1)}]`; })];
 }
 
-function topicPart(root, cfg, input, text, {nowMs, shown, isPrompt}) {
-  const matched = named(topics(root, cfg), text);
-  if (matched.length) {
-    const due = new Set(matched.filter(t => !(nowMs - (shown[t.spec] || 0) < SHOWN_MS)).map(t => t.spec));
-    if (!due.size) return [];
-    const lines = historyLines(root, cfg, text, {nowMs, only: due});
-    if (lines.length) for (const spec of due) shown[spec] = nowMs;
-    return lines;
-  }
-  if (!isPrompt) return [];
-  const key = topicGroups(text, cfg).map(g => g[0]).sort().join('+');
-  if (!key || nowMs - (shown[`free:${key}`] || 0) < SHOWN_MS) return [];
-  const lines = historyLines(root, cfg, text, {nowMs});
-  if (lines.length) shown[`free:${key}`] = nowMs;
-  return lines;
-}
-
-function procedurePart(root, cfg, {text, command, isPrompt}, {nowMs, shown, printed}) {
-  const procedures = loadProcedures(root, cfg).items.filter(p => !p.spec && !printed.has(p.id));
-  const ranked = procedureMatches(procedures, {text, command}).filter(x => text ? true : x.on);
-  if (!ranked.length) return [];
-  const wait = text ? SHOWN_MS : ON_SHOWN_MS, due = ranked.filter(x => !(nowMs - (shown[`proc:${x.p.id}`] || 0) < wait));
-  const [first] = due;
-  if (!first) return [];
-  const full = first.on || !isPrompt || first.hits >= 2;
-  const others = ranked.filter(x => x !== first).slice(0, 3).map(x => `${x.p.title} (records/procedures/${x.p.id}.md)`);
-  const lines = [];
-  if (full) {
-    shown[`proc:${first.p.id}`] = nowMs;
-    lines.push(`HOW THIS WORK IS DONE: ${printProcedure(first.p, root, cfg)}`);
-    if (others.length) lines.push(`Also: ${others.join('; ')}`);
-  } else {
-    lines.push(`PROCEDURES THIS NAMES: ${[`${first.p.title} (records/procedures/${first.p.id}.md)`, ...others].join('; ')}`);
-  }
-  return lines;
-}
 export const historyForPre = historyFor;
 
 export function cmdHistory(root, cfg, flags, rest) {

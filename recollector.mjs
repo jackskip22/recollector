@@ -62,7 +62,8 @@ import {fromArchive, shelfLines, tidyShelf} from './shelf.mjs';
 import {newestLines, statusLines} from './newest.mjs';
 import {cmdToday, unmovedLines} from './today.mjs';
 import {cmdIntegrator} from './record-health.mjs';
-import {cmdHistory, historyForPre} from './history.mjs';
+import {cmdHistory, forgetReads, historyForPre} from './history.mjs';
+import {CITE_RE, lostCites, PAGE_CHARS, PAGE_LINES, procedureMatches as proceduresSaying, putStep} from './procedures.mjs';
 import {cmdIncoming} from './incoming.mjs';
 import {cmdJob, cmdJobs, jobOpenFlags, keepOpen, requireJob} from './jobs.mjs';
 import {deliveryGapHits, gapBoardLines, noteJobGap, openRewrite} from './gaps.mjs';
@@ -400,7 +401,7 @@ function buildAgentsSection(withMail) {
     '- Before a task, run `recollector brief <the task>` and follow what it prints. Before you ask the user anything, run `recollector brief <your question>`, and if they already answered, use that answer.',
     '- Nothing leaves you unchecked: write anything going to the user or another agent (a message, a mail, a prompt, a file) as a draft and run `recollector before <draft>`. It stops only when the draft breaks a rule (a leaked key, a forbidden command or phrase, a public-text rule, a question a live decision already answers, or a positively asserted procedure prohibition) and shows other related rules as non-blocking reminders. Change a violating draft, or rerun with `--ok "<why it obeys>"` for a real exception. Send exactly what passed. Where the harness has hooks, `recollector hook send` and `hook stop` run the same check.',
     "- The user's messages are recorded as they arrive where the hooks are installed. Otherwise record their exact words yourself (`word`). Say in one line what a word decides (`note`), and open anything to do (`item`, with who does it and when it is done). Treat ideas and findings from anywhere, other agents and reports included, the same way: work, a note, or a recorded decision not to, with the reason.",
-    "- A procedure is a concise summary of how a job is done. When the user corrects you, fix the thing, and if it changes how the job is done, rewrite that step (`procedure`) so the procedure stays a concise summary: no dates, quotes or stories in it. The user's words and decisions stay in the records (`decide`) and are never copied into procedures.",
+    "- Each job has one procedure, one page long, with one owner, found by its `when` words. Read it whole before the job. Every rule the user gives for a job is a step of it ending with the cites of their words: `decide \"<the rule>\" --words <cites> --into <procedure>` writes the decision (the record of why) and the step together. A step their words back stays until their newer words replace it (`--into <procedure>:<step>`). Make or change a procedure with `procedure`, and `procedures --lost` names any rule that fell out.",
     "- A note, title or summary an agent writes is never the user's words. Quote them verbatim and never attribute to them a figure or rule they did not say.",
     "- Keep to the user's order: read the goal and the parked items every turn. Work they put after something else is an item with `--status parked` saying what it waits for, and `before` names it beside any draft that touches it.",
     '- Before you stop, act on the loose ends `now` lists and update `HANDOFF.md` to how things stand.',
@@ -1152,6 +1153,33 @@ function cmdTidy(root, cfg, flags) {
   console.log(`tidy: removed ${removed} closed, ${items.length - removed} live; archived ${archived.length} decisions (superseded or finished)`);
 }
 
+function intoProcedure(root, cfg, flags, pos) {
+  const into = optionText(flags.into);
+  if (into === 'charter' || flags.chose !== undefined) return;
+  const id = slugify(optionText(flags.name) || pos.join(' ').replace(/\s+/g, ' ').trim()), decisions = loadDecisions(root, cfg).items;
+  const d = decisions.find(x => x.id === id);
+  if (!d || d.specs?.length) return;
+  const old = parseList(optionText(flags.supersedes)).map(o => slugify(o)), gone = decisions.filter(x => old.some(o => x.id === o || x.id.startsWith(o)));
+  const oldCites = gone.flatMap(x => x.words), oldTitles = gone.map(x => x.title), procs = loadProcedures(root, cfg).items.filter(p => !p.spec);
+  let [proc, at] = (into || '').split(':');
+  if (!proc && gone.length) proc = procs.find(p => oldCites.some(c => (p.body.match(CITE_RE) || []).includes(c)) || oldTitles.some(t => p.body.includes(t.replace(/\.$/, ''))))?.id || '';
+  if (!proc) {
+    const [best] = proceduresSaying(procs, {text: d.title});
+    if (best) console.log(`HOW A JOB IS DONE? If this rule changes how a job is done, it is a step of that job's procedure: recollector decide --name ${d.id} --into ${best.p.id}`);
+    return;
+  }
+  const res = putStep(root, cfg, proc, d.title, d.words, {at: Number(at) || 0, replacing: oldCites, replacingTitles: oldTitles});
+  console.log(`step ${res.step} of procedure ${res.id} holds it${res.replaced.length ? ` (its words replace ${res.replaced.join(', ')})` : ''}`);
+}
+
+function cmdProcedures(root, cfg, flags) {
+  if (!flags.lost) fail('usage: recollector procedures --lost');
+  const lost = lostCites(root, cfg), words = loadWords(root, cfg);
+  if (!lost.length) { console.log('No rule of theirs has left the procedures.'); return; }
+  console.log(`RULES LOST FROM PROCEDURES (${lost.length}, newest first). Put each that still holds back as a step (recollector decide "<the rule>" --words <cite> --into <procedure>), or name the newer words that replaced it (recollector procedure update <procedure> --replaced <cite>):`);
+  for (const {cite, id} of lost) { const w = words.byCite.get(cite); console.log(`- ${cite} (was in ${id})${w ? `: "${clip(w.quote, 220)}"` : ''}`); }
+}
+
 function cmdProcedure(root, cfg, flags, pos) {
   rejectInventedTimeFlags(flags);
   const now = nowInZone(cfg), [sub, target] = pos, editing = sub === 'update' || sub === 'edit', name = optionText(flags.name);
@@ -1167,9 +1195,9 @@ function cmdProcedure(root, cfg, flags, pos) {
   if (!entry && !body) fail('--body is required. Use --body - to read it from stdin.');
   if (flags.note) body = body ? `${body}\n\n- ${flags.note}` : `- ${flags.note}`;
   const words = parseList(flags.words);
-  citedWords(root, cfg, words);
+  citedWords(root, cfg, [...words, ...parseList(flags.replaced)]);
   noteClock(now, cfg, entry?.meta.updated, id);
-  const meta = {...entry?.meta, id, title: title || entry?.meta.title, owner: flags.owner ?? entry?.meta.owner, when: flags.when ?? entry?.meta.when, on: flags.on ?? entry?.meta.on, tool: flags.tool ?? entry?.meta.tool, words: formatList([...parseList(entry?.meta.words), ...words]), tags: formatList([...parseList(entry?.meta.tags), ...parseList(flags.tags)]), updated: now.stamp};
+  const meta = {...entry?.meta, id, title: title || entry?.meta.title, owner: flags.owner ?? entry?.meta.owner, when: flags.when ?? entry?.meta.when, on: flags.on ?? entry?.meta.on, tool: flags.tool ?? entry?.meta.tool, words: formatList([...parseList(entry?.meta.words), ...words]), replaced: formatList([...parseList(entry?.meta.replaced), ...parseList(flags.replaced)]), tags: formatList([...parseList(entry?.meta.tags), ...parseList(flags.tags)]), updated: now.stamp};
   writeFileAtomic(entry?.absPath || join(dir, `${id}.md`), serializeFrontMatter(meta, body, PROCEDURE_KEY_ORDER));
   console.log(`${entry ? 'updated' : 'recorded'} procedure ${id} (${now.stamp})`);
 }
@@ -1192,7 +1220,7 @@ function cmdCheck(root, cfg, flags, hooks) {
   for (const p of procedures.items) {
     const nums = [...p.body.matchAll(/^(\d+)\. /gm)].map(m => Number(m[1])), dup = nums.filter((n, i) => nums.indexOf(n) !== i);
     if (dup.length && !/^Retired:/.test(p.title || '')) warnings.push(`procedure ${p.id}: step numbers repeat (${[...new Set(dup)].join(', ')}): renumber it`);
-    if (nums.length > PROCEDURE_STEPS_MAX && !p.id.startsWith('product-') && !/^Retired:/.test(p.title || '')) warnings.push(`procedure ${p.id}: ${nums.length} steps, keep ${PROCEDURE_STEPS_MAX} or fewer: move the mechanical ones into its tool${p.tool ? '' : ' (it names none: give it a tool: line)'}`);
+    if (!p.spec && !/^Retired:/.test(p.title || '') && (p.body.trim().split('\n').length > PAGE_LINES || p.body.trim().length > PAGE_CHARS)) warnings.push(`procedure ${p.id}: longer than a page (${PAGE_LINES} lines or ${PAGE_CHARS} characters): move the mechanical steps into its tool${p.tool ? '' : ' (it names none: give it a tool: line)'}`);
   }
   for (const r of shippedUnsaved(root, cfg, {fetch: true})) warnings.push(`NOT SAVED: ${r.what} shipped ${r.stamp.slice(0, 16)} from ${r.commit.slice(0, 12)}, ${r.state}`);
   if (fundamentals.length > FUNDAMENTALS_MAX) warnings.push(`fundamentals: ${fundamentals.length} lines, keep ${FUNDAMENTALS_MAX} or fewer`);
@@ -1691,7 +1719,7 @@ const claudeHookOpts = () => ({
   matchingOrders,
   fromArchive,
   statusLines,
-  historyFor: historyForPre,
+  historyFor: historyForPre, forgetReads,
   orderLine,
   reconcileLine: (root, cfg) => reconcileBoardLine(root, freshReconcile(root, cfg, {background: true})),
   unmovedLines: (root, cfg, o = {}) => unmovedLines(root, cfg, {...o, rec: freshReconcile(root, cfg, {background: true})}),
@@ -1714,8 +1742,8 @@ function usage(command) {
   init [--config] [--mail] [--claude-code] [--starter] [--with PLUGINS] [--no-billing-guard]
   ${word}
   note <cite> <what it decides> [--supersedes CITE]
-  decide <the decision in one line> --words CITES [--into PLAYBOOK[:STEP]|charter] [--topics a,b] [--area AREA] [--supersedes ID] [--beside [ID]] [--pin] [--once WORK] [--spec PRODUCT [--test TEST]]
-  decide --chose TEXT [--not "B|C"] [--open "D"] --words CITE [--question ITEM] [--done] [--into PLAYBOOK[:STEP]]
+  decide <the decision in one line> --words CITES [--into PROCEDURE[:STEP]|charter] [--topics a,b] [--area AREA] [--supersedes ID] [--beside [ID]] [--pin] [--once WORK] [--spec PRODUCT [--test TEST]]
+  decide --chose TEXT [--not "B|C"] [--open "D"] --words CITE [--question ITEM] [--done] [--into PROCEDURE[:STEP]]
   spec [<product>] [--full]
   history <product or the work you are about to start>   (his newest words, landed, shipped and open work on it)
   incoming [--sort]                (branches sent to the lead or started that no home holds and no item or disposition names;
@@ -1745,7 +1773,8 @@ function usage(command) {
   job open <title> --holder <who> [--words CITES]   (a job: the work for one goal lives under it)
   jobs [<job-id>]                  (every job and what is open under it, or one job whole)
   item open|idea|update ... --job <job-id>   (new work opens under a job, or is a job: --tags job)
-  procedure --title TEXT --body TEXT [--when TEXT] [--owner WHO] | procedure update <id>
+  procedure --title TEXT --body TEXT [--when TEXT] [--owner WHO] | procedure update <id> [--replaced CITES]
+  procedures --lost               (the person's words procedures carried and none carries now)
   now [--days N] [--holder NAME] [--full]
   check | render [--check]
   hook start|compact|prompt|send|stop|pre|tool
@@ -1789,7 +1818,7 @@ export async function main(argv = process.argv.slice(2), opts = {}) {
       case 'tidy': return locked(cfg => cmdTidy(root, cfg));
       case 'word': return locked(cfg => cmdWord(root, cfg, flags, rest));
       case 'note': return locked(cfg => cmdNote(root, cfg, flags, rest));
-      case 'decide': return locked(cfg => cmdDecide(root, cfg, flags, rest));
+      case 'decide': return locked(cfg => { cmdDecide(root, cfg, flags, rest); intoProcedure(root, cfg, flags, rest); });
       case 'item': return locked(cfg => {
         if (flags.job !== undefined && flags.job !== true) flags.tags = [...parseList(flags.tags), `job:${String(flags.job).trim()}`].join(', ');
         const opening = ['open', 'add', 'new'].includes(rest[0]) || (!rest[0] && flags.title) || (rest[0] === 'idea' && (Boolean(flags.title) || !findRecord(root, cfg, 'work', rest[1] || '', loadWork)));
@@ -1806,6 +1835,7 @@ export async function main(argv = process.argv.slice(2), opts = {}) {
         return locked(cfg => cmdItem(root, cfg, jobOpenFlags(flags, rest.slice(1)), ['open'], itemHooks));
       }
       case 'procedure': return locked(cfg => cmdProcedure(root, cfg, flags, rest));
+      case 'procedures': return locked(cfg => cmdProcedures(root, cfg, flags));
       case 'check': return cmdCheck(root, config(), flags, hooks);
       case 'render': return flags.check ? cmdRender(root, config(), flags, hooks) : locked(cfg => cmdRender(root, cfg, flags, hooks));
       case 'hook': return await cmdHook(root, config(), rest[0], flags, claudeHookOpts());

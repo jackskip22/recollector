@@ -64,7 +64,7 @@ export function todayLines(root, cfg) {
   const counts = {};
   out.push(...incomingLines(root, cfg, {nowMs: now.epochMs, counts}));
   const health = healthLines(root, cfg, {now, loose: counts.loose === undefined ? undefined : counts.loose + counts.incoming});
-  out.push(...procedureFaultLines(loadProcedures(root, cfg).items));
+  out.push(...procedureFaultLines(loadProcedures(root, cfg).items, {root, cfg}));
   return ['TODAY (facts, not rules):', ...health, ...out];
 }
 

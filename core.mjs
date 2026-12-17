@@ -15,7 +15,7 @@ export const CLOSED_STATUSES = new Set(['done', 'declined', 'superseded']);
 export const CLOCK_GRACE_MS = 5 * 60 * 1000;
 export const WORK_KEY_ORDER = ['id', 'title', 'area', 'status', 'priority', 'holder', 'lane', 'where', 'next', 'agent_note', 'question', 'options', 'asked', 'answered', 'due', 'minutes', 'done_when', 'updated', 'status_inferred', 'words', 'tags', 'view', 'section', 'order', 'branches', 'evidence', 'proof'];
 export const DECISION_KEY_ORDER = ['id', 'title', 'area', 'status', 'pin', 'once', 'home', 'spec', 'test', 'topics', 'words', 'supersedes', 'superseded_by', 'beside', 'updated'];
-export const PROCEDURE_KEY_ORDER = ['id', 'title', 'owner', 'when', 'on', 'tool', 'updated', 'words', 'tags', 'section', 'order'];
+export const PROCEDURE_KEY_ORDER = ['id', 'title', 'owner', 'when', 'on', 'tool', 'updated', 'words', 'replaced', 'tags', 'section', 'order'];
 export const TRIAGE_STALE_HOURS = {P0: 2, P1: 8, P2: 72};
 export const PROCEDURE_STEPS_MAX = 12;
 export const FUNDAMENTALS_MAX = 12;
@@ -723,7 +723,7 @@ export function cmdDecide(root, cfg, flags, pos, opts = {}) {
   rejectInventedTimeFlags(flags);
   if (flags.chose !== undefined || flags.not !== undefined || flags.open !== undefined || flags.question !== undefined) return cmdDecideChoice(root, cfg, flags, pos, cmdDecide);
   const now = nowInZone(cfg), title = pos.join(' ').replace(/\s+/g, ' ').trim(), name = optionText(flags.name);
-  if (!title && !name) fail('usage: recollector decide "<the decision in one line>" --words CITES [--into PLAYBOOK[:STEP] | --into charter] [--topics a,b] [--area AREA] [--supersedes ID] [--beside [ID]] [--pin] [--once WORK] [--name ID] [--body -]');
+  if (!title && !name) fail('usage: recollector decide "<the decision in one line>" --words CITES [--into PROCEDURE[:STEP] | --into charter] [--topics a,b] [--area AREA] [--supersedes ID] [--beside [ID]] [--pin] [--once WORK] [--name ID] [--body -]');
   const id = slugify(name || title), dir = join(root, cfg.recordsDir, 'decisions'), file = join(dir, `${id}.md`);
   const prev = existsSync(file) ? parseFrontMatter(readFileSync(file, 'utf8')) : null;
   if (!prev && !title) fail(`decision not found: ${id}`);

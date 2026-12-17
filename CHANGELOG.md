@@ -1,5 +1,30 @@
 # Changelog
 
+## 2.4.0 (2026-12-17)
+
+The procedure is the key record. Each job has one, one page long, with one owner, found by the words only that job
+uses. Every rule the owner gave for the job is a step of it, and a step the owner's words back is never dropped.
+
+- `decide "<rule>" --words <cites> --into <procedure>` writes the decision (the record of why) and puts the rule into
+  the procedure as a step ending with its cites, with the cites added to `words:`. A rule said again rewrites its own
+  step. `--into <procedure>:<step>` replaces that step, and the words it held move to the procedure's new `replaced:`
+  line. A decision that supersedes one a step holds rewrites that step in place, so the old rule never stays beside the
+  new one. A decision with no `--into` whose words name a procedure says which one to put it in. Before, `--into` was
+  ignored and rules lived only in decisions, so a rule folded into another decision could vanish from every search.
+- `today` lists **RULES LOST FROM PROCEDURES**: the owner's words a procedure carried in git history and none carries
+  now, unless `replaced:` names them. `procedures --lost` prints them all with their quotes, newest first. Product pages
+  are left out, since their rules are the decisions and words that name the product.
+- A procedure is one page: `today` and `check` name any over 40 lines or 4,000 characters. This replaces the 12-step limit.
+- The hooks remind, never paste. When a message, a job handed out or a command names a procedure (one of its `when:`
+  words, or the tool it owns) or a product, the hook prints one line naming it and where to read it, so whoever does
+  the work knows it exists and reads it first if they have not. A procedure whose file was opened, or a subject `brief`,
+  `history` or `spec` ran on, is not named again for two hours, and a new session or a compaction forgets those reads.
+  The pre-tool hook now sees file reads (`Read` joins its matcher) for this. Before, a whole procedure or a product's
+  history was pasted into the context, often for work already read. Keep `when:` to the words only that job uses.
+- A message that carries an upload (a worker's report) prints no SAID BEFORE, no procedure and no product.
+- `procedure update <id> --replaced <cites>` records the words a newer rule replaced.
+- The agent guide and the integrator's brief say the same: rules are steps of their procedure, and a fold keeps every one.
+
 ## 2.3.0 (2026-12-17)
 
 - The hooks put the right procedure in front of the work, found one way (`procedureMatches` in the new

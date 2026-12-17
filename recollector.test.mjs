@@ -67,14 +67,15 @@ describe('recollector standalone CLI', () => {
     assert.doesNotMatch(miss, /KNOWN/);
   });
 
-  it('a procedure prints its steps before a command it names runs, and before checks a draft that names one', () => {
+  it('a procedure is named in one line before a command it names runs, and before checks a draft that names one', () => {
     runCmd(root, ['init']);
     runCmd(root, ['procedure', '--title', 'Calls on the API key', '--on', 'model-call.mjs, /api\\.anthropic\\.com/', '--body', '1. Give whole files and the import closure.']);
     const pre = runCmd(root, ['hook', 'pre'], false, {}, JSON.stringify({tool_name: 'Bash', tool_input: {command: 'node tools/model-call.mjs p.md --dry-run'}})).stdout;
     const ctx = JSON.parse(pre).hookSpecificOutput;
     assert.equal(ctx.hookEventName, 'PreToolUse');
     assert.equal(ctx.permissionDecision, undefined);
-    assert.match(ctx.additionalContext, /PROCEDURE calls-on-the-api-key[^\n]*\n1\. Give whole files/);
+    assert.match(ctx.additionalContext, /^PROCEDURE FOR THIS[^\n]*Calls on the API key \(records\/procedures\/calls-on-the-api-key\.md\)$/);
+    assert.doesNotMatch(ctx.additionalContext, /Give whole files/);
     assert.equal(runCmd(root, ['hook', 'pre'], false, {}, JSON.stringify({tool_name: 'Bash', tool_input: {command: 'node tools/model-call.mjs p.md'}})).stdout.trim(), '');
     assert.equal(runCmd(root, ['hook', 'pre'], false, {}, JSON.stringify({tool_name: 'Bash', tool_input: {command: 'ls'}})).stdout.trim(), '');
     const before = runCmd(root, ['before', '--kind', 'packet', 'Packet: POST to https://api.anthropic.com/v1/messages with three files.']).stdout;
@@ -203,16 +204,20 @@ describe('recollector standalone CLI', () => {
     assert.match(runCmd(root, ['now']).stdout, /- product-editor: What the editor is — generated: recollector spec editor/);
   });
 
-  it('decide keeps the rule in its own record and never copies it into a procedure', () => {
+  it('decide --into puts the rule into its procedure as a step with the words behind it, beside its own record', () => {
     git(root, ['init', '-q']);
     runCmd(root, ['init']);
     const cite = /recorded (\S+)/.exec(runCmd(root, ['word', 'never deploy on a Friday']).stdout)[1];
-    runCmd(root, ['procedure', '--title', 'Deploy', '--body', '1. Build it.\n2. Ship it.']);
-    const out = runCmd(root, ['decide', 'Never deploy on a Friday', '--words', cite, '--into', 'deploy:2']).stdout;
+    runCmd(root, ['procedure', '--title', 'Deploy', '--when', 'deploy', '--body', '1. Build it.\n2. Ship it.']);
+    const out = runCmd(root, ['decide', 'Never deploy on a Friday', '--words', cite, '--into', 'deploy']).stdout;
     assert.match(out, /decided never-deploy-on-a-friday/);
-    assert.doesNotMatch(out, /HOME:|PROCEDURE: put this rule/);
-    assert.equal(readFileSync(join(root, 'records', 'procedures', 'deploy.md'), 'utf8').includes('Friday'), false);
+    assert.match(out, /step 3 of procedure deploy holds it/);
+    const proc = readFileSync(join(root, 'records', 'procedures', 'deploy.md'), 'utf8');
+    assert.match(proc, new RegExp(`^3\\. Never deploy on a Friday\\. \\(${cite}\\)$`, 'm'));
+    assert.match(proc, new RegExp(`^words: ${cite}$`, 'm'));
     assert.match(readFileSync(join(root, 'records', 'decisions', 'never-deploy-on-a-friday.md'), 'utf8'), /never deploy on a Friday/);
+    const cite2 = /recorded (\S+)/.exec(runCmd(root, ['word', 'never deploy on a weekend']).stdout)[1];
+    assert.match(runCmd(root, ['decide', 'Deploy only on a weekday', '--words', cite2]).stdout, /HOW A JOB IS DONE\? [^\n]*--into deploy/);
   });
   it('item done --proof checks the proof: a commit on its branch, a log that passed, and refuses one that does not hold', () => {
     git(root, ['init', '-q', '-b', 'main']);

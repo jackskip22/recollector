@@ -4,7 +4,7 @@ import {mkdirSync, mkdtempSync, writeFileSync} from 'node:fs';
 import {join} from 'node:path';
 import {tmpdir} from 'node:os';
 import {execFileSync} from 'node:child_process';
-import {historyFor, historyLines, jobText, runOnly} from './history.mjs';
+import {forgetReads, historyFor, historyLines, jobText, runOnly} from './history.mjs';
 
 const cfg = {recordsDir: 'records', timezone: 'UTC', views: [], areas: ['team'], raw: {}};
 const NOW = Date.parse('2026-12-12T12:00:00Z');
@@ -43,17 +43,17 @@ test('work on a platform prints its procedure in full first, then the newest pro
   assert.match(text, /- open iphone-lab \(open, nobody\): iOS apps work on a real iPhone, next: simulator journeys\n {2}newest problem in its log: 2026-12-11 09:30 AWST: device run 1: the Add menu did not open/);
 });
 
-test('his message or a job handed out prints it, once in ten minutes a topic, and never for other calls', () => {
+test('his message or a job handed out names the product in one line, once in ten minutes, and never for other calls', () => {
   const r = root();
-  assert.match(historyFor(r, cfg, brief('NEW9: redo the Tuner App save'), {nowMs: NOW}), /HISTORY OF TUNER APP/);
+  assert.match(historyFor(r, cfg, brief('NEW9: redo the Tuner App save'), {nowMs: NOW}), /^PRODUCT RULES AND HISTORY FOR THIS \(read before the work unless you have this session\): recollector history tuner$/m);
+  assert.doesNotMatch(historyFor(r, cfg, brief('NEW9: redo the Tuner App save'), {nowMs: NOW}), /HISTORY OF TUNER APP/);
   assert.equal(historyFor(r, cfg, {prompt: 'and the Tuner App hints'}, {nowMs: NOW + 60e3}), '');
-  assert.match(historyFor(r, cfg, {prompt: 'and the Tuner App hints'}, {nowMs: NOW + 11 * 60e3}), /HISTORY OF TUNER APP/);
+  assert.match(historyFor(r, cfg, {prompt: 'and the Tuner App hints'}, {nowMs: NOW + 11 * 60e3}), /recollector history tuner/);
   const r2 = root();
   assert.equal(historyFor(r2, cfg, {tool_name: 'Bash', tool_input: {command: 'grep -r "Tuner App" src'}}, {nowMs: NOW}), '');
   assert.equal(historyFor(r2, cfg, {tool_name: 'Write', tool_input: {file_path: 'src/tuner.js', content: 'Tuner App'}}, {nowMs: NOW}), '');
-  assert.match(historyFor(r2, cfg, {tool_name: 'Write', tool_input: {file_path: 'packets/new9.md', content: 'Tuner App save'}}, {nowMs: NOW}), /HISTORY OF TUNER APP/);
+  assert.match(historyFor(r2, cfg, {tool_name: 'Write', tool_input: {file_path: 'packets/new9.md', content: 'Tuner App save'}}, {nowMs: NOW}), /recollector history tuner/);
 });
-
 test('a job is a message, a new session, a brief or packet file, or a mail to a job, never mail to the lead', () => {
   assert.ok(jobText({tool_name: 'mcp__claude-code-remote__create_session', tool_input: {prompt: 'build it'}}));
   assert.ok(jobText({tool_name: 'Bash', tool_input: {command: 'git update-index --cacheinfo 100644,$B,mail/ig5/x.md'}}));
@@ -104,10 +104,6 @@ test('a product with no spec procedure (e.g. JPEG XL for Obsidian) matches all l
   assert.doesNotMatch(text, /jxl-ios/, 'JPEG XL for iOS must not leak into JPEG XL for Obsidian');
   assert.match(text, / {2}\+ 3 more: recollector history JPEG XL for Obsidian$/);
 
-  const hooked = historyFor(r, cfg, {prompt: 'JPEG XL for Obsidian'}, {nowMs: NOW});
-  assert.match(hooked, /OPEN WORK ON JPEG XL FOR OBSIDIAN/);
-  assert.ok(hooked.length < 9000);
-  assert.equal(historyFor(r, cfg, {prompt: 'JPEG XL for Obsidian'}, {nowMs: NOW + 60e3}), '');
 });
 
 test('a procedure named under another topic\'s "Also for" still prints in full for its own topic', () => {
@@ -119,33 +115,44 @@ test('a procedure named under another topic\'s "Also for" still prints in full f
   assert.match(text, /HOW IOS APPS WORK IS DONE: PROCEDURE apple \(Build and check Apple apps\)[^]*2\. Run the journey on real devices in the device lab\./);
 });
 
-test('a message to a helper shows the procedure its words name, not only products (17 Dec: Antigravity "no reserve")', () => {
+test('a message to a helper names the procedure its words name, in one line, never pasted whole (17 Dec 20:49)', () => {
   const r = root();
-  writeFileSync(join(r, 'records/procedures/antigravity.md'), '---\nid: antigravity\ntitle: Antigravity: how we run it\nowner: the lead\nwhen: antigravity, anti-gravity, neon, lane, quota\non: lane-brief.sh, /\\bagy\\b/\n---\n1. Brief it.\n5. Never conserve Antigravity: no lane waits for quota.\n');
+  writeFileSync(join(r, 'records/procedures/antigravity.md'), '---\nid: antigravity\ntitle: Antigravity: how we run it\nowner: the lead\nwhen: antigravity, anti-gravity, neon, gemini quota\non: lane-brief.sh, /\\bagy\\b/\n---\n1. Brief it.\n5. Never conserve Antigravity: no lane waits for quota.\n');
   const out = historyFor(r, cfg, brief('Open four Neon lanes. Start two now and the rest once the Gemini quota leaves room.'), {nowMs: NOW});
-  assert.match(out, /HOW THIS WORK IS DONE: PROCEDURE antigravity \(Antigravity: how we run it\) governs this\. Its owner: the lead\./);
-  assert.match(out, /5\. Never conserve Antigravity/);
+  assert.equal(out, 'PROCEDURE FOR THIS (read it before the work unless you have this session): Antigravity: how we run it (records/procedures/antigravity.md, owner the lead)');
   assert.equal(historyFor(r, cfg, brief('two more Neon lanes'), {nowMs: NOW + 60e3}), '');
-  assert.match(historyFor(r, cfg, brief('two more Neon lanes'), {nowMs: NOW + 11 * 60e3}), /PROCEDURE antigravity/);
+  assert.match(historyFor(r, cfg, brief('two more Neon lanes'), {nowMs: NOW + 11 * 60e3}), /PROCEDURE FOR THIS[^\n]*antigravity\.md/);
 });
 
-test('a command shows the procedure that owns the tool it runs, once an hour, and nothing for other commands', () => {
+test('a procedure read is not named again for two hours, and a new session or compaction forgets the read', () => {
+  const r = root();
+  writeFileSync(join(r, 'records/procedures/antigravity.md'), '---\nid: antigravity\ntitle: Antigravity\nwhen: neon\n---\n5. No reserve.\n');
+  assert.equal(historyFor(r, cfg, {tool_name: 'Read', tool_input: {file_path: join(r, 'records/procedures/antigravity.md')}}, {nowMs: NOW}), '');
+  assert.equal(historyFor(r, cfg, brief('two Neon lanes'), {nowMs: NOW + 60e3}), '');
+  assert.equal(historyFor(r, cfg, brief('two Neon lanes'), {nowMs: NOW + 119 * 60e3}), '');
+  assert.match(historyFor(r, cfg, brief('two Neon lanes'), {nowMs: NOW + 121 * 60e3}), /PROCEDURE FOR THIS/);
+  historyFor(r, cfg, {tool_name: 'Bash', tool_input: {command: 'node tool/recollector.mjs brief neon lanes'}}, {nowMs: NOW + 130 * 60e3});
+  assert.equal(historyFor(r, cfg, brief('two Neon lanes'), {nowMs: NOW + 150 * 60e3}), '');
+  forgetReads(r);
+  assert.match(historyFor(r, cfg, brief('two Neon lanes'), {nowMs: NOW + 151 * 60e3}), /PROCEDURE FOR THIS/);
+});
+test('a command names the procedure that owns the tool it runs, and nothing for other commands', () => {
   const r = root();
   writeFileSync(join(r, 'records/procedures/antigravity.md'), '---\nid: antigravity\ntitle: Antigravity\nwhen: neon, lane\non: lane-brief.sh, /\\bagy\\b/\n---\n5. No reserve.\n');
   const bash = command => ({tool_name: 'Bash', tool_input: {command}});
-  assert.match(historyFor(r, cfg, bash('bash handover/tools/lead/lane-brief.sh ios-code main base BRIEF.md'), {nowMs: NOW}), /PROCEDURE antigravity/);
-  assert.equal(historyFor(r, cfg, bash('agy -p /usage'), {nowMs: NOW + 20 * 60e3}), '');
-  assert.match(historyFor(r, cfg, bash('agy -p /usage'), {nowMs: NOW + 61 * 60e3}), /5\. No reserve\./);
+  assert.match(historyFor(r, cfg, bash('bash handover/tools/lead/lane-brief.sh ios-code main base BRIEF.md'), {nowMs: NOW}), /PROCEDURE FOR THIS[^\n]*antigravity\.md/);
+  assert.equal(historyFor(r, cfg, bash('agy -p /usage'), {nowMs: NOW + 5 * 60e3}), '');
+  assert.match(historyFor(r, cfg, bash('agy -p /usage'), {nowMs: NOW + 11 * 60e3}), /antigravity\.md/);
+  assert.doesNotMatch(historyFor(r, cfg, bash('agy -p /usage'), {nowMs: NOW + 30 * 60e3}), /No reserve/);
   assert.equal(historyFor(r, cfg, bash('git log --oneline -3 # neon lane notes'), {nowMs: NOW + 200 * 60e3}), '');
 });
-
-test('his message names a procedure by name on one term and prints it in full on two', () => {
+test('one word of a procedure\'s own names it: a reminder that it exists, not the page', () => {
   const r = root();
-  writeFileSync(join(r, 'records/procedures/antigravity.md'), '---\nid: antigravity\ntitle: Antigravity\nwhen: anti gravity, quota, balance\n---\n5. No reserve.\n');
-  assert.match(historyFor(r, cfg, {prompt: 'how is anti-gravity going'}, {nowMs: NOW}), /^PROCEDURES THIS NAMES: Antigravity \(records\/procedures\/antigravity\.md\)$/m);
-  assert.match(historyFor(r, cfg, {prompt: 'never conserve the anti-gravity balance'}, {nowMs: NOW + 60e3}), /HOW THIS WORK IS DONE: PROCEDURE antigravity[^]*5\. No reserve\./);
+  writeFileSync(join(r, 'records/procedures/antigravity.md'), '---\nid: antigravity\ntitle: Antigravity\nwhen: anti gravity, neon\n---\n5. No reserve.\n');
+  const out = historyFor(r, cfg, {prompt: 'how is anti-gravity going'}, {nowMs: NOW});
+  assert.match(out, /^PROCEDURE FOR THIS[^\n]*Antigravity \(records\/procedures\/antigravity\.md\)$/m);
+  assert.doesNotMatch(out, /No reserve/);
 });
-
 test('his message that repeats a decision of an earlier day says so, once in ten minutes', () => {
   const r = root();
   writeFileSync(join(r, 'records/decisions/use-it-up.md'), '---\nid: use-it-up\ntitle: Never conserve the Antigravity quota: use it from 100 percent to 0 percent, no lane waits to save it\nstatus: live\nwords: 2026-12-11#w-a, 2026-12-15#w-b\nupdated: 2026-12-15 10:00 AWST\n---\n> "use it up"\n');
@@ -163,5 +170,13 @@ test('a command matches by what it runs, not by the here-document text it writes
   writeFileSync(join(r, 'records/procedures/land.md'), '---\nid: land\ntitle: Land\non: land.sh\n---\n1. Check.\n');
   const bash = command => ({tool_name: 'Bash', tool_input: {command}});
   assert.equal(historyFor(r, cfg, bash("cat > t.mjs <<'EOF'\nbash land.sh check\nEOF"), {nowMs: NOW}), '');
-  assert.match(historyFor(r, cfg, bash('bash land.sh check wt'), {nowMs: NOW}), /PROCEDURE land/);
+  assert.match(historyFor(r, cfg, bash('bash land.sh check wt'), {nowMs: NOW}), /PROCEDURE FOR THIS[^\n]*land\.md/);
+});
+
+test('a message carrying an upload names no rule and no procedure: its words are the worker report', () => {
+  const r = root();
+  writeFileSync(join(r, 'records/procedures/antigravity.md'), '---\nid: antigravity\ntitle: Antigravity\nwhen: host, runner, quota\n---\n5. No reserve.\n');
+  writeFileSync(join(r, 'records/decisions/use-it-up.md'), '---\nid: use-it-up\ntitle: Never conserve the Antigravity quota: use it from 100 percent to 0 percent, no lane waits to save it\nstatus: live\nwords: 2026-12-11#w-a\n---\n');
+  const out = historyFor(r, cfg, {prompt: '@"/up/x-return-1.zip" never conserve the antigravity quota, use it from 100 percent to 0 percent, no lane waits, host runners'}, {nowMs: NOW});
+  assert.doesNotMatch(out, /SAID BEFORE|PROCEDURE antigravity/);
 });

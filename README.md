@@ -36,8 +36,8 @@ All five records are plain Markdown files with YAML-style front matter under `re
 | Record | What it holds | The rule the core enforces |
 | --- | --- | --- |
 | **Words** (`records/words/YYYY-MM-DD.md`) | Every message from the owner, verbatim, stamped by the system clock, with a cite | Recorded by the hook or `word`, never with an invented time. Only these approve anything. |
-| **Decisions** (`records/decisions/*.md`) | One-line rulings citing the owner's words, written into the procedure or spec they govern | Newest words win. A superseded decision points to what replaced it. |
-| **Procedures** (`records/procedures/*.md`) | One playbook per job with one `owner:`, 12 judgment steps at most, naming its one `tool:`, the words that name the job (`when:`) and the commands it owns (`on:`) | Printed by `brief`, before a command it owns runs, and before any message or job whose words name it. `today` names procedures written twice and any with no owner. |
+| **Decisions** (`records/decisions/*.md`) | One-line rulings citing the owner's words: the record of why a rule exists | Newest words win. A superseded decision points to what replaced it, and the procedure step it held is rewritten in place. |
+| **Procedures** (`records/procedures/*.md`) | The key record: one page per job with one `owner:`, its one `tool:`, the words only that job uses (`when:`) and the commands it owns (`on:`). Every rule the owner gave for the job is a step ending with the cites of their words | Printed whole by `brief`, and named in one line by the hooks when a message, job or command names it and it was not read in the last two hours. A step the owner's words back stays until their newer words replace it: `today` names every rule that fell out of the procedures, any procedure written twice, longer than a page or with no owner. |
 | **Specs** (`spec <product>`) | One view per product, generated from decisions with `--spec` and words naming it | Lead rulings without the owner's words must name a `--test` that proves them. |
 | **Work** (`records/work/*.md`) | One item per deliverable with holder, next step, due time, minutes, and proof | Closing with `--proof` verifies the commit on its home branch or the passing run log. |
 
@@ -49,8 +49,10 @@ All five records are plain Markdown files with YAML-style front matter under `re
   rules (leaked keys, forbidden commands or phrases, public-text rules, or a question to the owner that does not name one
   of their four areas: release scope, priority order, what they made or people see, or what bills them). Related rules
   print as non-blocking reminders. Pass `--ok "<why>"` for a real exception.
-- **`decide "<rule>" --words <cite>`** records a decision and, with `--into <procedure>:<step>` or `--spec <product>`,
-  writes it straight into the playbook or product spec it governs.
+- **`decide "<rule>" --words <cite>`** records a decision. A rule about how a job is done adds `--into <procedure>`:
+  it becomes a step of that procedure ending with the cites (`--into <procedure>:<step>` replaces that step, and the
+  words it held move to the procedure's `replaced:`). A decision that supersedes one a step holds rewrites that step.
+  `--spec <product>` files a product rule under its product page.
 - **`item open|update|done|decline|merge`** keeps work current with clock timestamps, `--due`, `--minutes`, and
   `--proof commit:<sha>@<branch>|run:<log>|mail:<commit>`. `item update` refuses a status starting with `done` (use
   `item done --outcome`).
@@ -62,9 +64,12 @@ All five records are plain Markdown files with YAML-style front matter under `re
 - **`today`** (reused by `hook prompt` instead of count lines) prints a 5-line **UNMOVED** block right under the
   owner's questions across every lane and unlaned: the 2 newest finished-but-unlanded branches from `reconcile`'s cache
   and the 3 oldest untouched active items (not `parked`, `idea`, or `queued`), each with id, age, holder, and next step.
-- **Hooks put the right procedure in front of the work.** Before a command, the hook prints the procedure that owns the
-  tool it runs (its `on:`), ignoring here-document text. Before a message or job handed to a helper, and on the owner's
-  message, it prints the procedure whose `when:` terms the words say (plurals and hyphens count), once in ten minutes.
+- **Hooks remind that a procedure exists.** Before a command that runs a procedure's tool (its `on:`, ignoring
+  here-document text), before a message or job handed to a helper, and on the owner's message, the hook prints one line
+  naming each procedure whose `when:` words are said (plurals and hyphens count) and each product named, with where to
+  read it. It never pastes the page. One read (the file opened, or `brief`, `history` or `spec` run on it) keeps it quiet
+  for two hours, and a new session or a compaction forgets the reads. A message carrying an upload (a worker's report)
+  names nothing.
   When the owner's message repeats a decision recorded on an earlier day, it prints **SAID BEFORE** with
   the decision and the days the owner said it, so the lead fixes the path that missed it.
 - **`history <topic>`** prints a product or platform's procedure, recent words, landings, shipments, and live open work
@@ -119,7 +124,8 @@ now [--days N] [--holder NAME] [--full]
 word [--tags a,b] [--context TEXT] <quote>
 note <cite> "<what those words decide>" [--supersedes CITE]
 spec [<product>] [--full]
-procedure --title TEXT --body TEXT [--when WORDS] [--tool CMD] | procedure update <id>
+procedure --title TEXT --body TEXT [--when WORDS] [--tool CMD] | procedure update <id> [--replaced CITES]
+procedures --lost
 lane <id> [--goal CITE] [--mine]
 shipped "<what>" --commit SHA --home BRANCH | shipped --list
 deploy-notes <product> [path] [--procedure ID] [--full]
