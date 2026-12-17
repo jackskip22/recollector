@@ -1,4 +1,4 @@
-import {existsSync, mkdirSync, writeFileSync} from 'node:fs';
+import {existsSync, mkdirSync, readFileSync, writeFileSync} from 'node:fs';
 import {dirname, join} from 'node:path';
 import {fail} from '../core.mjs';
 
@@ -56,6 +56,30 @@ export async function mailAlertLines(root, cfg, {fetch = false, refs = null, has
   try {
     const {checkMailAlerts, formatMailAlerts} = await import('../mail.mjs');
     return formatMailAlerts(checkMailAlerts(root, mail, {fetch}).alerts);
+  } catch {
+    return [];
+  }
+}
+
+export async function teamLines(root, cfg, {fetch = false, nowMs = Date.now(), rosterLines = null} = {}) {
+  const fromRoster = typeof rosterLines === 'function' ? rosterLines() : null;
+  if (fromRoster) return fromRoster;
+  const mail = mailConfig(cfg);
+  if (!mail?.enabled) return [];
+  try {
+    const {teamBoxes} = await import('../mail.mjs');
+    let roster = null;
+    try { roster = JSON.parse(readFileSync(join(root, cfg.recordsDir || 'records', 'workers.json'), 'utf8')).workers.flatMap(w => [w.mail || w.id, ...(w.slots || [])].map(id => String(id).toLowerCase())); } catch {}
+    const team = mail.team || roster;
+    const rows = teamBoxes(root, team ? {...mail, team} : mail, {nowMs, fetch});
+    if (!rows.length) return [];
+    const idle = mail.idleHours ?? 2, tz = cfg.timezone || cfg.raw?.timezone || 'UTC';
+    const at = ms => ms === null ? 'never' : new Intl.DateTimeFormat('en-GB', {timeZone: tz, day: 'numeric', month: 'short', hour: '2-digit', minute: '2-digit', hour12: false}).format(ms);
+    const lines = [`TEAM (${rows.length} on the mail branch, last 48h${team ? '' : ', list the workers in records/workers.json'}): ${rows.map(r => r.box).join(', ')}`];
+    for (const r of rows.filter(r => r.waitingHours >= idle)) {
+      lines.push(`- IDLE ${r.box}: reported ${at(r.lastOut)}, no mail to it since ${at(r.lastIn)} (${Math.floor(r.waitingHours)}h). Answer it or give it work: recollector mail send ${r.box}`);
+    }
+    return lines;
   } catch {
     return [];
   }

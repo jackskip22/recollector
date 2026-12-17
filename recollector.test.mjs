@@ -164,7 +164,7 @@ describe('recollector standalone CLI', () => {
     const out = runCmd(root, ['spec', 'editor']).stdout;
     assert.match(out, /^SPEC editor/);
     assert.match(out, /- OWED The editor opens offline from one file \[the-editor-opens-offline-from-one-file, words [\d-]+ [\d:]+[^\]]*, no test checks it yet\]\n    "the editor opens offline from one file"/);
-    assert.match(out, /- Paste keeps tables \[paste-keeps-tables, lead's call, test: tests\/paste.test.mjs\]/);
+    assert.match(out, /- Paste keeps tables \[paste-keeps-tables, agent's rule, test: tests\/paste.test.mjs\]/);
     assert.match(out, /THE PERSON'S WORDS ON IT:\n- [^\n]*"tables should paste as tables"/);
     assert.doesNotMatch(out, /unrelated words/);
     assert.match(runCmd(root, ['spec']).stdout, /- editor: 2 rules and rulings, 1 OWED \(recollector owed editor\)/);
@@ -198,7 +198,7 @@ describe('recollector standalone CLI', () => {
     writeFileSync(join(root, 'records', 'procedures', 'product-editor.md'),
       '---\nid: product-editor\ntitle: What the editor is\nwhen: editor, paste tables\nspec: editor\n---\nGenerated: recollector spec editor\n');
     const briefed = runCmd(root, ['brief', 'editor', 'paste', 'tables']).stdout;
-    assert.match(briefed, /\[PROCEDURE\] product-editor[\s\S]*- Paste keeps tables \[paste-keeps-tables, lead's call, test: tests\/paste.test.mjs\]/);
+    assert.match(briefed, /\[PROCEDURE\] product-editor[\s\S]*- Paste keeps tables \[paste-keeps-tables, agent's rule, test: tests\/paste.test.mjs\]/);
     assert.match(briefed, /\(all of it: recollector spec editor\)/);
     assert.match(runCmd(root, ['now']).stdout, /- product-editor: What the editor is — generated: recollector spec editor/);
   });
@@ -228,14 +228,15 @@ describe('recollector standalone CLI', () => {
     runCmd(root, ['item', 'open', '--title', 'Ship the fix']);
     runCmd(root, ['item', 'open', '--title', 'Run the suite']);
     assert.match(runCmd(root, ['item', 'done', 'ship-the-fix', '--proof', `commit:${later.slice(0, 12)}@main`], true).stderr, /is not on main: it is not done until it is there/);
-    runCmd(root, ['item', 'done', 'ship-the-fix', '--outcome', 'on main', '--proof', `commit:${sha.slice(0, 12)}@main`]);
+    assert.match(runCmd(root, ['item', 'done', 'ship-the-fix', '--outcome', 'on main', '--proof', `commit:${sha.slice(0, 12)}@main`]).stdout, /kept open ship-the-fix: landed is not done/);
+    runCmd(root, ['item', 'done', 'ship-the-fix', '--outcome', 'on main', '--proof', `commit:${sha.slice(0, 12)}@main`, '--seen', 'in the released app']);
     writeFileSync(join(root, 'red.log'), 'ok 1\nnot ok 2 - broken\n# fail 1\n');
     writeFileSync(join(root, 'green.log'), 'ok 1\n# pass 1\n# fail 0\n');
     assert.match(runCmd(root, ['item', 'done', 'run-the-suite', '--proof', `run:${join(root, 'red.log')}`], true).stderr, /the log says "not ok/);
     assert.match(runCmd(root, ['item', 'done', 'run-the-suite', '--proof', `run:${join(root, 'green.log')}`], true).stderr, /needs --outcome/, 'done with no outcome is refused: the LANDED log keeps it');
     runCmd(root, ['item', 'done', 'run-the-suite', '--outcome', 'suite green', '--proof', `run:${join(root, 'green.log')}`]);
     const landed = readFileSync(join(root, 'records', 'lanes', 'landed.tsv'), 'utf8');
-    assert.match(landed, new RegExp(`Ship the fix\\ton main\\tcommit:${sha.slice(0, 12)}@main`));
+    assert.match(landed, new RegExp(`Ship the fix\\ton main; seen: in the released app\\tcommit:${sha.slice(0, 12)}@main`));
     assert.match(runCmd(root, ['health', '--quick']).stdout, /ok\s+work done in a day with no proof the tool checked[^\n]*: 0/);
     runCmd(root, ['item', 'open', '--title', 'Said done']);
     runCmd(root, ['item', 'done', 'said-done', '--outcome', 'trust me']);
@@ -297,11 +298,12 @@ describe('recollector standalone CLI', () => {
     const said = runCmd(root, ['word', 'ship the encoder with efforts seven to nine at full quality, nothing pushed out']).stdout;
     const cite = /recorded (\S+)/.exec(said)[1];
     runCmd(root, ['lane', 'enc', '--name', 'The encoder', '--match', 'encoder|effort', '--mine']);
+    runCmd(root, ['lane', 'other', '--name', 'Other lane']);
     runCmd(root, ['lane', 'enc', '--goal', cite, '--excerpt', 'efforts seven to nine at full quality']);
     runCmd(root, ['lane', 'enc', '--goal', cite, '--excerpt', 'words they never said'], true);
     runCmd(root, ['item', 'open', '--title', 'Gate the effort 8 fold', '--lane', 'enc', '--holder', 'W2', '--next', 'bank it']);
     runCmd(root, ['item', 'open', '--title', 'Audit against the reference', '--lane', 'enc', '--status', 'queued', '--order', '1']);
-    runCmd(root, ['item', 'open', '--title', 'Another lane entirely']);
+    runCmd(root, ['item', 'open', '--title', 'Another lane entirely', '--lane', 'other']);
     const cfgPath = join(root, 'records', 'config.json');
     writeFileSync(cfgPath, JSON.stringify({...JSON.parse(readFileSync(cfgPath, 'utf8')), journal: [{match: String.raw`\S*mail-send[\w-]*\.sh\s+"([^"]+)"\s+mail/([\w-]+)/`, say: 'mail to $2: $1'}]}));
     runCmd(root, ['hook', 'tool'], false, {}, JSON.stringify({tool_input: {command: './mail-send.sh "wave 2 tip" mail/ig5/x.md=/dev/null'}}));
@@ -2284,8 +2286,8 @@ describe('recollector team-on-track core acceptance tests', () => {
     assert.doesNotMatch(promptOut, /Finish Android and iOS apps/, 'older pinned mission must not print in the hook');
   });
 
-  it("3. ranks a cited decision above an uncited one and marks the uncited one lead's call in brief", () => {
-    const cite = runCmd(root, ['word', 'Search switched on is in 2.4.0']).stdout.match(/recorded (\S+)/)[1];
+  it("3. ranks a cited decision above an uncited one and marks the uncited one agent's rule in brief", () => {
+    const cite = runCmd(root, ['word', '--source=prompt', 'Search switched on is in 2.4.0']).stdout.match(/recorded (\S+)/)[1];
     runCmd(root, ['decide', 'Search switched on is in 2.4.0', '--name', 'search-cited', '--topics', 'search', '--words', cite]);
     const citedFile = join(root, 'records', 'decisions', 'search-cited.md');
     writeFileSync(citedFile, readFileSync(citedFile, 'utf8').replace(/^updated: .*$/m, 'updated: 2026-12-01 08:00 UTC'));
@@ -2297,8 +2299,8 @@ describe('recollector team-on-track core acceptance tests', () => {
     const citedIdx = lines.findIndex(l => l.includes('search-cited'));
     const uncitedIdx = lines.findIndex(l => l.includes('search-uncited'));
     assert.ok(citedIdx >= 0 && uncitedIdx > citedIdx, `cited decision must print before uncited:\n${out}`);
-    assert.match(lines[uncitedIdx], /lead's call/i, "uncited decision must be marked lead's call");
-    assert.doesNotMatch(lines[citedIdx], /lead's call/i);
+    assert.match(lines[uncitedIdx], /agent's rule/i, "uncited decision must be marked agent's rule");
+    assert.doesNotMatch(lines[citedIdx], /agent's rule/i);
   });
 
   it('4. prints WAITS, changed/retired decisions since last now, held-tag decisions, and a count of the rest', () => {
@@ -2443,7 +2445,7 @@ describe('recollector team-on-track core acceptance tests', () => {
     assert.match(decRes.stderr, /relay/i, 'decide warns when citing a relay entry');
     const decBody = readFileSync(join(root, 'records', 'decisions', 'relay-dec.md'), 'utf8');
     assert.doesNotMatch(decBody, /xyzzy-relay-marker/, 'decide must never quote relay text as owner words');
-    assert.match(runCmd(root, ['brief', 'benchmark']).stdout, /lead's call/i, 'decision citing only a relay is still marked lead\'s call');
+    assert.match(runCmd(root, ['brief', 'benchmark']).stdout, /agent's rule/i, 'decision citing only a relay is still marked an agent\'s rule');
   });
 
   it('7. the prompt hook prints the fundamentals, the mission, at most three matching decisions, due promises, and procedures only on a correction', () => {
@@ -2496,16 +2498,28 @@ describe('recollector team-on-track core acceptance tests', () => {
     assert.doesNotMatch(runCmd(root, ['brief', 'fruit', 'rule', '--all']).stdout, /Old fruit rule/, 'an archived decision is out of the matching set');
   });
 
-  it('9. tidy moves every idea to the backlog as one line, its cites kept and still counted', () => {
+  it('9. tidy keeps every idea and every untouched item on the board, and removes only closed ones', () => {
     const cite = runCmd(root, ['word', 'Maybe a plum press one day']).stdout.match(/(\d{4}-\d\d-\d\d#\S+)/)[1];
     runCmd(root, ['item', 'open', '--name', 'plum-press', '--title', 'A plum press', '--status', 'idea', '--holder', 'bob', '--words', cite]);
     runCmd(root, ['item', 'open', '--name', 'plum-job', '--title', 'Plum job', '--status', 'running', '--holder', 'bob', '--words', cite]);
     runCmd(root, ['tidy']);
-    assert.ok(!existsSync(join(root, 'records', 'work', 'plum-press.md')), 'the idea left the work items');
+    assert.ok(existsSync(join(root, 'records', 'work', 'plum-press.md')), 'the idea stays a work item with its holder');
     assert.ok(existsSync(join(root, 'records', 'work', 'plum-job.md')), 'running work stays');
-    const backlog = readFileSync(join(root, 'records', 'backlog.md'), 'utf8');
-    assert.ok(backlog.includes(`- plum-press: A plum press {words ${cite}} [bob]`), backlog);
-    assert.match(runCmd(root, ['health']).stdout, /ok +idea items among the work: 0/);
+    assert.ok(!existsSync(join(root, 'records', 'backlog.md')), 'tidy writes no second list');
+  });
+
+  it('10. a job stays open while a piece under it is open, and closes once each piece is done or dropped by name', () => {
+    runCmd(root, ['item', 'open', '--name', 'split', '--title', 'Split the paint app out of the editor', '--holder', 'lead', '--tags', 'job']);
+    runCmd(root, ['item', 'open', '--name', 'split-ios', '--title', 'iOS piece', '--holder', 'ann', '--job', 'split']);
+    runCmd(root, ['item', 'open', '--name', 'split-web', '--title', 'Website piece', '--holder', 'bob', '--job', 'split']);
+    assert.match(runCmd(root, ['jobs']).stdout, /JOBS \(1; .*\n- Split the paint app out of the editor \[lead\]: 2 open: iOS piece \(ann\); Website piece \(bob\)/);
+    const kept = runCmd(root, ['item', 'done', 'split', '--outcome', 'all three apps']).stdout;
+    assert.match(kept, /kept open split as closing: 2 still open under it\n- piece split-ios \(ann\)\n- piece split-web \(bob\)/);
+    assert.match(readFileSync(join(root, 'records', 'work', 'split.md'), 'utf8'), /^status: closing$/m);
+    runCmd(root, ['item', 'done', 'split-ios', '--outcome', 'landed']);
+    runCmd(root, ['item', 'decline', 'split-web', '--note', 'the website keeps the full editor']);
+    assert.match(readFileSync(join(root, 'records', 'archive', 'closed.tsv'), 'utf8'), /\tsplit-web\tWebsite piece\tdeclined\tthe website keeps the full editor/, 'a declined item leaves its fate line');
+    assert.match(runCmd(root, ['item', 'done', 'split', '--outcome', 'all three apps']).stdout, /closed work item split/);
   });
 });
 

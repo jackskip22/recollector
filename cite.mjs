@@ -331,6 +331,7 @@ export function attributions(text, cfg = null, opts = {}) {
     }
   }
 
+  const hookSubjects = new Set((cfg?.raw?.hookSubjects || cfg?.hookSubjects || []).map(normalizeQuote));
   const out = [];
   for (const blk of blocks) {
     if (!blk) continue;
@@ -339,14 +340,16 @@ export function attributions(text, cfg = null, opts = {}) {
       const posMatches = findPositiveAttributions(sentence, matchers);
       if (!blk.fromHeading && !posMatches.length) continue;
       const quotes = [];
-      let skippedQuotes = 0;
+      let skippedQuotes = 0, subjectQuotes = 0;
       for (const qm of sentence.matchAll(/["“]([^"”\n]+)["”]/g)) {
         const span = qm[1].trim();
         if (!span) continue;
+        if (hookSubjects.has(normalizeQuote(span))) { subjectQuotes++; continue; }
         if (!quoteAttributedToPerson(sentence, qm.index, qm.index + qm[0].length, posMatches, blk.fromHeading)) { skippedQuotes++; continue; }
         quotes.push(span);
       }
       if (!quotes.length && skippedQuotes > 0 && !blk.fromHeading && posMatches.every(m => m.idx === 0)) continue;
+      if (!quotes.length && subjectQuotes > 0) continue;
       const cites = extractSentenceCites(sentence, draftDate);
       out.push({sentence, quotes, cites});
     }

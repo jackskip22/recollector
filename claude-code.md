@@ -15,7 +15,7 @@ checkout in every command, quoting a path with spaces, for example `npx recollec
 | Hook | Command | What it does |
 | --- | --- | --- |
 | SessionStart | `recollector hook start` | prints `now` and any procedure whose `when` contains `session start` |
-| UserPromptSubmit | `recollector hook prompt` | records the person's prompt, prints matching decisions and promised work, and suggests `decide` or `note` |
+| UserPromptSubmit | `recollector hook prompt` | records the person's prompt, prints the items it is about with their last log lines (KNOWN ON THIS, above the board), matching decisions and promised work, and suggests `decide` or `note` |
 | PreToolUse, on the tools that send | `recollector hook send` | lets stamped text through and runs the same report as `before` on unchecked file, message and prompt text |
 | PreToolUse, on Bash and MCP tools | `recollector hook pre` | prints the steps of each procedure whose `on:` names the command, just before it runs, once in 10 minutes per procedure. It never refuses |
 | PostToolUse, on Bash (async) | `recollector hook tool` | logs a lane's events (pushes, banks, mail, packet builds) to its board's ACTIVITY |
@@ -43,3 +43,7 @@ warning so it does not repeat it for the same text. It does not verify whether a
   `recollector before --stamped <file>`. Fix a hook that still rejects current stamped text. Never answer the hook with
   another message.
 - Sessions you start and the messages you send them go through the send hook like files.
+
+On the lane that runs `records/workers.json`, the start and prompt hooks print IDLE first, every time, and the pre hook
+prints it first at most every half hour: each worker or slot with no job from the lead for two hours, with how long,
+until `recollector worker <id> job` records one. Nothing refuses.

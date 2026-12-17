@@ -55,12 +55,12 @@ describe('Recollector 2 architecture and core rules', () => {
     assert.ok(lineCount < 1500, `expected core.mjs under 1,500 lines, got ${lineCount}`);
     const imports = [...coreSrc.matchAll(/^\s*import\s+[\s\S]*?from\s+['"]([^'"]+)['"]/gm)].map(m => m[1]);
     assert.ok(imports.length > 0);
-    const coreSiblings = new Set(['./cite.mjs', './choice.mjs']);
+    const coreSiblings = new Set(['./cite.mjs', './choice.mjs', './jobs-view.mjs']);
     for (const spec of imports) {
       assert.ok(spec.startsWith('node:') || coreSiblings.has(spec), `core.mjs must only import node:* builtins or core sibling modules, found "${spec}"`);
     }
     assert.doesNotMatch(coreSrc, /import\s*\(/, 'core.mjs must never dynamically import plug-ins');
-    for (const sib of ['cite.mjs', 'choice.mjs']) {
+    for (const sib of ['cite.mjs', 'choice.mjs', 'jobs-view.mjs']) {
       const sibPath = join(HERE, sib);
       if (!existsSync(sibPath)) continue;
       const sibSrc = readFileSync(sibPath, 'utf8');
@@ -656,5 +656,59 @@ describe('Recollector 2 architecture and core rules', () => {
     assert.deepEqual(cached, plain);
     assert.equal(pre.topCache.tag, 'cached-top');
     assert.ok(topCalls >= 2, 'expected multiple compaction levels to run');
+  });
+
+  it('sorts IN FLIGHT and WAITING oldest-untouched first, includes unlaned items, and refuses item update --status done*', () => {
+    runCli(root, ['lane', 'jxl', '--name', 'JXL lane', '--match', 'heic|encoder', '--holder', 'lead']);
+    runCli(root, ['lane', 'other', '--name', 'Other lane', '--holder', 'other-lead']);
+    runCli(root, ['item', 'open', 'Newest jxl flight', '--lane', 'jxl', '--status', 'running', '--holder', 'w1', '--next', 'run bench']);
+    runCli(root, ['item', 'open', 'Oldest unlaned flight', '--status', 'open', '--holder', 'lead', '--next', 'land heic']);
+    runCli(root, ['item', 'open', 'Middle jxl flight', '--lane', 'jxl', '--status', 'running', '--holder', 'w2', '--next', 'check build']);
+    runCli(root, ['item', 'open', 'Other lane flight', '--lane', 'other', '--status', 'running', '--holder', 'w3', '--next', 'do other work']);
+    runCli(root, ['item', 'open', 'Newer waiting item', '--lane', 'jxl', '--status', 'waiting', '--holder', 'lead', '--next', 'wait new']);
+    runCli(root, ['item', 'open', 'Older unlaned waiting', '--status', 'blocked', '--holder', 'lead', '--next', 'wait old']);
+
+    const cfg = loadConfig(root);
+    const now = nowInZone(cfg);
+    const backdate = (id, hours) => {
+      const p = join(root, 'records', 'work', `${id}.md`);
+      const parsed = parseFrontMatter(readFileSync(p, 'utf8'));
+      parsed.meta.updated = nowInZone(cfg, new Date(now.epochMs - hours * 3600000)).stamp;
+      writeFileSync(p, serializeFrontMatter(parsed.meta, parsed.body));
+    };
+    backdate('oldest-unlaned-flight', 72);
+    backdate('middle-jxl-flight', 24);
+    backdate('newest-jxl-flight', 1);
+    backdate('older-unlaned-waiting', 48);
+    backdate('newer-waiting-item', 4);
+
+    const out = runCli(root, ['board', 'jxl']).stdout;
+    const iFlightHead = out.indexOf('IN FLIGHT (3):');
+    const iWaitHead = out.indexOf('WAITING (2):');
+    assert.ok(iFlightHead > 0 && iWaitHead > iFlightHead, out);
+    const flight = out.slice(iFlightHead, iWaitHead);
+    const iOld = flight.indexOf('Oldest unlaned flight');
+    const iMid = flight.indexOf('Middle jxl flight');
+    const iNew = flight.indexOf('Newest jxl flight');
+    assert.ok(iOld > 0 && iMid > iOld && iNew > iMid, `IN FLIGHT must sort oldest-untouched first:\n${out}`);
+    assert.equal(out.split('Oldest unlaned flight').length - 1, 1, 'unlaned item must not duplicate under OTHER LANES');
+    assert.doesNotMatch(out, /Other lane flight/, 'another lane item stays off jxl board');
+
+    const waiting = out.slice(iWaitHead);
+    const iWaitOld = waiting.indexOf('Older unlaned waiting');
+    const iWaitNew = waiting.indexOf('Newer waiting item');
+    assert.ok(iWaitOld > 0 && iWaitNew > iWaitOld, `WAITING must sort oldest-untouched first:\n${out}`);
+
+    const itemPath = join(root, 'records', 'work', 'middle-jxl-flight.md');
+    const before = readFileSync(itemPath, 'utf8');
+    const err1 = runCli(root, ['item', 'update', 'middle-jxl-flight', '--status', 'done'], true);
+    assert.match(err1.stderr, /use recollector item done middle-jxl-flight/);
+    const err2 = runCli(root, ['item', 'update', 'middle-jxl-flight', '--status', 'done 14 Dec: shipped everywhere'], true);
+    assert.match(err2.stderr, /use recollector item done middle-jxl-flight/);
+    const err3 = runCli(root, ['item', 'update', 'middle-jxl-flight', '--status', 'Done: finished'], true);
+    assert.match(err3.stderr, /use recollector item done middle-jxl-flight/);
+    assert.equal(readFileSync(itemPath, 'utf8'), before, 'refused item update must write nothing');
+    runCli(root, ['item', 'done', 'middle-jxl-flight', '--outcome', 'shipped']);
+    assert.ok(!existsSync(itemPath));
   });
 });

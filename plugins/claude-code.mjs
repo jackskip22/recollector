@@ -2,9 +2,9 @@ import {appendFileSync, existsSync, mkdirSync, readFileSync, statSync, writeFile
 import {homedir} from 'node:os';
 import {basename, dirname, join, resolve} from 'node:path';
 import {
-  BOARD_BUDGET_BYTES, activeMission, beforeReport, clip, escRegex, fail, findDecisions,
-  gitStateFile, isLiveWork, isRelayPrompt, isStamped, laneBoard, laneBoardFit, laneConfig,
-  laneGroup, laneItems, laneLine, laneWordsMatch, logStop, nowInZone, oneTool,
+  BOARD_BUDGET_BYTES, activeMission, attribution, beforeReport, clip, decisionsShown, escRegex, isHisWords, fail, findDecisions,
+  gitStateFile, isLiveWork, isRelayPrompt, isStamped, knownItemLines, laneBoard, laneBoardFit, laneConfig,
+  laneWordsMatch, logStop, nowInZone, oneTool,
   optionText, pageBody, parseTimestamp, printProcedure, proceduresOn, readMyLane, readRecords,
   redactKeys, shortStamp, stampDraft, stampMs, withRecordsLock, writeFileAtomic,
 } from '../core.mjs';
@@ -140,16 +140,47 @@ function messageDecisions(root, cfg, input) {
   const msg = /send_message$/.test(String(input.tool_name || '')) ? String(input.tool_input?.message || '') : '';
   if (!msg) return '';
   try {
-    const out = beforeReport(root, cfg, msg).out || [], i = out.findIndex(l => l.startsWith('DECIDED'));
-    if (i < 0) return '';
-    const rows = [];
-    for (const l of out.slice(i + 1)) { if (!/^(- |    )/.test(l)) break; rows.push(l); }
-    return rows.length ? "THE PERSON'S DECISIONS THIS MESSAGE TOUCHES (it must agree with each, or stop and fix it before it leaves):\n" + rows.join('\n') : '';
+    const {out = [], citeStops = []} = beforeReport(root, cfg, msg), i = out.findIndex(l => l.startsWith('DECIDED')), rows = [];
+    if (i >= 0) for (const l of out.slice(i + 1)) { if (!/^(- |    )/.test(l)) break; rows.push(l); }
+    return [
+      citeStops.length ? 'WRONG CITE IN THIS MESSAGE (if it has gone, send the worker the right cite now):\n' + citeStops.map(s => s.message).join('\n') : '',
+      rows.length ? "DECISIONS ON RECORD THIS MESSAGE TOUCHES (the lead's own notes, not his blessing: his newest words win, and a note that contradicts them or what he wants now is rewritten or deleted this turn, never quoted back to him):\n" + rows.join('\n') : '',
+    ].filter(Boolean).join('\n\n');
   } catch { return ''; }
 }
 
-export function hookPre(root, cfg, input) {
-  const repeats = [noteRepeats(root, cfg, input), messageDecisions(root, cfg, input)].filter(Boolean).join('\n\n'), hits = proceduresOn(root, cfg, toolCallText(input));
+const IDLE_PRE_MS = 30 * 60 * 1000;
+function idleForPre(root, cfg, opts) {
+  const lines = opts.idleLines?.(root, cfg) || [];
+  if (!lines.length) return '';
+  const file = gitStateFile(root, 'recollector-idle-shown.json');
+  let at = 0;
+  try { at = JSON.parse(readFileSync(file, 'utf8')).at || 0; } catch {}
+  if (Date.now() - at < IDLE_PRE_MS) return '';
+  try { writeFileSync(file, JSON.stringify({at: Date.now()})); } catch {}
+  return lines.join('\n');
+}
+
+function failureForPre(root, opts) {
+  const lines = opts.sameFailure?.(root) || [];
+  if (!lines.length) return '';
+  const file = gitStateFile(root, 'recollector-failure-shown.json');
+  let at = 0;
+  try { at = JSON.parse(readFileSync(file, 'utf8')).at || 0; } catch {}
+  if (Date.now() - at < PRE_REPEAT_MS) return '';
+  try { writeFileSync(file, JSON.stringify({at: Date.now()})); } catch {}
+  return lines.join('\n');
+}
+
+export function hookPre(root, cfg, input, lane = null, opts = {}) {
+  if (/^(?:Write|Edit|MultiEdit)$/.test(input.tool_name || '')) {
+    const history = opts.historyFor?.(root, cfg, input);
+    if (history) console.log(JSON.stringify({hookSpecificOutput: {hookEventName: 'PreToolUse', additionalContext: history.slice(0, HOOK_BUDGET)}}));
+    return;
+  }
+  opts.workerJob?.(root, cfg, input);
+  const hits = proceduresOn(root, cfg, toolCallText(input)), gap = input.tool_name === 'Bash' && !hits.length ? opts.jobGap?.(root, cfg, lane, input.tool_input?.command || '') || '' : '';
+  const repeats = [opts.historyFor?.(root, cfg, input), idleForPre(root, cfg, opts), failureForPre(root, opts), noteRepeats(root, cfg, input), messageDecisions(root, cfg, input), gap].filter(Boolean).join('\n\n');
   if (!hits.length) { if (repeats) console.log(JSON.stringify({hookSpecificOutput: {hookEventName: 'PreToolUse', additionalContext: repeats}})); return; }
   const file = gitStateFile(root, 'recollector-pre-shown.json');
   let shown = {};
@@ -173,18 +204,24 @@ function sendPieces(input) {
   return pieces;
 }
 
-export function hookSend(root, cfg, input, {beforeHooks = null} = {}) {
+export function hookSend(root, cfg, input, {beforeHooks = null, historyFor = null} = {}) {
+  const history = historyFor?.(root, cfg, input) || '';
+  const denied = checkSend(root, cfg, input, beforeHooks);
+  if (denied) console.log(JSON.stringify({hookSpecificOutput: {hookEventName: 'PreToolUse', permissionDecision: 'deny', permissionDecisionReason: [denied, history].filter(Boolean).join('\n\n').slice(0, HOOK_BUDGET)}}));
+  else if (history) console.log(JSON.stringify({hookSpecificOutput: {hookEventName: 'PreToolUse', additionalContext: history.slice(0, HOOK_BUDGET)}}));
+}
+
+function checkSend(root, cfg, input, beforeHooks) {
   const ti = input.tool_input || {}, base = input.cwd || process.cwd();
   const filePaths = [].concat(ti.files || [], ti.file_path || []).map(f => resolve(base, String(f)));
   const pieces = sendPieces(input).filter(p => !/^\(file [^)]*\)$/.test(p));
-  if (!pieces.length || isStamped(root, pieces.join('\n\n'))) return;
+  if (!pieces.length || isStamped(root, pieces.join('\n\n'))) return '';
   const unchecked = pieces.filter(p => !isStamped(root, p));
-  if (!unchecked.length) return;
+  if (!unchecked.length) return '';
   const draft = unchecked.join('\n\n'), {ruleOut, rules} = beforeReport(root, cfg, draft, {paths: filePaths, hooks: beforeHooks});
-  if (!rules.length) { stampDraft(root, draft, 'hook send: no rule broken'); return; }
+  if (!rules.length) { stampDraft(root, draft, 'hook send: no rule broken'); return ''; }
   logStop(root, rules);
-  const reason = `Not sent: it breaks RULE lines in the procedures. Change it to obey them, or if it already does, run recollector before <the text or file> --ok "<why>" and send again.\n${ruleOut.join('\n')}`;
-  console.log(JSON.stringify({hookSpecificOutput: {hookEventName: 'PreToolUse', permissionDecision: 'deny', permissionDecisionReason: reason}}));
+  return `Not sent: it breaks RULE lines in the procedures. Change it to obey them, or if it already does, run recollector before <the text or file> --ok "<why>" and send again.\n${ruleOut.join('\n')}`;
 }
 
 export function writeClaudeHooks(root, {settingsPath = '', command = 'npx recollector', includeAll = false} = {}) {
@@ -194,7 +231,8 @@ export function writeClaudeHooks(root, {settingsPath = '', command = 'npx recoll
   let added = 0;
   const add = (event, sub, matcher) => {
     const list = ((settings.hooks ??= {})[event] ??= []);
-    if (JSON.stringify(list).includes(`recollector hook ${sub}`)) return;
+    const had = list.find(h => JSON.stringify(h).includes(`recollector hook ${sub}`));
+    if (had) { if (matcher && had.matcher !== matcher) { had.matcher = matcher; added++; } return; }
     list.push({...(matcher ? {matcher} : {}), hooks: [{type: 'command', command: `${command} hook ${sub}`}]});
     added++;
   };
@@ -203,7 +241,7 @@ export function writeClaudeHooks(root, {settingsPath = '', command = 'npx recoll
   add('PreToolUse', 'send', CLAUDE_SEND_TOOLS);
   add('Stop', 'stop');
   if (includeAll) {
-    add('PreToolUse', 'pre', 'Bash|mcp__.*');
+    add('PreToolUse', 'pre', 'Bash|Write|Edit|MultiEdit|mcp__.*');
     add('PostToolUse', 'tool', 'Bash');
   }
   if (added) writeFileAtomic(path, JSON.stringify(settings, null, 2) + '\n');
@@ -232,10 +270,17 @@ export async function cmdHook(root, cfg, sub, flags = {}, opts = {}) {
   }
   const lane = laneConfig(cfg, flags.lane, root);
   try { appendFileSync(gitStateFile(root, 'recollector-hooks.tsv'), `${sub}\t${new Date().toISOString()}\n`); } catch {}
-  if (sub === 'tool') return hookTool(root, cfg, lane, input);
-  if (sub === 'pre') return hookPre(root, cfg, input);
+  if (sub === 'tool') { opts.noteFailure?.(root, input); return hookTool(root, cfg, lane, input); }
+  if (sub === 'pre') return hookPre(root, cfg, input, lane, opts);
+  if (sub === 'history') {
+    const history = opts.historyFor?.(root, cfg, input) || '';
+    if (history && typeof input.prompt === 'string') console.log(history.slice(0, HOOK_BUDGET));
+    else if (history) console.log(JSON.stringify({hookSpecificOutput: {hookEventName: 'PreToolUse', additionalContext: history.slice(0, HOOK_BUDGET)}}));
+    return;
+  }
   const getBoardHooks = () => opts.boardHooks?.() || {boardActivity: laneActivity};
   if (sub === 'start' || sub === 'compact') {
+    for (const l of opts.idleLines?.(root, cfg) || []) console.log(l);
     const source = sub === 'compact' ? 'compact' : String(input.source || 'startup');
     const startProcs = () => readRecords(root, cfg, 'procedures').items.filter(p => /\bsession start\b/i.test(p.when));
     if (!lane) {
@@ -248,24 +293,34 @@ export async function cmdHook(root, cfg, sub, flags = {}, opts = {}) {
     const head = readRecords(root, cfg, 'fundamentals').map((l, i) => `${i + 1}. ${l}`);
     const mission = activeMission(readRecords(root, cfg, 'decisions').items, readRecords(root, cfg, 'words').byCite, cfg);
     const rules = opts.ruleLines ? opts.ruleLines() : [];
-    const top = [...rules, 'FUNDAMENTALS (this project):', ...head, ...(mission ? [clip(mission.title.replace(/^MISSION:?\s*/i, 'MISSION: '), 400)] : []), ''];
+    const top = [...(opts.topLines?.(root, cfg) || []), ...rules, 'FUNDAMENTALS (this project):', ...head, ...(mission ? [clip(mission.title.replace(/^MISSION:?\s*/i, 'MISSION: '), 400)] : []), ''];
     const used = top.join('\n').length + 400;
     for (const l of [...top, ...withinBudget(laneBoardFit(root, cfg, lane, Math.min(BOARD_BUDGET_BYTES, HOOK_BUDGET - used), getBoardHooks()), HOOK_BUDGET - used, lane)]) console.log(l);
     writeBoardShown(root);
     const rec = opts.reconcileLine?.(root, cfg); if (rec) console.log(rec);
+    const burnt = opts.burnLine?.(root, cfg); if (burnt) console.log(burnt);
     if (sub === 'start') for (const l of opts.sessionStartLines?.(root, cfg) || []) console.log(l);
     if (source === 'startup') for (const p of startProcs()) console.log(`\nA fresh session: run \`recollector brief ${p.id}\` and do every step (${p.file}). Other lanes and promises: recollector now.`);
     else console.log(`\n(${source}: the board above is where the lane stands. Other lanes, loose ends and promises: recollector now. Before a task: recollector brief <task>.)`);
     return;
   }
   if (sub === 'prompt') {
-    const text = redactKeys(String(input.prompt ?? '').trim());
+    let text = redactKeys(String(input.prompt ?? '').trim());
+    opts.workerWord?.(root, cfg, text);
+    for (const l of opts.idleLines?.(root, cfg) || []) console.log(l);
+    for (const l of opts.topLines?.(root, cfg) || []) console.log(l);
     if (!text || text.startsWith('/') || HARNESS_NOTICE.test(text) || [].concat(cfg.raw.hookSkip || []).some(pat => new RegExp(pat, 'i').test(text))) return;
-    const relay = isRelayPrompt(text), toLane = process.env.RECOLLECTOR_LANE || readMyLane(root);
+    const upload = isRelayPrompt(text), typed = upload ? opts.typedWithUpload?.(text) || '' : '', relay = upload && !typed;
+    const toLane = process.env.RECOLLECTOR_LANE || readMyLane(root), to = toLane ? {lane: toLane} : {}, tag = t => (isCorrection(t) ? {tags: 'correction'} : {});
     if (!opts.recordWord) fail('hook prompt requires a word recorder');
-    const cite = withRecordsLock(root, () => opts.recordWord(root, cfg, {source: relay ? 'relay' : 'prompt', ...(toLane ? {lane: toLane} : {}), ...(isCorrection(text) ? {tags: 'correction'} : {})}, [text], true));
+    const cite = withRecordsLock(root, () => {
+      const all = opts.recordWord(root, cfg, {source: upload ? 'relay' : 'prompt', ...to, ...tag(text)}, [text], true);
+      return typed ? opts.recordWord(root, cfg, {source: 'prompt', ...to, ...tag(typed)}, [typed], true) : all;
+    });
+    if (typed) text = typed;
     const allDecs = readRecords(root, cfg, 'decisions').items, wordsData = readRecords(root, cfg, 'words'), wordsByCite = wordsData.byCite, workItems = readRecords(root, cfg, 'work').items;
     const mission = activeMission(allDecs, wordsByCite, cfg);
+    if (!relay) for (const l of opts.statusLines?.(root, cfg, text, {workItems}) || []) console.log(l);
     if (!lane) {
       if (opts.printFundamentals) opts.printFundamentals(root, cfg);
       else {
@@ -274,19 +329,15 @@ export async function cmdHook(root, cfg, sub, flags = {}, opts = {}) {
       }
     }
     if (mission) console.log(clip(mission.title.replace(/^MISSION:?\s*/i, 'MISSION: '), 160));
+    if (!relay) for (const l of knownItemLines(root, cfg, text, {items: workItems})) console.log(l);
     if (lane) {
       const re = laneWordsMatch(lane);
       if (!relay && (STATUS_ASK.test(text) || (re && re.test(text)) || boardShownAgoMs(root) > 2 * 3600000)) {
         for (const l of withinBudget(laneBoardFit(root, cfg, lane, Math.min(BOARD_BUDGET_BYTES, HOOK_BUDGET - 1500), getBoardHooks()), HOOK_BUDGET - 1500, lane)) console.log(l);
         writeBoardShown(root);
-      } else {
-        const items = laneItems(root, cfg, lane), n = g => items.filter(w => laneGroup(w) === g).length, nowZ = nowInZone(cfg);
-        const stale = items.filter(w => / STALE\)/.test(laneLine(w, cfg, nowZ))).length;
-        console.log(`BOARD ${lane.id}: ${n('flight')} in flight, ${n('waiting')} waiting, ${n('next')} next${stale ? `, ${stale} STALE (fix them this turn)` : ''} (recollector board ${lane.id}).`);
       }
     }
-    const rec = !relay && opts.reconcileLine ? opts.reconcileLine(root, cfg) : '';
-    if (rec) console.log(rec);
+    if (!relay) for (const l of opts.unmovedLines?.(root, cfg, {items: workItems}) || []) console.log(l);
     const nowZ = nowInZone(cfg);
     if (!relay && opts.matchingOrders) {
       const unheld = opts.matchingOrders(root, cfg, text, {wordsData, items: workItems, decisions: allDecs, now: nowZ, limit: 2, excludeCite: cite});
@@ -299,11 +350,13 @@ export async function cmdHook(root, cfg, sub, flags = {}, opts = {}) {
       .filter(x => x.d.id !== mission?.id && (x.score >= HOOK_DECISION_SCORE || (text.length <= 160 && x.headHits >= 1 && x.rareHits >= 1)))
       .slice(0, lane ? 2 : 3)
       .map(x => x.d);
+    if (!relay && !found.length && opts.fromArchive) found.push(...await opts.fromArchive(root, cfg, text, {byCite: wordsByCite, minScore: HOOK_DECISION_SCORE, limit: lane ? 1 : 2}));
     if (found.length) {
+      for (const f of decisionsShown) try { f(root, cfg, found.map(d => d.id)); } catch {}
       console.log("RECORDED DECISIONS (the line is ours, the quote is the owner's):");
       for (const d of found) {
-        console.log(`- ${clip(d.title, 140)}`);
-        const w = (d.words || []).map(c => wordsByCite.get(c)).find(x => x && x.source !== 'relay');
+        const w = (d.words || []).map(c => wordsByCite.get(c)).find(isHisWords);
+        console.log(`- ${clip(d.title, 140)}${d.archived ? ' (back from the archive: his words match this)' : ''}${(l => (l === "agent's rule" ? " (an agent's rule: no words of his back it, so it can be challenged)" : l ? ` (${l})` : ''))(attribution(d, wordsByCite))}`);
         if (w) console.log(`  their words ${shortStamp(w.time || w.date)}: "${clip(w.quote.replace(/\s+/g, ' '), 200)}"`);
       }
     }
@@ -317,11 +370,13 @@ export async function cmdHook(root, cfg, sub, flags = {}, opts = {}) {
       if (owed.length > 2) console.log(`  + ${owed.length - 2} more: recollector now`);
     }
     if (isCorrection(text)) {
-      for (const p of proceduresFor(root, cfg, text, lane ? 1 : 2)) {
+      const touched = proceduresFor(root, cfg, text, lane ? 1 : 2);
+      for (const p of touched) {
         if (oneTool(p)) console.log(oneTool(p));
         console.log(`HOW WE DO IT (${p.file}: follow every step before you act on this message):\n  ${pageBody(root, cfg, p).split('\n').map(l => clip(l, 320)).join('\n  ')}`);
       }
       console.log('CORRECTION: fix what they objected to. If it changes how a job is done, rewrite that procedure step so it stays a concise summary.');
+      const rewrite = opts.openRewrite?.(root, cfg, lane, cite, touched.map(p => p.id)); if (rewrite) console.log(rewrite);
     }
     if (!relay) console.log(`Decides something? recollector decide "<one line>" --words ${cite}`);
     return;

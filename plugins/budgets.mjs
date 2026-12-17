@@ -118,8 +118,8 @@ export function healthRows(root, cfg, {fetch = false, shippedUnsaved = null, rep
   if (toolDirs.length) add('tools no playbook names (a second way to do a job)', orphans.length, 0, orphans.length ? `name it on its playbook's tool: line, or delete it: ${orphans.slice(0, 6).join(', ')}${orphans.length > 6 ? ' ...' : ''}` : '');
 
   const work = allWork.filter(w => isLiveWork(w, cfg));
-  const ideas = allWork.filter(w => w.status === 'idea' && !CLOSED_STATUSES.has(w.status)).length;
-  add('idea items among the work', ideas, 0, 'an idea is a backlog line, not an item: recollector item close <id> after writing it to records/backlog.md');
+  const noOwner = allWork.filter(w => !CLOSED_STATUSES.has(w.status) && !String(w.holder || '').trim()).map(w => w.id);
+  add('open items with no owner', noOwner.length, 0, noOwner.length ? `give each an owner with recollector item update <id> --holder <who>: ${noOwner.slice(0, 6).join(', ')}${noOwner.length > 6 ? ' ...' : ''}` : '');
 
   const unsaved = pre?.unsaved ?? (shippedUnsaved ? shippedUnsaved(root, cfg, {fetch}) : []);
   const lanes = Object.keys(cfg.raw?.lanes || {});

@@ -35,7 +35,7 @@ describe('before-focus: focused step reminders, public-only style reminders, IDF
     const root = mkdtempSync(join(tmpdir(), 'recollector2-before-focus-'));
     try {
       runCli(root, ['init', '--no-billing-guard']);
-      const word = q => /recorded (\S+)/.exec(runCli(root, ['word', q]).stdout)[1];
+      const word = q => /recorded (\S+)/.exec(runCli(root, ['word', '--source=prompt', q]).stdout)[1];
 
       writeFileSync(join(root, 'records', 'procedures', 'public-copy.md'), [
         '---',
@@ -91,8 +91,14 @@ describe('before-focus: focused step reminders, public-only style reminders, IDF
         input: JSON.stringify({tool_name: 'mcp__remote__send_message', tool_input: {message: msgDraft}}),
       }).stdout;
       const preCtx = JSON.parse(preOut).hookSpecificOutput.additionalContext;
-      assert.match(preCtx, /THE PERSON'S DECISIONS THIS MESSAGE TOUCHES/);
+      assert.match(preCtx, /DECISIONS ON RECORD THIS MESSAGE TOUCHES/);
       assert.match(preCtx, /Cobalt storage keeps the free-tier guard toggle switch on by default/);
+      const badCite = cCobalt.replace(/[0-9a-f]{4}$/, m => (m === '0000' ? '1111' : '0000'));
+      const citeCtx = JSON.parse(runCli(root, ['hook', 'pre'], {
+        input: JSON.stringify({tool_name: 'mcp__remote__send_message', tool_input: {message: `Use his ${badCite} in the trailer.`}}),
+      }).stdout).hookSpecificOutput.additionalContext;
+      assert.match(citeCtx, /WRONG CITE IN THIS MESSAGE/);
+      assert.ok(citeCtx.includes(badCite));
 
       const shaA = 'aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa';
       const shaB = 'bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb';
@@ -121,6 +127,35 @@ describe('before-focus: focused step reminders, public-only style reminders, IDF
       const alreadyOut = runCli(root, ['before', '--kind', 'owner', alreadyDraft]).stdout;
       assert.match(alreadyOut, /SHARED ZIP: shared-base-4\.zip is already on the machine \(sent with PKT-EARLY\)/);
       assert.match(alreadyOut, /PASS/);
+    } finally {
+      rmSync(root, {recursive: true, force: true});
+    }
+  });
+  it('stops an owner draft that names an idea as not built or worth doing until it is held', () => {
+    const root = mkdtempSync(join(tmpdir(), 'recollector2-unbuilt-'));
+    try {
+      runCli(root, ['init', '--no-billing-guard']);
+      const draft = 'The study found five faults and fixed them.\n\nNot built yet, worth doing: the app could keep a bookmark to reopen its file.';
+      const stop = runCli(root, ['before', '--kind', 'owner', draft], {expectStatus: 3}).stdout;
+      assert.match(stop, /unbuilt-ideas/);
+      runCli(root, ['before', '--kind', 'owner', 'The study found five faults and fixed them all.']);
+      runCli(root, ['before', '--kind', 'owner', '--ok', 'held: keep-a-bookmark', draft]);
+    } finally {
+      rmSync(root, {recursive: true, force: true});
+    }
+  });
+  it("stops a draft that breaks one of the project's standing refusals in config before.never", () => {
+    const root = mkdtempSync(join(tmpdir(), 'recollector2-never-'));
+    try {
+      runCli(root, ['init', '--no-billing-guard']);
+      const cfgPath = join(root, 'records', 'config.json'), cfg = {};
+      cfg.before = {never: [{id: 'gpu-stays', match: '\\b(?:remov|retir|drop|cut)\\w*\\b[^.\\n]*\\bGPU\\b', line: 'GPU code is never offered for removal.', except: 'capture-complete'}]};
+      writeFileSync(cfgPath, JSON.stringify(cfg, null, 2));
+      const draft = 'The module is 419 KB.\n\nIf the new route is as fast, we retire the GPU route.';
+      const stop = runCli(root, ['before', '--kind', 'owner', draft], {expectStatus: 3}).stdout;
+      assert.match(stop, /gpu-stays/);
+      runCli(root, ['before', '--kind', 'owner', 'The module is 419 KB and its GPU route stays.']);
+      runCli(root, ['before', '--kind', 'owner', 'We retire the GPU route from capture-complete as asked.']);
     } finally {
       rmSync(root, {recursive: true, force: true});
     }

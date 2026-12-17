@@ -131,7 +131,7 @@ export function cmdSettled(root, cfg, flags, rest = []) {
   console.log(hits ? `${hits} line(s) touch settled facts: state each as settled or drop it, never relay a doubt.` : 'no line touches a settled fact.');
 }
 
-export function buildPacket(root, cfg, {name, title = '', product = '', body = '', base = '', outFile = '', holder = 'outside-worker', lane = '', procedureId = '', openItem = true} = {}) {
+export function buildPacket(root, cfg, {name, title = '', product = '', body = '', base = '', outFile = '', holder = 'outside-worker', lane = '', procedureId = '', openItem = true, job = ''} = {}) {
   if (!name) fail('packet name is required');
   const fundamentals = readRecords(root, cfg, 'fundamentals');
   const decisions = readRecords(root, cfg, 'decisions').items;
@@ -158,7 +158,7 @@ export function buildPacket(root, cfg, {name, title = '', product = '', body = '
   if (openItem) {
     item = writeItem(root, cfg, 'open', {
       title: title || `Packet ${name}`, status: 'running', holder, lane: lane || undefined,
-      tags: ['packet', name.toLowerCase()], next: `Sent${base ? ` on ${base}` : ''}; waiting for return`,
+      tags: ['packet', name.toLowerCase(), ...(job ? [`job:${job}`] : [])], next: `Sent${base ? ` on ${base}` : ''}; waiting for return`,
     });
   }
   return {name, content, outFile: outFile ? resolve(root, outFile) : '', item};
@@ -413,7 +413,7 @@ export function cmdPackets(root, cfg, flags, pos) {
       name, title: optionText(flags.title), product: optionText(flags.product),
       body: flags.body !== undefined ? optionBody(flags.body) : '', base: optionText(flags.base),
       outFile: optionText(flags.out), holder: optionText(flags.holder) || 'outside-worker',
-      lane: optionText(flags.lane), procedureId: optionText(flags.procedure), openItem: flags['no-item'] !== true,
+      lane: optionText(flags.lane), procedureId: optionText(flags.procedure), openItem: flags['no-item'] !== true, job: optionText(flags.job),
     });
     if (res.outFile) console.log(`packet ${res.name} written to ${res.outFile}${res.item ? ` (item ${res.item.id})` : ''}`);
     else process.stdout.write(res.content);

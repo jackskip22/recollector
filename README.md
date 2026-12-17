@@ -37,7 +37,7 @@ All five records are plain Markdown files with YAML-style front matter under `re
 | --- | --- | --- |
 | **Words** (`records/words/YYYY-MM-DD.md`) | Every message from the owner, verbatim, stamped by the system clock, with a cite | Recorded by the hook or `word`, never with an invented time. Only these approve anything. |
 | **Decisions** (`records/decisions/*.md`) | One-line rulings citing the owner's words, written into the procedure or spec they govern | Newest words win. A superseded decision points to what replaced it. |
-| **Procedures** (`records/procedures/*.md`) | One playbook per job, 12 judgment steps at most, naming its one `tool:` | Printed by `brief` and before its command runs. Retired quotes are flagged automatically. |
+| **Procedures** (`records/procedures/*.md`) | One playbook per job with one `owner:`, 12 judgment steps at most, naming its one `tool:`, the words that name the job (`when:`) and the commands it owns (`on:`) | Printed by `brief`, before a command it owns runs, and before any message or job whose words name it. `today` names procedures written twice and any with no owner. |
 | **Specs** (`spec <product>`) | One view per product, generated from decisions with `--spec` and words naming it | Lead rulings without the owner's words must name a `--test` that proves them. |
 | **Work** (`records/work/*.md`) | One item per deliverable with holder, next step, due time, minutes, and proof | Closing with `--proof` verifies the commit on its home branch or the passing run log. |
 
@@ -52,11 +52,28 @@ All five records are plain Markdown files with YAML-style front matter under `re
 - **`decide "<rule>" --words <cite>`** records a decision and, with `--into <procedure>:<step>` or `--spec <product>`,
   writes it straight into the playbook or product spec it governs.
 - **`item open|update|done|decline|merge`** keeps work current with clock timestamps, `--due`, `--minutes`, and
-  `--proof commit:<sha>@<branch>|run:<log>|mail:<commit>`.
+  `--proof commit:<sha>@<branch>|run:<log>|mail:<commit>`. `item update` refuses a status starting with `done` (use
+  `item done --outcome`).
 - **`board [<lane>]`** answers "how is it going" from the records, never from memory. **YOUR MOVES** sits at the top
-  (items tagged `owner`, ranked by due time with next step and minutes estimate), followed by in-flight, waiting, and
-  next work. Items past due or past their stale window show `STALE`, and open items whose `--proof` commit or packet
-  port commits are already on their home branch show `PROOF ON BRANCH: close it`.
+  (items tagged `owner`, ranked by due time with next step and minutes estimate), followed by **IN FLIGHT** and
+  **WAITING** sorted oldest-untouched first (including unlaned items so forgotten work rises to the top), then next
+  work. Items past due or past their stale window show `STALE`, and open items whose `--proof` commit or packet port
+  commits are already on their home branch show `PROOF ON BRANCH: close it`.
+- **`today`** (reused by `hook prompt` instead of count lines) prints a 5-line **UNMOVED** block right under the
+  owner's questions across every lane and unlaned: the 2 newest finished-but-unlanded branches from `reconcile`'s cache
+  and the 3 oldest untouched active items (not `parked`, `idea`, or `queued`), each with id, age, holder, and next step.
+- **Hooks put the right procedure in front of the work.** Before a command, the hook prints the procedure that owns the
+  tool it runs (its `on:`), ignoring here-document text. Before a message or job handed to a helper, and on the owner's
+  message, it prints the procedure whose `when:` terms the words say (plurals and hyphens count), once in ten minutes.
+  When the owner's message repeats a decision recorded on an earlier day, it prints **SAID BEFORE** with
+  the decision and the days the owner said it, so the lead fixes the path that missed it.
+- **`history <topic>`** prints a product or platform's procedure, recent words, landings, shipments, and live open work
+  matched by stems over title, tags, and `where`, oldest first (working with or without a `spec:` procedure). Hooks cap
+  open work at 5 lines plus `+ N more: recollector history <topic>` to stay under the hook budget.
+- **`reconcile`** and **`now`**: `reconcile` reports Git/record drift — **DONE BUT OPEN** (read each landing commit
+  before closing), **UNFOLDED** (unheld or unmoved-holder branches first, then newest finished, flagging branches held
+  only by unmoved items), unheld return ideas, close decisions, and broken links. `now` prints **UNMOVED** at the top
+  and shows each `reconcile` section whole.
 
 ## Plug-ins
 
@@ -90,9 +107,14 @@ init [--config] [--mail] [--claude-code] [--starter] [--with PLUGINS] [--no-bill
 brief [--all] [--limit N] [--full] <words...>
 before <draft file...|-|text> [--kind KIND] [--ok WHY] [--show]
 decide "<one line>" --words CITES [--into PLAYBOOK[:STEP]|charter] [--spec PRODUCT [--test TEST]] [--pin] [--supersedes ID]
-item open|idea <title> [--holder X] [--due WHEN] [--minutes N] [--tags a,b] [--proof EVIDENCE]
+job open <title> --holder X
+jobs [<job-id>]
+item open|idea <title> --job <job-id> [--holder X] [--due WHEN] [--minutes N] [--tags a,b] [--proof EVIDENCE]
 item update|done|decline <id> [--next TEXT] [--due WHEN] [--minutes N] [--note TEXT] [--outcome TEXT] [--proof EVIDENCE]
 board [<lane>] [--compact] [--all]
+today
+history <topic>
+reconcile [--fetch] [--write] [--full]
 now [--days N] [--holder NAME] [--full]
 word [--tags a,b] [--context TEXT] <quote>
 note <cite> "<what those words decide>" [--supersedes CITE]

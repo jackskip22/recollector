@@ -406,4 +406,18 @@ describe('Recollector 2.0 item 1: person words checked, not trusted (tool/cite.m
     runCli(root, ['decide', 'Quota runs from 100% to 0% with no reserve', '--name', 'new-zero', '--words', citeWithFig, '--supersedes', 'old-reserve'], 0);
     assert.equal(readFileSync(join(root, 'records', 'procedures', 'runners.md'), 'utf8').includes('reserve'), false);
   });
+  it('16. a quoted commit subject the records hook writes (config hookSubjects) is not a quote of the person', () => {
+    const cfgPath = join(root, 'records', 'config.json');
+    const raw = JSON.parse(readFileSync(cfgPath, 'utf8'));
+    const draft = 'Have the hook commit and push that line the way it commits his words ("Records: kept as written"), one commit.';
+    let res = runCli(root, ['before', draft], null);
+    assert.match(res.stdout, /Records: kept as written. is not in the person/, 'without hookSubjects the subject reads as his words');
+    writeFileSync(cfgPath, JSON.stringify({...raw, hookSubjects: ['Records: kept as written', 'Words: his message']}, null, 2) + '\n');
+    const cfg = loadConfig(root);
+    assert.deepEqual(attributions(draft, cfg), []);
+    res = runCli(root, ['before', draft], null);
+    assert.doesNotMatch(res.stdout, /kept as written. is not in the person|PARAPHRASE/, res.stdout);
+    const mixed = 'He said "ship the flux capacitor tonight" and the hook wrote "Records: kept as written".';
+    assert.deepEqual(attributions(mixed, cfg).flatMap(a => a.quotes), ['ship the flux capacitor tonight']);
+  });
 });

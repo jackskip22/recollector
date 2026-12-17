@@ -1,5 +1,173 @@
 # Changelog
 
+## 2.3.0 (2026-12-17)
+
+- The hooks put the right procedure in front of the work, found one way (`procedureMatches` in the new
+  `procedures.mjs`). Before a command, the procedure that owns the tool it runs (`on:`) prints in full, once an hour.
+  Before a message or job handed to a helper, and on the owner's message, the procedure whose `when:` terms the words
+  say prints in full, once in ten minutes, with the others named. Before, only product and platform names reached the
+  hook, so a message about "Neon lanes" and "Gemini quota" never showed the procedure whose step said "no reserve".
+- `when:` terms match their plurals and a hyphen for a space ("Neon lanes" says "lane", "anti-gravity" says
+  "anti gravity"), and never inside another word.
+- A command's here-document text is not matched: it is a file's content, not a tool being run.
+- Procedures carry one `owner:` (`procedure --owner WHO`), printed with the procedure. `today` lists **PROCEDURES WRITTEN
+  TWICE** (pairs owning one tool or sharing most of their terms: merge each pair) and **PROCEDURES WITH NO OWNER**.
+  It refuses nothing.
+- **SAID BEFORE**: when the owner's message repeats a live decision recorded on an earlier day, the prompt
+  hook names it with the days the owner said it. The record held it, so the lead fixes the path that should have shown it.
+- The integrator's brief: folding one decision into another keeps every rule it held in the kept decision's title.
+
+
+- The package now ships `record-health.mjs`, `jobs-view.mjs` and `before-eval.mjs`. `today`, `jobs` and `core` import them, so a
+  package without them could not start.
+- `burn` no longer offers a ready-made archive command. A decision with no cite of the owner's found reads "find the owner's words for it
+  and add the cite; it stands unless newer words or the live product contradict it". `burn --archive` takes one decision
+  and `--because "<the contradiction>"`, and writes `archived` and `archived_because` into the archived file; without a
+  reason it archives nothing. On 16 Dec 21 decisions were archived in one commit on the old "none of the owner's words" line, and
+  7 of them were the owner's.
+- `today` lists **WORK THAT VANISHED**: work item files deleted in the last two days that no landing, fate line,
+  disposition or live item names, with the commit to restore each from. `item done` and `item decline` always leave a
+  line, so only a hand deletion shows here.
+- The integrator's brief says: not finding the owner's words is never a reason to archive, close or rewrite; never delete a record
+  file by hand.
+
+- `today` opens with the record's health. Past a limit it reads **RECORD OUT OF HAND** with the counts (open with no
+  holder, branches no record holds, backlog, past due) and the fix: send an integrator (Opus medium; Sonnet medium if
+  it is not urgent) with the brief from `recollector integrator`. Under the limits it reads **RECORD HEALTHY** in one
+  line. Limits live in `records/config.json` under `health`. It refuses nothing.
+- `today` lists the owner's words older than 7 days: open items whose newest cited word from the owner is over a week old, the
+  ones that wait on the owner first. Newer words or the live product may have overtaken them; the newer one wins, and the
+  reader rewrites or closes the record on the spot instead of putting it to the owner.
+- `recollector integrator` prints a ready brief for the integrator: the counts, its work in order, and the overtaken
+  records to check.
+- `history` prints a procedure in full under its own topic even when another topic named it under "Also for". Work on
+  "Watercolor for iOS" named the Apple procedure under Watercolor, so the iOS apps' topic printed another procedure and
+  its Firebase device step never came up.
+- Landed is not done. `item done` on a landing alone (an outcome that starts `Landed on`, or proof that is only
+  `commit:` lines) keeps the item open as `landed, not done` and prints its next. It closes with
+  `--seen "<where a person sees it in the app>"`, which goes into the outcome. `item decline` still ends work by name.
+  `board sync --apply` goes through the same check.
+- `reconcile` prints **LANDED, NOT DONE** with each item's next in place of DONE BUT OPEN and its ready-made close
+  commands. On 15 Dec 18:14Z those commands closed 26 unfinished items in one commit.
+- Work lives under jobs, and the board shows it that way:
+  - Once a project has a job, `item open` and `item idea` open new work under one: `--job <job-id>` names an open job, or
+    `--tags job` makes the new item a job itself. Anything else is refused with the list of open jobs. A project with no
+    job opens work as before until its first.
+  - `job open <title> --holder <who>` opens a job. `jobs <job-id>` prints one job whole: every piece, its state, owner and
+    next step, ideas and parked included.
+  - The board prints **JOBS**, each job with its open pieces under it (in flight, waiting, then next), whatever lane a
+    piece sits in, in place of IN FLIGHT, WAITING and NEXT. Work under no job is listed first as **NOT UNDER A JOB**.
+    The rendering is `jobs-view.mjs`, a core module.
+  - An ask by team mail opens as a job of its own, held by the receiver.
+  - `incoming --sort` names, in `handover/dispositions.tsv`, each started branch whose content a home already holds
+    (merging it there changes nothing: a copy, squash or patch landed it under other commits), so only work no home has
+    stays in front of the lead.
+- A job and every piece started under it stay open together, each with an owner, until each piece has landed or been
+  dropped by name:
+  - A piece is a work item tagged `job:<job-id>` (`item open|update ... --job <job-id>`). A job is an item with pieces
+    under it, or tagged `job`. `recollector jobs` lists each job with its open pieces, then the items under no job.
+    `today` prints **JOBS** and **NOT UNDER A JOB**.
+  - `item done` and `item close` (and `board sync --apply`) on an item that still has an open piece, or a branch no home
+    holds and no `handover/dispositions.tsv` line names, keep it open with status `closing` and print what it waits on.
+    `item decline <id> --note "<why>"` drops a piece by name, and a dispositions line drops a branch by name.
+  - `tidy` removes closed items only. Nothing unfinished, ideas and parked items included, goes to `records/backlog.md`
+    any more. On 1 Dec it had moved the slim Watercolor job there after 3 idle days, and nothing read it again.
+  - `health` counts open items with no owner in place of idea items among the work.
+  - `today` (and so the prompt hook) prints **STARTED WORK NO RECORD HOLDS**: every branch with a commit in
+    `incoming.branchDays` (30) days, any prefix, mailed or not, that no home holds (merged, or its tip's subject or its
+    name in a home's log) and no work item, landing, shipped row or `handover/dispositions.tsv` line names. Evidence and
+    receipts branches (`incoming.notWorkPrefixes`, default `ci/ build/ deploy/ briefs/ evidence/ proof/ claims/ job/
+    team/`, names or tips that say receipts, and merge tips) are left out. The backlog does not count as a fate. It prints
+    the count by prefix, the 3 newest and the 2 longest waiting, and `recollector incoming` lists them all.
+  - `today` prints **OFF THE BOARD** with the backlog's item count until each line is back on the board or closed.
+  - The mail check and the branch check share one merge walk and one log read (about 1.5 s on 7,600 refs).
+- Unmoved work sits where it cannot be skipped, in concrete named lines instead of counts or dumps:
+  - `today` prints a 5-line **UNMOVED** block right under the owner's questions across every lane and unlaned: the 2 newest
+    finished-but-unlanded branches (from `reconcile`'s cache, newest finished first) and the 3 oldest untouched active
+    items (excluding `parked`, `idea`, and `queued`), each with id, age, holder, and next step. `hook prompt` prints
+    this block in place of the `BOARD` and `RECONCILE` count lines, and `now` prints it at the top.
+  - `board` (`laneBoard`) sorts **IN FLIGHT** and **WAITING** oldest-untouched first and includes unlaned items so
+    stalled work rises to the top. `item update` refuses any `--status` starting with `done` (use `item done --outcome`).
+  - `history` matches open work by stems across all live items (`known.mjs`) using each item's title, tags, and `where`,
+    oldest first, working even for topics with no `spec:` procedure. Hooks cap open work at 5 lines plus
+    `+ N more: recollector history <topic>` (and bound generated spec previews) to stay under `HOOK_BUDGET`.
+  - `reconcile` drops `STUCK` and its count (`today` and `board` own staleness), keeps the `(unmoved a day or more)`
+    flag on branches held only by unmoved items, sorts **UNFOLDED** unheld-or-unmoved first then newest finished, and
+    keeps **DONE BUT OPEN**'s "read each landing commit" wording. `now` shows each `reconcile` section whole instead of
+    slicing at 16 lines.
+- SAME FAILURE no longer fires on text that only quotes a failure. stderr counts in full. Of stdout, only short
+  lines that are not a list, quote, heading or table line count, and a command that reads the records counts by its
+  stderr alone. On 11 Dec two of its three out-of-memory lines came from a burn printing last night's records.
+- A message another session sent (Claude Code hands it over as a prompt in `<cross-session-message>`) is a relay, as the
+  lead's `@"..."` is: it is kept as a relay, never as the person's words, and the prompt hook prints no KNOWN ON THIS for
+  it. The KNOWN test reads its fixture at a fixed time, so it holds whatever the clock and the records say.
+
+## 2.2.0 (2026-12-11): small records
+
+- INCOMING WORK NOT ON THE BOARD (`incoming.mjs`, printed by `today` with every message of the owner's): any branch named in mail
+  to the lead's inbox (or a lane's) in the last `reconcile.days`, whoever sent it, that exists on the remote, that no home
+  branch holds (merged, or the same tip subject), and that no work item, landed or shipped row, or dispositions line
+  names. It shows the turn it arrives and stays until one of those holds. `recollector incoming` lists them all. On
+  13 Dec a branch to land reached the lead by mail, the mail watcher marked it read, the board counted no mail, and from
+  that evening the per-message hook printed no open work, so it was lost. On 14 Dec it found 48 such branches. It refuses
+  nothing.
+- HOW THIS WORK IS DONE, THEN ITS HISTORY (`history.mjs`): when the owner's message or a job the lead hands out (send_message,
+  create_session, a brief or packet file, or mail to a job) names a product or a platform (iOS, Android, Windows), the
+  records hook first prints the procedure whose `when:` matches it, in full, and names the others that apply. Then it
+  prints the history as facts: the owner's newest words on it, the last landed and shipped rows, and the open items closest to
+  the work, each with the newest problem in its log. Once in ten minutes a topic. `recollector history <text>` prints
+  the same. The lead's records hook now runs it on the owner's messages and on Bash, Write, Edit and tool calls. On 12 Dec the
+  lead restarted finished Opus Converter work. On 14 Dec iOS work went on for days without the Firebase device runs the
+  team had already done, because no hook ever put the Apple procedure in front of the owner. It refuses nothing.
+  handover/tools/records-hook.sh runs it on `pre` and `prompt` (`recollector hook history`), and the pre matcher adds
+  Write, Edit and MultiEdit, only for this.
+- RECORDS TOO BIG (`size.mjs`): `now`, the start hook and the prompt hook print one line when the live decisions or the
+  procedures are over their size (150 live decisions, 60 KB of procedures, 12 steps a procedure, set by `size` in
+  records/config.json). Burn before you add. It refuses nothing.
+- The burner lists every live lead's call with none of the person's words, not only the ones that restrict, and any
+  decision of theirs about a moment that has passed ("tonight", "today"). `recollector burn --archive <id>,<id>` moves
+  the ones that no longer serve them to records/archive/decisions, where their words stay cited.
+- SAME FAILURE TWICE (`failures.mjs`): the tool hook notes each command whose output shows the machine out of disk or
+  memory. When it happens twice in three hours, `now`, the start, prompt and pre hooks print one line: fix the cause
+  first (measure, free the room, run it alone), because retrying as it is fails again. It refuses nothing.
+
+## burn (9 Dec)
+
+- `recollector burn` lists the rules nothing of the person's stands behind: a never, always, must or do not that no decision with their words covers, a procedure step that tells a story, and a lead's call that restricts. The board prints its count each turn. It reports and never edits.
+
+## Unreleased
+
+- `reconcile` prints, under each DONE BUT OPEN item, the one command that closes it:
+  `recollector item done <id> --outcome '<Landed on home: subject>' --proof commit:<sha>@<home>`, its proof the commit
+  that put the work in a home (the branch tip, or the home commit that names the branch, carries its subject or copied
+  its files in). Run as printed, it passes `item done`'s proof check.
+- KNOWN ON THIS (`core.mjs knownItemLines`): on each message from the person, the prompt hook prints, above the board, the
+  items the message is about (live, or done in the last three days, matched on their title and log as decisions are),
+  each with its title, status and its last six log lines written before the message (bookkeeping lines left out), so
+  the lead reads what the records already hold before answering. It refuses nothing. `RECOLLECTOR_NOW` replays a past
+  message against today's records.
+- Idle workers (`workers.mjs`): `records/workers.json` lists every worker the lead runs (session id, mail id, job slots).
+  The last job given (a `send_message` to its session, logged by the pre hook, a mail to its inbox, or
+  `recollector worker <id> job`) and the last word from it (its mail, a relayed cross-session message, or
+  `recollector worker <id> word`) are read from the hooks and the mail branch. A worker with no job from the lead for two
+  hours is idle (a word is not a job), and each of a worker's job slots counts apart, by its own last mail either way.
+  Idle workers are the first lines of the board, above its BOARD line, with how long, and on the lane that runs the
+  roster the first lines of the start and prompt hooks every time and of the pre hook at most every half hour, until
+  `recollector worker <id> job` records one, and the first lines of `before`'s output. Nothing refuses (no automatic
+  blockers): `before` no longer refuses a message to the person while a worker is idle.
+  `recollector now`'s TEAM line reads the same roster when `mail.team` is not set, so there is one list of workers.
+- Procedure gaps (`gaps.mjs`): when a shell command runs a job (build, sign, package, deploy, walk, release, apk, bundle,
+  msix, beta, upload) and no procedure's `on:` or `tool:` covers it, the tool hook prints NO PROCEDURE and logs it
+  in `records/lanes/gaps.tsv`. The board shows JOBS WITHOUT A PROCEDURE until a procedure covers each one.
+- A correction from the person opens a rewrite of the procedures it touches (`records/lanes/rewrites.tsv`). The board
+  shows PROCEDURE REWRITES OWED until a commit to `records/procedures` lands after it.
+- `before` refuses a message to the person that delivers an APK, bundle, zip, package, deploy or upload built by a job
+  no procedure covers. `--ok` does not clear it: writing the procedure does.
+- `before` stops a draft for the person that names an idea as not built or worth doing until each one is built or held as
+  an item (`unbuilt-ideas`). Hold them with `item open` (or `item idea` for what needs their yes), then pass `--ok "held: <ids>"`.
+- `before` stops a draft that breaks one of the project's standing refusals, listed in `records/config.json` as
+  `before.never: [{id, match, line, except}]`. A sentence matching `match` and not `except` prints that `line`.
+
 ## 2.1.0 (2026-12-09)
 
 - `recollector reconcile` finds what slipped through, without anyone asking: open items whose branch is already home

@@ -288,6 +288,32 @@ export function checkMailAlerts(root, mailCfg, opts = {}) {
   return {checked: commits.length, alerts, ref};
 }
 
+export function teamBoxes(root, mailCfg, {nowMs = Date.now(), fetch = false} = {}) {
+  const s = mailSettings(mailCfg), inbox = mailCfg.inbox || 'lead', activeHours = mailCfg.activeHours ?? 48;
+  const ref = fetch ? fetchMailRef(root, s.remote, s.branch) : localMailRef(root, s.remote, s.branch);
+  if (!ref) return [];
+  const listed = tryGit(root, ['ls-tree', '-r', '--name-only', ref, '--', `${s.folder}/`]);
+  if (!listed.ok) return [];
+  const files = [];
+  for (const p of listed.out.split('\n')) {
+    if (!isMailMessagePath(p, s.folder)) continue;
+    const parts = p.slice(s.folder.length + 1).split('/'), ms = parts.length === 2 ? parseMailStampMs(parts[1]) : null;
+    if (ms !== null) files.push({box: parts[0], from: parts[1].replace(/^\d{8}T\d{4,6}Z-/, ''), ms});
+  }
+  const team = Array.isArray(mailCfg.team) ? new Set(mailCfg.team) : null;
+  const boxes = [...new Set(files.map(f => f.box))].filter(b => b !== inbox && b !== 'all' && (!team || team.has(b)));
+  const rows = [];
+  for (const box of boxes) {
+    const lastIn = Math.max(-Infinity, ...files.filter(f => f.box === box && !f.from.startsWith(`${box}-`)).map(f => f.ms));
+    const lastOut = Math.max(-Infinity, ...files.filter(f => f.box === inbox && f.from.startsWith(`${box}-`)).map(f => f.ms));
+    const last = Math.max(lastIn, lastOut);
+    if (!Number.isFinite(last) || nowMs - last > activeHours * 3600000) continue;
+    rows.push({box, lastIn: Number.isFinite(lastIn) ? lastIn : null, lastOut: Number.isFinite(lastOut) ? lastOut : null,
+      waitingHours: lastOut !== -Infinity && lastOut > lastIn ? (nowMs - lastOut) / 3600000 : 0});
+  }
+  return rows.sort((a, b) => b.waitingHours - a.waitingHours || a.box.localeCompare(b.box));
+}
+
 export function formatMailAlerts(alerts) {
   const lines = [];
   for (const a of alerts) {
@@ -337,6 +363,7 @@ function openAsk(root, cfg, to, from, subject, destPath) {
   const lane = Object.entries(cfg.lanes || {}).find(([, value]) => value && value.inbox === to);
   const args = ['--root', root, 'item', 'open', `Ask from ${from}: ${subject}`, '--holder', lane ? String(lane[1].holder || to) : to];
   if (lane) args.push('--lane', lane[0]);
+  args.push('--tags', 'job');
   const run = cmd => spawnSync(process.execPath, [process.argv[1], ...cmd], {encoding: 'utf8'});
   const opened = run(args);
   const id = /opened (?:work )?item ([a-z0-9-]+)/.exec(opened.stdout || '')?.[1];

@@ -96,9 +96,8 @@ describe('Item 7: board sync --fix', () => {
     assert.ok(existsSync(join(root, 'records', 'work', 'packet-pkt-land-ship-parser-fix.md')));
 
     assert.equal(countBoardStale(root), 1);
-    runCli(root, ['board', 'sync', '--fix', '--apply', 'packet-pkt-land-ship-parser-fix']);
-    assert.ok(!existsSync(join(root, 'records', 'work', 'packet-pkt-land-ship-parser-fix.md')));
-    assert.equal(countBoardStale(root), 0);
+    assert.match(runCli(root, ['board', 'sync', '--fix', '--apply', 'packet-pkt-land-ship-parser-fix']).stdout, /landed is not done[\s\S]*still to do: Port to main/);
+    assert.match(readFileSync(join(root, 'records', 'work', 'packet-pkt-land-ship-parser-fix.md'), 'utf8'), /^status: landed, not done$/m);
   });
 
   it('proposes item update --next for a newer return, branch tip, mail subject, or item 5 run', () => {

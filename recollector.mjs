@@ -1,4 +1,5 @@
 #!/usr/bin/env node
+import {typedWithUpload} from './upload.mjs';
 import {execFileSync, spawnSync} from 'node:child_process';
 import {constants, copyFileSync, existsSync, mkdirSync, readdirSync, readFileSync, realpathSync, renameSync, statSync, unlinkSync, writeFileSync} from 'node:fs';
 import {basename, dirname, join, relative, resolve} from 'node:path';
@@ -11,7 +12,7 @@ import {
   cmdBrief, cmdDecide, cmdItem, cmdSpec, compareDecisionsNewestFirst, decisionCitedMs, decisionDate,
   decisionUpdatedMs, detectDraftKind, draftQuestions, escRegex, extractCitedWordIds,
   extractLatestDateFromText, fail, findDecisions, findRecord, formatAge, formatList, getClockParts,
-  gitStateFile, hasPersonCite, isLiveWork, isMissionDecision, isRelayPrompt, isValidYmd,
+  attribution, gitStateFile, hasPersonCite, isLiveWork, isMissionDecision, isRelayPrompt, isValidYmd,
   laneBoardFit, laneGoals, latestItemTimestamp, loadConfig as loadCoreConfig,
   loadDecisions, loadFundamentals, loadProcedures, loadWords, loadWork, myLaneFile,
   normalizeStatus, noteClock, nowInZone, onMatchers, oneTool, optionBody, optionText, 
@@ -52,8 +53,20 @@ import {
   repeatedUnnamed, scriptsRun, toolCallText, writeClaudeHooks,
 } from './plugins/claude-code.mjs';
 import {cmdDeployNotes, deployNotes} from './plugins/deploy-notes.mjs';
-import {cmdMail, ensureMailGuardWorkflow, mailAlertLines, mailConfig} from './plugins/mail.mjs';
+import {cmdMail, ensureMailGuardWorkflow, mailAlertLines, mailConfig, teamLines} from './plugins/mail.mjs';
 import {cmdReconcile, freshReconcile, reconcileBoardLine, reconcileCount, reconcileLines} from './reconcile.mjs';
+import {burnBoardLine, cmdBurn} from './burn.mjs';
+import {noteFailure, sameFailureLines} from './failures.mjs';
+import {sizeLines} from './size.mjs';
+import {fromArchive, shelfLines, tidyShelf} from './shelf.mjs';
+import {newestLines, statusLines} from './newest.mjs';
+import {cmdToday, unmovedLines} from './today.mjs';
+import {cmdIntegrator} from './record-health.mjs';
+import {cmdHistory, historyForPre} from './history.mjs';
+import {cmdIncoming} from './incoming.mjs';
+import {cmdJob, cmdJobs, jobOpenFlags, keepOpen, requireJob} from './jobs.mjs';
+import {deliveryGapHits, gapBoardLines, noteJobGap, openRewrite} from './gaps.mjs';
+import {cmdWorker, idleHookLines, idleTopLines, noteWorkerJob, noteWorkerWord, teamBlock, teamBoardLines} from './workers.mjs';
 import {
   buildPacket, checkPacketInputs, cmdPackets, cmdSettled, fileReturn, inspectFindingsSection,
   isSharedZipOnMachine, keepAssessed, packetBoardLines, packetLaunchState, parseSharedSent,
@@ -87,7 +100,7 @@ export const RECOLLECTOR_RULES = [
   "Only the owner's recorded words approve anything. Newest words win. Cite them, never put words in their mouth.",
   'Times, hashes, cites and done come from tools, never typed.',
   'One tool per job. Work done three times becomes its tool that turn, named on its playbook. A lesson becomes a line of the tool.',
-  'A procedure is a concise summary of how a job is done, rewritten when the job changes. Decisions stay in the records with the words behind them. An order is held by an item, and a product rule by a test.',
+  'A procedure is a concise summary of how a job is done, rewritten only when the way the job is done changes. A mistake in judgment adds no rule. Decisions stay in the records with the words behind them. An order is held by an item, and a product rule by a test.',
   'Done is evidence: a commit on its home branch, a green run, a file the person has. What ships is built from its home branch.',
   'Never idle. A stopped job moves at once. A wait is a watcher.',
   'What bills the owner and what people see change only on their words.',
@@ -808,11 +821,15 @@ async function cmdNow(root, cfg, flags) {
 
   if (!full) {
     console.log(`recollector now — ${now.stamp}`);
+    const rec = freshReconcile(root, cfg, {background: Boolean(flags.hook)});
+    for (const l of [...sameFailureLines(root), ...sizeLines(root, cfg), ...unmovedLines(root, cfg, {now, items: workItems, rec})]) console.log(l);
+    try { const {plan, moved} = tidyShelf(root, cfg, {byCite: wordsData.byCite}); for (const l of shelfLines(plan, moved)) console.log(l); } catch {}
     printFundamentals(root, cfg, {rules: true});
     const mission = activeMission(allDecisions, wordsData.byCite, cfg);
     if (mission) console.log(clip(mission.title.replace(/^MISSION:?\s*/i, `MISSION (words ${citedWordsTime(mission, wordsData.byCite, cfg) || 'not cited'}): `), 400));
     for (const l of orderLines(unheldOrders(root, cfg, {wordsData, items: workItems, decisions: allDecisions, procedures: procedureItems, now}))) console.log(l);
     for (const l of owedLines(allDecisions)) console.log(l);
+    for (const l of await teamLines(root, cfg, {fetch: flags.fetch === true, nowMs: now.epochMs, rosterLines: () => teamBlock(root, cfg)})) console.log(clip(l, 200));
     const products = procedureItems.filter(p => p.id.startsWith('product-'));
     if (products.length) {
       console.log(`PRODUCTS (${products.length}, read the page before any work on it):`);
@@ -849,8 +866,7 @@ async function cmdNow(root, cfg, flags) {
       if (old.length) console.log(oldUncitedLine(old.length));
       if (ends.length > shown.length + old.length) console.log(`  + ${ends.length - shown.length - old.length} more: recollector now --full`);
     }
-    const rec = freshReconcile(root, cfg, {background: Boolean(flags.hook)});
-    if (reconcileCount(rec)) for (const l of reconcileLines(rec, {full: flags.full === true}).slice(0, flags.full === true ? undefined : 16)) console.log(l);
+    if (reconcileCount(rec)) for (const l of reconcileLines(rec, {cap: 3})) console.log(l);
     const rank = w => (late(w) ? 0 : 1) + (hoursSince(w) > TRIAGE_STALE_HOURS[w.priority || 'P2'] ? 0 : 2);
     const order = [...live].sort((a, b) => String(a.priority || 'P3').localeCompare(String(b.priority || 'P3')) || rank(a) - rank(b) || hoursSince(b) - hoursSince(a));
     console.log(`OPEN (${live.length}):`);
@@ -913,7 +929,7 @@ async function cmdNow(root, cfg, flags) {
       for (const w of untriaged) console.log(line(w));
     }
     for (const w of [...p0, ...p1]) console.log(line(w));
-    console.log(`  P2: ${p2.length} items, ${p2stale.length} stale (recollector tidy moves those to the backlog)`);
+    console.log(`  P2: ${p2.length} items, ${p2stale.length} stale (each stays on the board until its holder moves or closes it)`);
   }
   const handoffPath = join(root, cfg.handoff);
   if (existsSync(handoffPath)) {
@@ -955,7 +971,7 @@ async function cmdNow(root, cfg, flags) {
     const areas = [...Map.groupBy(liveDecisions, d => d.area || 'general')].map(([a, l]) => `${a} ${l.length}`).join(', ');
     console.log(`DECIDED (${liveDecisions.length} live${areas ? `: ${areas}` : ''}):`);
     for (const d of shownDecs) {
-      const tags = [...(d.status !== 'live' ? [d.supersededBy ? `retired by ${d.supersededBy}` : d.status] : changedIds.has(d.id) ? ['new'] : []), ...(heldIds.has(d.id) ? ['held'] : []), ...(!hasPersonCite(d, wordsData.byCite) ? ["lead's call"] : [])];
+      const tags = [...(d.status !== 'live' ? [d.supersededBy ? `retired by ${d.supersededBy}` : d.status] : changedIds.has(d.id) ? ['new'] : []), ...(heldIds.has(d.id) ? ['held'] : []), ...[attribution(d, wordsData.byCite)].filter(Boolean)];
       console.log(`- ${decisionDate(d) ? `${decisionDate(d)} ` : ''}${d.title} [${d.id}${tags.length ? `, ${tags.join(', ')}` : ''}]`);
     }
     if (moreDecs > 0) console.log(`  + ${moreDecs} more: recollector brief <topic>`);
@@ -1122,27 +1138,10 @@ function cmdNote(root, cfg, flags, pos) {
 }
 
 function cmdTidy(root, cfg, flags) {
-  const now = nowInZone(cfg), days = flags.days === undefined ? 3 : Number(flags.days);
-  if (!Number.isFinite(days) || days < 1) fail('--days must be a positive number');
-  const backlogPath = join(root, cfg.recordsDir, 'backlog.md'), items = loadWork(root, cfg).items;
+  const items = loadWork(root, cfg).items;
   let removed = 0;
-  const moved = [];
   for (const w of items) {
-    if (CLOSED_STATUSES.has(w.status)) { keepAssessed(root, cfg, [w.rawText]); unlinkSync(w.absPath); removed++; continue; }
-    if (w.status === 'idea') {
-      const ts = latestItemTimestamp(w, now, cfg), cites = parseList(w.words);
-      moved.push(clip(`- ${w.id}: ${clip(w.title, 120)}${cites.length ? ` {words ${cites.join(' ')}}` : ''}${w.holder ? ` [${w.holder}]` : ''}${w.next ? ` -> ${w.next}` : ''} (${ts ? ts.stamp : 'undated'})`, 400));
-      unlinkSync(w.absPath); continue;
-    }
-    if (w.status === 'waiting on the owner' || parseList(w.words).length || parseList(w.tags).includes('promise') || ['P0', 'P1'].includes(w.priority)) continue;
-    const ts = latestItemTimestamp(w, now, cfg);
-    if (ts && now.epochMs - ts.epochMs <= days * 86400000) continue;
-    moved.push(`- ${w.id}: ${w.title}${w.holder ? ` [${w.holder}]` : ''}${w.next ? ` -> ${w.next}` : ''} (${ts ? ts.stamp : 'undated'})`);
-    unlinkSync(w.absPath);
-  }
-  if (moved.length) {
-    const head = existsSync(backlogPath) ? readFileSync(backlogPath, 'utf8').trimEnd() + '\n' : '# Backlog\n\nOne line per item nobody is working on. Open one again with `recollector item open`. Git keeps each item\'s history.\n\n';
-    writeFileAtomic(backlogPath, head + moved.map(l => (l.includes(' {words ') ? l : clip(l, 220))).join('\n') + '\n');
+    if (CLOSED_STATUSES.has(w.status)) { keepAssessed(root, cfg, [w.rawText]); unlinkSync(w.absPath); removed++; }
   }
   const named = new Set(loadWork(root, cfg).items.flatMap(w => [w.id, ...w.tags].map(x => String(x).toLowerCase()))), archived = [];
   for (const d of loadDecisions(root, cfg).items) {
@@ -1150,7 +1149,7 @@ function cmdTidy(root, cfg, flags) {
     const target = join(root, cfg.recordsDir, 'archive', 'decisions', basename(d.absPath));
     mkdirSync(dirname(target), {recursive: true}); renameSync(d.absPath, target); archived.push(d.id);
   }
-  console.log(`tidy: removed ${removed} closed, moved ${moved.length} untouched for ${days}+ days to ${cfg.recordsDir}/backlog.md, ${items.length - removed - moved.length} live; archived ${archived.length} decisions (superseded or finished)`);
+  console.log(`tidy: removed ${removed} closed, ${items.length - removed} live; archived ${archived.length} decisions (superseded or finished)`);
 }
 
 function cmdProcedure(root, cfg, flags, pos) {
@@ -1170,7 +1169,7 @@ function cmdProcedure(root, cfg, flags, pos) {
   const words = parseList(flags.words);
   citedWords(root, cfg, words);
   noteClock(now, cfg, entry?.meta.updated, id);
-  const meta = {...entry?.meta, id, title: title || entry?.meta.title, when: flags.when ?? entry?.meta.when, on: flags.on ?? entry?.meta.on, tool: flags.tool ?? entry?.meta.tool, words: formatList([...parseList(entry?.meta.words), ...words]), tags: formatList([...parseList(entry?.meta.tags), ...parseList(flags.tags)]), updated: now.stamp};
+  const meta = {...entry?.meta, id, title: title || entry?.meta.title, owner: flags.owner ?? entry?.meta.owner, when: flags.when ?? entry?.meta.when, on: flags.on ?? entry?.meta.on, tool: flags.tool ?? entry?.meta.tool, words: formatList([...parseList(entry?.meta.words), ...words]), tags: formatList([...parseList(entry?.meta.tags), ...parseList(flags.tags)]), updated: now.stamp};
   writeFileAtomic(entry?.absPath || join(dir, `${id}.md`), serializeFrontMatter(meta, body, PROCEDURE_KEY_ORDER));
   console.log(`${entry ? 'updated' : 'recorded'} procedure ${id} (${now.stamp})`);
 }
@@ -1592,7 +1591,20 @@ function findAnsweringDecisions(question, decisions, wordsByCite, cfg) {
   return scored.sort((a, b) => b.score - a.score || compareDecisionsNewestFirst(a.d, b.d, wordsByCite, cfg));
 }
 
+function claimHits({root, cfg, rawText, draftKind}) {
+  const cmd = cfg?.raw?.before?.claims;
+  if (!cmd || !['message', 'owner', 'general'].includes(draftKind)) return [];
+  const tmp = join(root, '.git', `claims-${process.pid}.md`);
+  try {
+    writeFileSync(tmp, String(rawText));
+    const out = spawnSync('sh', ['-c', `${cmd} "$1"`, 'claims', tmp], {cwd: root, encoding: 'utf8', timeout: 60000}).stdout || '';
+    return out.split('\n').filter(l => l.startsWith('CLAIM: ')).map(l => ({p: {id: 'history-first', file: String(cmd).split(' ').find(w => /\.m?js$/.test(w)) || 'history'}, line: l.slice(7), distinct: ['not done'], rule: true, score: 15}));
+  } catch { return []; } finally { try { unlinkSync(tmp); } catch {} }
+}
+
 const legacyBeforeHooks = {
+  extraRules: ctx => claimHits(ctx),
+  beforeTopLines: (root, cfg) => idleHookLines(root, cfg),
   prepareProse({procs, sentences, draftKind}) {
     const ruleDf = new Map();
     for (const p of procs) for (const s of ruleTokens(`${p.title} ${p.when} ${p.body}`)) ruleDf.set(s, (ruleDf.get(s) || 0) + 1);
@@ -1646,6 +1658,8 @@ const legacyBeforeHooks = {
 
 
 const boardHooks = () => ({
+  boardIdleLines: (root, cfg, ctx = {}) => idleTopLines(root, cfg, ctx),
+  boardHeadLines: (root, cfg, ctx = {}) => teamBoardLines(root, cfg, ctx),
   boardTopLines: (root, cfg, ctx = {}) => {
     const cache = ctx.cache || null;
     const unsaved = cache?.unsaved ?? shippedUnsaved(root, cfg);
@@ -1654,6 +1668,7 @@ const boardHooks = () => ({
       ...shippedLines(unsaved, ctx.compact ? 4 : 8),
       ...packetBoardLines(root, cfg, ctx.lane || null, ctx),
       ...silentBoardLines(root, cfg, ctx),
+      ...gapBoardLines(root, cfg, {lane: ctx.lane || null, compact: Boolean(ctx.compact)}),
     ];
   },
   boardActivity: (root, cfg, lane, hours = 12, limit = 10) => {
@@ -1665,6 +1680,7 @@ const boardHooks = () => ({
 });
 const healthOpts = () => ({shippedUnsaved, repeatedUnnamed, repeatName, boardHooks: boardHooks()});
 const claudeHookOpts = () => ({
+  idleLines: idleHookLines,
   ruleLines: recollectorRuleLines,
   printFundamentals,
   runNow: cmdNow,
@@ -1673,8 +1689,20 @@ const claudeHookOpts = () => ({
   beforeHooks: legacyBeforeHooks,
   sessionStartLines,
   matchingOrders,
+  fromArchive,
+  statusLines,
+  historyFor: historyForPre,
   orderLine,
   reconcileLine: (root, cfg) => reconcileBoardLine(root, freshReconcile(root, cfg, {background: true})),
+  unmovedLines: (root, cfg, o = {}) => unmovedLines(root, cfg, {...o, rec: freshReconcile(root, cfg, {background: true})}),
+  burnLine: (root, cfg) => burnBoardLine(root, cfg),
+  topLines: (root, cfg) => [...sameFailureLines(root), ...sizeLines(root, cfg)],
+  noteFailure,
+  sameFailure: root => sameFailureLines(root),
+  jobGap: noteJobGap,
+  workerJob: noteWorkerJob,
+  workerWord: noteWorkerWord,
+  typedWithUpload,
 });
 
 
@@ -1689,11 +1717,15 @@ function usage(command) {
   decide <the decision in one line> --words CITES [--into PLAYBOOK[:STEP]|charter] [--topics a,b] [--area AREA] [--supersedes ID] [--beside [ID]] [--pin] [--once WORK] [--spec PRODUCT [--test TEST]]
   decide --chose TEXT [--not "B|C"] [--open "D"] --words CITE [--question ITEM] [--done] [--into PLAYBOOK[:STEP]]
   spec [<product>] [--full]
+  history <product or the work you are about to start>   (his newest words, landed, shipped and open work on it)
+  incoming [--sort]                (branches sent to the lead or started that no home holds and no item or disposition names;
+                                    --sort names each one whose content a home already holds as folded)
   orders                      (the person's orders no item, decision or note holds, oldest first)
   owed [<product>] [--full]   (product rules no test checks yet, oldest first)
   item open|idea <title> [--status TEXT] [--holder TEXT] [--words CITES] [--due WHEN] [--minutes N] [--tags a,b] [--evidence]
   item update|done|decline <id> [--next TEXT] [--ask QUESTION [--options "A|B|C"]] [--due WHEN] [--minutes N] [--note TEXT] [--outcome TEXT] [--proof commit:<sha>@<branch>|run:<log>|mail:<commit>] [--untag a,b]
   board [<lane>] [--compact] [--all]
+  worker <id> job|word [note]  (a job given to or a word from a worker on records/workers.json; IDLE WORKERS on the board)
   board sync [<lane>] --fix [--apply <id>[,<id>]]
   run <name> [--lane LANE] [--branch BRANCH] [--commit SHA] [--file PATH] -- <command...>
   runs [<name>] [--date YYYY-MM-DD] [--all]
@@ -1705,12 +1737,15 @@ function usage(command) {
   deploy-notes <product> [path] [--procedure ID] [--full]
   return <zip|text> <name> [--base REF] [--item ID] [--worker NAME] [--branch BRANCH] [--no-push]
   land <check|push> [<tree>] [--branch BRANCH] [--remote REMOTE] [--force]
-  packets <build|file|status|shared|settled> ...
+  packets <build|file|status|shared|settled> ...   (build --job <job-id>: its item opens under that job)
   budgets | health [--quick]
   settled [--check FILE|-]
   shipped "<what shipped>" --commit SHA --home BRANCH | shipped --list
-  tidy [--days N]
-  procedure --title TEXT --body TEXT [--when TEXT] | procedure update <id>
+  tidy
+  job open <title> --holder <who> [--words CITES]   (a job: the work for one goal lives under it)
+  jobs [<job-id>]                  (every job and what is open under it, or one job whole)
+  item open|idea|update ... --job <job-id>   (new work opens under a job, or is a job: --tags job)
+  procedure --title TEXT --body TEXT [--when TEXT] [--owner WHO] | procedure update <id>
   now [--days N] [--holder NAME] [--full]
   check | render [--check]
   hook start|compact|prompt|send|stop|pre|tool
@@ -1730,23 +1765,46 @@ export async function main(argv = process.argv.slice(2), opts = {}) {
   try {
     const config = () => loadConfig(root);
     const locked = fn => withRecordsLock(root, () => fn(config()));
-    const briefHooks = {...briefWorkHooks(), extraBrief: (r, c, o) => [...loadConfiguredLogs(r, c, o), ...(hooks?.extraBrief?.(r, c, o) || [])]};
+    const bw = briefWorkHooks();
+    const briefHooks = {...bw,
+      prepareBrief: (r, c, info) => { const ctx = bw.prepareBrief(r, c, info) || {}; ctx.newest = newestLines(r, c, info.query, {wordsData: info.wordsData}); return ctx; },
+      beforeDecided: ctx => { for (const l of ctx?.newest || []) console.log(l); bw.beforeDecided(ctx); },
+      extraBrief: (r, c, o) => [...loadConfiguredLogs(r, c, o), ...(hooks?.extraBrief?.(r, c, o) || [])]};
     const itemHooks = {onOpen: (r, c, text, cites) => printSaid(r, c, text, {cites}), onClose: keepAssessed, onReleaseChange: printReleaseScope};
     switch (command) {
       case 'init': return locked(cfg => cmdInit(root, cfg, flags));
       case 'brief': return cmdBrief(root, config(), flags, rest, briefHooks);
       case 'settled': return cmdSettled(root, config(), flags, rest);
       case 'spec': return cmdSpec(root, config(), flags, rest);
+      case 'history': return cmdHistory(root, config(), flags, rest);
+      case 'incoming': return cmdIncoming(root, config(), flags);
       case 'orders': return cmdOrders(root, config(), flags);
       case 'owed': return cmdOwed(root, config(), flags, rest);
       case 'reconcile': return cmdReconcile(root, config(), flags);
+      case 'burn': return cmdBurn(root, config(), flags);
+      case 'today': return cmdToday(root, config());
+      case 'integrator': return cmdIntegrator(root, config());
       case 'before': return cmdBefore(root, flags.stamped !== undefined ? null : config(), flags, rest, legacyBeforeHooks);
       case 'now': return await cmdNow(root, config(), flags);
-      case 'tidy': return locked(cfg => cmdTidy(root, cfg, flags));
+      case 'tidy': return locked(cfg => cmdTidy(root, cfg));
       case 'word': return locked(cfg => cmdWord(root, cfg, flags, rest));
       case 'note': return locked(cfg => cmdNote(root, cfg, flags, rest));
       case 'decide': return locked(cfg => cmdDecide(root, cfg, flags, rest));
-      case 'item': return locked(cfg => cmdItem(root, cfg, flags, rest, itemHooks));
+      case 'item': return locked(cfg => {
+        if (flags.job !== undefined && flags.job !== true) flags.tags = [...parseList(flags.tags), `job:${String(flags.job).trim()}`].join(', ');
+        const opening = ['open', 'add', 'new'].includes(rest[0]) || (!rest[0] && flags.title) || (rest[0] === 'idea' && (Boolean(flags.title) || !findRecord(root, cfg, 'work', rest[1] || '', loadWork)));
+        if (opening || (flags.job !== undefined && flags.job !== true)) requireJob(root, cfg, flags);
+        const seen = flags.seen && flags.seen !== true ? optionText(flags.seen) : '';
+        const kept = ['done', 'close'].includes(rest[0]) ? keepOpen(root, cfg, rest[1], {outcome: optionText(flags.outcome), proof: flags.proof, seen, done: rest[0] === 'done'}) : null;
+        if (kept) { for (const l of kept) console.log(l); return; }
+        if (seen && flags.outcome && flags.outcome !== true) flags.outcome = `${optionText(flags.outcome)}; seen: ${seen}`;
+        return cmdItem(root, cfg, flags, rest, itemHooks);
+      });
+      case 'jobs': return rest[0] ? cmdJob(root, config(), rest[0]) : cmdJobs(root, config());
+      case 'job': {
+        if (rest[0] !== 'open') fail('usage: recollector job open "<title>" --holder <who> [--words <cites>]   (recollector jobs [<id>] lists them)');
+        return locked(cfg => cmdItem(root, cfg, jobOpenFlags(flags, rest.slice(1)), ['open'], itemHooks));
+      }
       case 'procedure': return locked(cfg => cmdProcedure(root, cfg, flags, rest));
       case 'check': return cmdCheck(root, config(), flags, hooks);
       case 'render': return flags.check ? cmdRender(root, config(), flags, hooks) : locked(cfg => cmdRender(root, cfg, flags, hooks));
@@ -1767,9 +1825,13 @@ export async function main(argv = process.argv.slice(2), opts = {}) {
       case 'deploy-notes': return cmdDeployNotes(root, config(), flags, rest);
       case 'return': return cmdReturn(root, config(), flags, rest);
       case 'land': return cmdLand(root, config(), flags, rest);
-      case 'packets': return locked(cfg => cmdPackets(root, cfg, flags, rest));
+      case 'packets': return locked(cfg => {
+        if (rest[0] === 'build' && flags['no-item'] !== true) requireJob(root, cfg, {tags: flags.job && flags.job !== true ? `job:${String(flags.job).trim()}` : ''});
+        return cmdPackets(root, cfg, flags, rest);
+      });
       case 'shipped': return flags.list ? cmdShipped(root, config(), flags, rest) : locked(cfg => cmdShipped(root, cfg, flags, rest));
       case 'lane': return locked(cfg => cmdLane(root, cfg, flags, rest));
+      case 'worker': return locked(cfg => cmdWorker(root, cfg, rest));
       case 'mail': return await cmdMail(root, config(), argv.slice(argv.indexOf('mail') + 1));
       default: fail(`unknown command "${command}" (run with --help)`);
     }

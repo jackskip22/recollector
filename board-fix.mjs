@@ -1,3 +1,4 @@
+import {keepOpen} from './jobs.mjs';
 import {existsSync, readFileSync} from 'node:fs';
 import {
   CLOSED_STATUSES, COMMON, clip, fail, formatAge, laneConfig, laneGroup, laneLogFile, loadWork,
@@ -246,6 +247,8 @@ export function cmdBoardSync(root, cfg, flags, pos, opts = {}) {
     withRecordsLock(root, () => {
       for (const row of selected) {
         const p = row.proposal;
+        const kept = p.op === 'done' ? keepOpen(root, cfg, p.id, {outcome: p.outcome, proof: p.proof}) : null;
+        if (kept) { for (const l of kept) console.log(l); continue; }
         if (p.op === 'done') {
           writeItem(root, cfg, 'done', {
             id: p.id, outcome: p.outcome, ...(p.proof ? {proof: p.proof} : {}), onClose: opts.onClose,
