@@ -144,7 +144,7 @@ export function healthRows(root, cfg, {fetch = false, shippedUnsaved = null, rep
   const old = allEntries.filter(w => !w.note && !cited.has(w.cite) && w.source !== 'relay' && w.source !== 'prompt'
     && nowZ.epochMs - (stampMs(w.time || w.date, cfg, nowZ) || nowZ.epochMs) > HEALTH_LIMITS.uncitedHours * 3600e3
     && nowZ.epochMs - (stampMs(w.time || w.date, cfg, nowZ) || 0) < 7 * 24 * 3600e3);
-  add("the owner's words no record cites (last 7 days, older than a day)", old.length, 0, old.length ? `item update <id> --note ${old[0].cite}, or decide --words ${old[0].cite}` : '');
+  add("the person's words no record cites (last 7 days, older than a day)", old.length, 0, old.length ? `item update <id> --note ${old[0].cite}, or decide --words ${old[0].cite}` : '');
 
   add('NOT SAVED (shipped, not on its home branch)', unsaved.length, 0, 'recollector shipped --list, then merge each into its home today');
 

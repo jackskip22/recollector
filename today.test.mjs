@@ -117,8 +117,8 @@ test('unmovedLines returns empty when there are no unfolded branches or active i
 test('more work opened than landed is PILING UP, with who holds the most, so the owner hears it (17 Dec 21:30)', () => {
   const {root, cfg} = fixture();
   const nowZ = {epochMs: Date.parse(NOW_ISO), dateStr: '2026-12-14'};
-  for (let i = 0; i < 20; i++) writeFileSync(join(root, `records/work/w${i}.md`), `---\nid: w${i}\ntitle: Return ${i}\nstatus: open\nholder: LH1 (session_x)\n---\n## Log\n\n- 2026-12-14 10:00 UTC: Opened (open, holder: LH1)\n`);
+  for (let i = 0; i < 20; i++) writeFileSync(join(root, `records/work/w${i}.md`), `---\nid: w${i}\ntitle: Return ${i}\nstatus: open\nholder: ZLH1 (session_x)\n---\n## Log\n\n- 2026-12-14 10:00 UTC: Opened (open, holder: ZLH1)\n`);
   const [line] = loadLines(root, cfg, {now: nowZ});
-  assert.match(line, /^PILING UP: 20 opened and \d+ landed in 24h, 20 and \d+ in 3 days, \d+ active \(most held: LH1 20/);
+  assert.match(line, /^PILING UP: 20 opened and \d+ landed in 24h, 20 and \d+ in 3 days, \d+ active \(most held: ZLH1 20/);
   assert.match(line, /tell the owner this turn/);
 });

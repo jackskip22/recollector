@@ -21,6 +21,6 @@ test('procedures have no total size, so a rule is never dropped to make room', (
   assert.equal(s.procKB, undefined);
   assert.equal(s.inSteps, 1);
   const line = sizeLines(root(), cfg).join('\n');
-  assert.match(line, /3 live decisions \(keep under 2: 1 have no words of the owner, 1 are already carried whole by procedure steps\)/);
+  assert.match(line, /3 live decisions \(keep under 2: 1 have no words of the person, 1 are already carried whole by procedure steps\)/);
   assert.doesNotMatch(line, /KB|steps \(/);
 });

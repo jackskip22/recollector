@@ -70,7 +70,7 @@ export function lostCites(root, cfg, procedures = loadProcedures(root, cfg).item
 export function procedureFaultLines(procedures, {root = '', cfg = null} = {}) {
   const {overlaps, noOwner, long} = procedureFaults(procedures), out = [];
   const lost = root && cfg ? lostCites(root, cfg, procedures) : [];
-  if (lost.length) out.push(`RULES LOST FROM PROCEDURES (${lost.length}; the owner's words a procedure carried and none carries now: put each back as a step of its procedure with recollector decide --into, or name the newer words that replaced it with recollector procedure update <id> --replaced <cite>):`,
+  if (lost.length) out.push(`RULES LOST FROM PROCEDURES (${lost.length}; the person's words a procedure carried and none carries now: put each back as a step of its procedure with recollector decide --into, or name the newer words that replaced it with recollector procedure update <id> --replaced <cite>):`,
     ...lost.slice(0, 5).map(x => `- ${x.cite} (was in ${x.id})`), ...(lost.length > 5 ? [`  + ${lost.length - 5} more: recollector procedures --lost`] : []));
   if (long.length) out.push(`PROCEDURES LONGER THAN A PAGE (${long.length}; ${PAGE_LINES} lines or ${PAGE_CHARS} characters: move what a tool can do into it): ${long.map(p => p.id).join(', ')}`);
   if (overlaps.length) out.push(`PROCEDURES WRITTEN TWICE (${overlaps.length}; one per job: merge each pair into one and keep the other's steps):`,

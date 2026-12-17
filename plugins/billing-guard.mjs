@@ -6,7 +6,7 @@ import {optionText, writeFileAtomic} from '../core.mjs';
 export const BILLING_GUARD_MATCHER = 'mcp__claude-code-remote__create_session|mcp__claude-code-remote__update_trigger|mcp__claude-code-remote__create_trigger|Agent';
 export const DEFAULT_DENY_MODELS = ['fable'];
 export const DEFAULT_DENY_EFFORTS = ['xhigh', 'extrahigh', 'max'];
-export const DEFAULT_DENY_REASON = "No agent starts a Fable session or an xhigh or max effort session on the owner's subscription. The owner starts those directly. Use Opus or Sonnet at high or medium.";
+export const DEFAULT_DENY_REASON = "No agent starts a Fable session or an xhigh or max effort session on the person's subscription. The person starts those directly. Use Opus or Sonnet at high or medium.";
 
 const normalizeEffort = v => String(v || '').trim().toLowerCase().replace(/[\s_-]+/g, '');
 

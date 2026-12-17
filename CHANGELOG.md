@@ -1,5 +1,10 @@
 # Changelog
 
+## 2.5.1 (2026-12-18)
+
+- Wording. Messages, warnings and docs say "the person" where they said "the owner", so the tool reads the same in any
+  project. Test fixtures use neutral worker ids.
+
 ## 2.5.0 (2026-12-18)
 
 - Parking a whole topic. `recollector park "<topic>" --match <regex> [--except <regex>] --words <cite>` keeps the work
@@ -31,7 +36,7 @@
 ## 2.4.0 (2026-12-17)
 
 The procedure is the key record. Each job has one, one page long, with one owner, found by the words only that job
-uses. Every rule the owner gave for the job is a step of it, and a step the owner's words back is never dropped.
+uses. Every rule the owner gave for the job is a step of it, and a step the person's words back is never dropped.
 
 - `decide "<rule>" --words <cites> --into <procedure>` writes the decision (the record of why) and puts the rule into
   the procedure as a step ending with its cites, with the cites added to `words:`. A rule said again rewrites its own
@@ -39,7 +44,7 @@ uses. Every rule the owner gave for the job is a step of it, and a step the owne
   line. A decision that supersedes one a step holds rewrites that step in place, so the old rule never stays beside the
   new one. A decision with no `--into` whose words name a procedure says which one to put it in. Before, `--into` was
   ignored and rules lived only in decisions, so a rule folded into another decision could vanish from every search.
-- `today` lists **RULES LOST FROM PROCEDURES**: the owner's words a procedure carried in git history and none carries
+- `today` lists **RULES LOST FROM PROCEDURES**: the person's words a procedure carried in git history and none carries
   now, unless `replaced:` names them. `procedures --lost` prints them all with their quotes, newest first. Product pages
   are left out, since their rules are the decisions and words that name the product.
 - A procedure is one page: `today` and `check` name any over 40 lines or 4,000 characters. This replaces the 12-step limit.
@@ -73,22 +78,22 @@ uses. Every rule the owner gave for the job is a step of it, and a step the owne
 
 - The package now ships `record-health.mjs`, `jobs-view.mjs` and `before-eval.mjs`. `today`, `jobs` and `core` import them, so a
   package without them could not start.
-- `burn` no longer offers a ready-made archive command. A decision with no cite of the owner's found reads "find the owner's words for it
+- `burn` no longer offers a ready-made archive command. A decision with no cite of the owner's found reads "find the person's words for it
   and add the cite; it stands unless newer words or the live product contradict it". `burn --archive` takes one decision
   and `--because "<the contradiction>"`, and writes `archived` and `archived_because` into the archived file; without a
-  reason it archives nothing. On 16 Dec 21 decisions were archived in one commit on the old "none of the owner's words" line, and
+  reason it archives nothing. On 16 Dec 21 decisions were archived in one commit on the old "none of the person's words" line, and
   7 of them were the owner's.
 - `today` lists **WORK THAT VANISHED**: work item files deleted in the last two days that no landing, fate line,
   disposition or live item names, with the commit to restore each from. `item done` and `item decline` always leave a
   line, so only a hand deletion shows here.
-- The integrator's brief says: not finding the owner's words is never a reason to archive, close or rewrite; never delete a record
+- The integrator's brief says: not finding the person's words is never a reason to archive, close or rewrite; never delete a record
   file by hand.
 
 - `today` opens with the record's health. Past a limit it reads **RECORD OUT OF HAND** with the counts (open with no
   holder, branches no record holds, backlog, past due) and the fix: send an integrator (Opus medium; Sonnet medium if
   it is not urgent) with the brief from `recollector integrator`. Under the limits it reads **RECORD HEALTHY** in one
   line. Limits live in `records/config.json` under `health`. It refuses nothing.
-- `today` lists the owner's words older than 7 days: open items whose newest cited word from the owner is over a week old, the
+- `today` lists the person's words older than 7 days: open items whose newest cited word from the owner is over a week old, the
   ones that wait on the owner first. Newer words or the live product may have overtaken them; the newer one wins, and the
   reader rewrites or closes the record on the spot instead of putting it to the owner.
 - `recollector integrator` prints a ready brief for the integrator: the counts, its work in order, and the overtaken
@@ -279,7 +284,7 @@ uses. Every rule the owner gave for the job is a step of it, and a step the owne
 - `item done --proof` checks the evidence: a commit on its branch, a passing log or a sent mail.
 - `shipped` records what shipped with its commit and home branch, and every board shows NOT SAVED until that commit is home.
 - `health` prints one line per measure with its limit and the command that clears it, including hooks that have not run and a missing billing guard (`guard` in `records/config.json`).
-- The owner's words go to the lane of the lead they were sent to, and a board lists only its own lane's words.
+- The person's words go to the lane of the lead they were sent to, and a board lists only its own lane's words.
 - A command run three times prints a note to make it a tool, the same in every project.
 - `mail send` writes its own header, and `--ask` puts the ask on the receiver's board.
 - `tidy` moves ideas to the backlog as one line with their cites.

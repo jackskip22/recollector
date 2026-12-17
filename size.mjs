@@ -15,6 +15,6 @@ export function sizeLines(root, cfg) {
   try {
     const s = recordsSize(root, cfg), over = [];
     if (s.decisions <= s.lim.decisions) return [];
-    return [`RECORDS TOO BIG: ${s.decisions} live decisions (keep under ${s.lim.decisions}: ${s.leadCalls} have no words of the owner, ${s.inSteps} are already carried whole by procedure steps). Burn those first: recollector burn. A new rule replaces an old one.`];
+    return [`RECORDS TOO BIG: ${s.decisions} live decisions (keep under ${s.lim.decisions}: ${s.leadCalls} have no words of the person, ${s.inSteps} are already carried whole by procedure steps). Burn those first: recollector burn. A new rule replaces an old one.`];
   } catch { return []; }
 }

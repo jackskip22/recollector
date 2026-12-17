@@ -838,7 +838,7 @@ async function cmdNow(root, cfg, flags) {
       for (const p of products) {
         if (p.spec) { console.log(clip(`- ${p.id}: ${p.title.replace(/\s*\(read before.*\)$/, '')} — generated: recollector spec ${p.spec}`, 160)); continue; }
         const b = wordsBehind(p.body, wordsData), n = b.newer.length + b.more + b.retired.length;
-        console.log(clip(`- ${p.id}: ${p.title.replace(/\s*\(read before.*\)$/, '')}${n ? ` — BEHIND THE OWNER'S WORDS: ${n} newer or retired quotes, recollector brief ${p.id.replace(/^product-/, '')}` : ''}`, 160));
+        console.log(clip(`- ${p.id}: ${p.title.replace(/\s*\(read before.*\)$/, '')}${n ? ` — BEHIND THE PERSON'S WORDS: ${n} newer or retired quotes, recollector brief ${p.id.replace(/^product-/, '')}` : ''}`, 160));
       }
     }
     const parked = workItems.filter(w => isLiveWork(w, cfg) && w.status === 'parked'), topicLine = parkedTopicsLine(root, cfg, workItems);
@@ -1366,7 +1366,7 @@ function cmdLane(root, cfg, flags, pos) {
   if (flags.match !== undefined) lane.match = optionText(flags.match);
   if (flags.goal !== undefined) {
     const cite = optionText(flags.goal), w = citedWords(root, cfg, [cite]).get(cite);
-    if (!w) fail(`no words entry ${cite}: a goal is the owner's words, cited`);
+    if (!w) fail(`no words entry ${cite}: a goal is the person's words, cited`);
     const norm = t => String(t || '').replace(/\s+/g, ' ').trim(), excerpt = flags.excerpt !== undefined ? norm(optionText(flags.excerpt)) : '';
     if (excerpt && !norm(w.quote).includes(excerpt)) fail(`--excerpt is not verbatim in ${cite}: copy it from their words`);
     lane.goal = laneGoals(lane).filter(g => !(g.cite === cite && (g.excerpt || '') === excerpt));

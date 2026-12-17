@@ -79,7 +79,7 @@ export function deployNotes(root, cfg, {product, targetPath = '', procedureId = 
   if (procedureText) {
     lines.push('', ...(full ? procedureText.split('\n') : procedureText.split('\n').slice(0, 6)));
   }
-  lines.push('', `SPEC ${spec.id} (check every gate below against the owner's words before deploying):`);
+  lines.push('', `SPEC ${spec.id} (check every gate below against the person's words before deploying):`);
   if (spec.rules.length) lines.push('RULES AND RULINGS:', ...(full ? spec.rules : spec.rules.slice(0, 12)));
   if (spec.tagged.length) lines.push("THE PERSON'S WORDS ON IT:", ...(full ? spec.tagged : spec.tagged.slice(0, 10)));
   if (!spec.rules.length && !spec.tagged.length) lines.push(`  (no spec recorded for "${spec.id}" yet)`);

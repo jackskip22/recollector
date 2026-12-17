@@ -26,7 +26,7 @@ test('a parked topic parks matching work, brief warns, and unpark brings it back
   assert.doesNotMatch(listed, /phone app|Save conflict/);
   assert.match(run(root, ['brief', 'printing margins fix']).stdout, /^PARKED: "printing margins fix" falls under Printing/);
   assert.doesNotMatch(run(root, ['brief', 'save conflict copies']).stdout, /PARKED:/);
-  assert.match(run(root, ['now']).stdout, /PARKED BY THE OWNER'S WORDS .*Printing \(1\)/);
+  assert.match(run(root, ['now']).stdout, /PARKED BY THE PERSON'S WORDS .*Printing \(1\)/);
   assert.equal(run(root, ['unpark', 'printing', '--words', cite]).status, 0);
-  assert.doesNotMatch(run(root, ['now']).stdout, /PARKED BY THE OWNER'S WORDS/);
+  assert.doesNotMatch(run(root, ['now']).stdout, /PARKED BY THE PERSON'S WORDS/);
 });

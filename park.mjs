@@ -46,10 +46,10 @@ export function parkedTopicsLine(root, cfg, workItems) {
   const topics = loadParked(root, cfg);
   if (!topics.length) return '';
   const n = id => workItems.filter(w => w.parkedBy === id && isLiveWork(w, cfg)).length;
-  return `PARKED BY THE OWNER'S WORDS (nobody works on these; only their words unpark): ${topics.map(t => `${t.title} (${n(t.id)})`).join(', ')}. recollector parked`;
+  return `PARKED BY THE PERSON'S WORDS (nobody works on these; only their words unpark): ${topics.map(t => `${t.title} (${n(t.id)})`).join(', ')}. recollector parked`;
 }
 
 export function briefParkLines(root, cfg, task) {
   const t = parkedTopicOf(loadParked(root, cfg), task);
-  return t ? [`PARKED: "${task}" falls under ${t.title}, parked by the owner's words ${t.words.join(', ')} since ${t.since}. Do not start it. Only their newer words unpark it (recollector unpark ${t.id} --words <cite>).`] : [];
+  return t ? [`PARKED: "${task}" falls under ${t.title}, parked by the person's words ${t.words.join(', ')} since ${t.since}. Do not start it. Only their newer words unpark it (recollector unpark ${t.id} --words <cite>).`] : [];
 }
