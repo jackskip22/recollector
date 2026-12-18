@@ -304,7 +304,7 @@ export async function cmdHook(root, cfg, sub, flags = {}, opts = {}) {
     for (const l of opts.topLines?.(root, cfg) || []) console.log(l);
     if (!text || text.startsWith('/') || HARNESS_NOTICE.test(text) || [].concat(cfg.raw.hookSkip || []).some(pat => new RegExp(pat, 'i').test(text))) return;
     const upload = isRelayPrompt(text), typed = upload ? opts.typedWithUpload?.(text) || '' : '', relay = upload && !typed;
-    const toLane = process.env.RECOLLECTOR_LANE || readMyLane(root), to = toLane ? {lane: toLane} : {}, tag = t => (isCorrection(t) ? {tags: 'correction'} : {});
+    const toLane = process.env.RECOLLECTOR_LANE || readMyLane(root), answered = answeredReply(input.transcript_path), to = {...(toLane ? {lane: toLane} : {}), ...(answered ? {context: answered} : {})}, tag = t => (isCorrection(t) ? {tags: 'correction'} : {});
     if (!opts.recordWord) fail('hook prompt requires a word recorder');
     const cite = withRecordsLock(root, () => {
       const all = opts.recordWord(root, cfg, {source: upload ? 'relay' : 'prompt', ...to, ...tag(text)}, [text], true);
@@ -397,6 +397,19 @@ export async function cmdHook(root, cfg, sub, flags = {}, opts = {}) {
   if (!rules.length) return;
   stampDraft(root, last, 'stop hook shown');
   console.log(JSON.stringify({decision: 'block', reason: `This reply breaks a RULE line in the procedures and did not go through \`recollector before\` this turn. The records say:\n${ruleOut.join('\n')}\nIf it breaks one of these lines, send the corrected reply. If it does not, end the turn without another message.`}));
+}
+
+export function answeredReply(path, max = 700) {
+  if (!path || !existsSync(path)) return '';
+  let text = '', final = '';
+  for (const row of readFileSync(path, 'utf8').split('\n')) {
+    let entry;
+    try { entry = JSON.parse(row); } catch { continue; }
+    if (entry.type === 'assistant') for (const part of Array.isArray(entry.message?.content) ? entry.message.content : []) if (part.type === 'text' && part.text.trim()) text = part.text;
+    if (entry.type === 'system' && entry.subtype === 'stop_hook_summary') final = text;
+  }
+  const flat = (final || text).replace(/\S*#[wW]-\S*/g, '').replace(/\s+/g, ' ').trim();
+  return flat ? `answering: ${flat.length > max ? `...${flat.slice(-max)}` : flat}` : '';
 }
 
 export const plugin = {

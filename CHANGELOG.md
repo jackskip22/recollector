@@ -1,5 +1,10 @@
 # Changelog
 
+## 2.6.1 (2026-12-18)
+
+- The prompt hook records the person's words with the message they answered: the end of the last reply that finished a
+  turn, as `context: answering: ...`. A bare "yes" read days later says what it said yes to.
+
 ## 2.6.0 (2026-12-18)
 
 - now opens with the person's own typed words of the last 48 hours, verbatim and newest first, before anything the
