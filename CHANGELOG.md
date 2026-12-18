@@ -1,5 +1,10 @@
 # Changelog
 
+## 2.6.2 (2026-12-18)
+
+- reconcile's `ignorePrefixes` now also covers branches an item names in its text, so a branch that only carries work
+  out (a packet sent to another worker) never closes the item as landed.
+
 ## 2.6.1 (2026-12-18)
 
 - The prompt hook records the person's words with the message they answered: the end of the last reply that finished a

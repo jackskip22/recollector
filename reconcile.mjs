@@ -126,7 +126,7 @@ export function reconcile(root, cfg, opts = {}) {
   };
 
   for (const w of open) {
-    const text = holdsText(w), names = [...new Set([...parseList(w.meta?.branches), ...(text.match(BRANCH_RE) || []), ...namesIn(text, recentBranches)])].filter(n => !never.has(n));
+    const text = holdsText(w), names = [...new Set([...parseList(w.meta?.branches), ...(text.match(BRANCH_RE) || []), ...namesIn(text, recentBranches)])].filter(n => !never.has(n) && !skip.some(p => n.startsWith(p)));
     const live = names.map(n => ({n, s: state(n, true)})).filter(x => x.s && !x.s.cut && (x.s.own.length || x.s.named || x.s.last > openedMs(w, cfg)));
     if (live.length && live.every(x => x.s.home)) out.done.push({id: w.id, title: w.title, next: w.next || '', branches: live.map(x => `${x.n}${x.s.named ? ' (named in a home commit)' : x.s.copied ? ' (its changes are in a home)' : x.s.own.length ? ' (its commits are home by subject)' : ' (tip is home)'}`), close: closeCommand(w.id, live.map(x => landing(root, hs, x.n, x.s)))});
   }
