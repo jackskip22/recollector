@@ -148,7 +148,8 @@ export function reconcile(root, cfg, opts = {}) {
 
   const inputs = join(root, cfg.recordsDir, 'returns');
   if (existsSync(inputs)) {
-    const recordTexts = [...items.map(itemText), ...decisions.map(d => `${d.title}\n${d.body || ''}`)].map(t => new Set(tokens(t))), allText = [...items.map(itemText), ...decisions.map(d => d.body || '')].join('\n');
+    const closedRows = ['archive/closed.tsv', 'lanes/landed.tsv'].map(f => join(root, cfg.recordsDir, f)).filter(existsSync).map(f => readFileSync(f, 'utf8')).join('\n');
+    const recordTexts = [...items.map(itemText), ...decisions.map(d => `${d.title}\n${d.body || ''}`)].map(t => new Set(tokens(t))), allText = [...items.map(itemText), ...decisions.map(d => d.body || ''), closedRows].join('\n');
     for (const f of readdirSync(inputs).filter(f => f.endsWith('.md'))) {
       const p = join(inputs, f), day = /^(\d{4})(\d{2})(\d{2})-/.exec(f), filed = day ? Date.parse(`${day[1]}-${day[2]}-${day[3]}T00:00:00Z`) : statSync(p).mtimeMs;
       const ret = f.replace(/\.md$/, '');
@@ -211,7 +212,7 @@ export function returnIdeas(text) {
   const out = []; let on = false;
   for (const line of text.split('\n')) {
     const h = /^#{1,4}\s+(.*)/.exec(line) || /^\s*\**(worth sharing:?)\**\s*$/i.exec(line);
-    if (h) { on = /\bideas?\b|next steps?|follow[- ]?ups?|remaining work|recommend|future work|worth sharing|deferred/i.test(h[1]) && !/not run|could not|not checked|unchecked/i.test(h[1]); continue; }
+    if (h) { on = /\bideas?\b(?!-)|next steps?|follow[- ]?ups?|remaining work|recommend|future work|worth sharing|deferred/i.test(h[1]) && !/not run|could not|not checked|unchecked/i.test(h[1]); continue; }
     const b = /^\s*(?:[-*]|\d+[.)])\s+(.*)/.exec(line);
     if (on && b && b[1].length > 30 && !/\b(?:not run|not proven|passed|PASS|FAIL)\b|^`?(?:node|npm|bash|cd|xcodebuild|\.\/gradlew)\s/.test(b[1])) out.push(b[1].replace(/\*\*/g, '').replace(/`/g, ''));
   }

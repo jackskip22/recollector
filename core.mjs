@@ -2,7 +2,7 @@ import {execFileSync, spawnSync} from 'node:child_process';
 import {createHash, randomUUID} from 'node:crypto';
 import {appendFileSync, existsSync, mkdirSync, readdirSync, readFileSync, renameSync, rmSync, rmdirSync, statSync, unlinkSync, writeFileSync} from 'node:fs';
 import {basename, dirname, join, relative, resolve} from 'node:path';
-import {assertCites, checkDraftCites, unquotedFigures} from './cite.mjs';
+import {assertCites, checkDraftCites, ownWordsOn, unquotedFigures} from './cite.mjs';
 import {jobBoardLines} from './jobs-view.mjs';
 import {parkWork} from './park-topics.mjs';
 import {applyAskFields, choiceBoardLines, cmdDecideChoice, formatNoDecided, markLeftOpenShown, matchNoDecisions, parsePipeList, resolveParkStatus, unrecordedAskReminders} from './choice.mjs';
@@ -695,7 +695,7 @@ export function cmdBrief(root, cfg, flags, pos, hooks) {
     .sort((a, b) => Number(b.exactProcedure) - Number(a.exactProcedure) || b.matched - a.matched || b.score - a.score || (b.candidate.date || '').localeCompare(a.candidate.date || '') || (b.candidate.updated || b.candidate.time || '').localeCompare(a.candidate.updated || a.candidate.time || '') || a.candidate.id.localeCompare(b.candidate.id));
   const shown = ranked.slice(0, limit).map(m => m.candidate), firstProc = shown.find(c => c.kind === 'procedure');
   const briefCtx = hooks?.prepareBrief?.(root, cfg, {query, matches, ranked, shown, now, wordsData}) || null;
-  hooks?.beforeDecided?.(briefCtx);
+  hooks?.beforeDecided?.(briefCtx); for (const l of ownWordsOn(matches, full)) console.log(l);
   printDecided(root, cfg, query, {limit: full ? 24 : 8, all: includeAll, wordsByCite: wordsData.byCite});
   console.log(`brief "${query}" (${ranked.length} ${includeAll ? 'all' : 'live'} matches${!exactCount && ranked.length ? ' (partial)' : ''}; showing ${shown.length})`);
   for (const c of shown) {
@@ -923,10 +923,10 @@ export function writeItem(root, cfg, op, opts = {}) {
   const outcome = opts.outcome ? String(opts.outcome).trim() : '', note = opts.note ? String(opts.note).trim() : '';
   if (newStatus === 'done' && !outcome && !note) fail(`item done ${id} needs --outcome "<what it did>": the LANDED log keeps it`);
   if (!(changes.length && !outcome && !note && changes.every(ch => /^(priority|tags|section|view|lane|order) /.test(ch)))) { noteClock(now, c, entry.meta.updated, id); entry.meta.updated = now.stamp; }
-  delete entry.meta.status_inferred;
-  const updateCites = [...addedWords, ...extractCitedWordIds(note), ...extractCitedWordIds(outcome)];
+  delete entry.meta.status_inferred; const updateCites = [...addedWords, ...extractCitedWordIds(note), ...extractCitedWordIds(outcome)];
   if (CLOSED_STATUSES.has(newStatus)) {
-    if (newStatus === 'done') appendLanded(root, c, entry.meta.lane || '', now.stamp, entry.meta.title, outcome || note, proof, [...new Set([...parseList(entry.meta.words), ...updateCites])]); else appendRow(join(root, c.recordsDir, 'archive', 'closed.tsv'), [now.stamp, id, entry.meta.title, newStatus, outcome || note], [...new Set([...parseList(entry.meta.words), ...updateCites])]);
+    const retDir = join(root, c.recordsDir, 'returns'), itemFile = readFileSync(entry.absPath, 'utf8'), rets = existsSync(retDir) ? readdirSync(retDir).filter(f => f.endsWith('.md')).map(f => f.slice(0, -3)).filter(r => itemFile.includes(r)) : [], closedText = `${outcome || note}${rets.length ? ` (returns: ${rets.join(', ')})` : ''}`;
+    if (newStatus === 'done') appendLanded(root, c, entry.meta.lane || '', now.stamp, entry.meta.title, closedText, proof, [...new Set([...parseList(entry.meta.words), ...updateCites])]); else appendRow(join(root, c.recordsDir, 'archive', 'closed.tsv'), [now.stamp, id, entry.meta.title, newStatus, closedText], [...new Set([...parseList(entry.meta.words), ...updateCites])]);
     opts.onClose?.(root, c, [readFileSync(entry.absPath, 'utf8')]);
     unlinkSync(entry.absPath);
     return {op, id, prevStatus, newStatus, prevTags, removedTags, changes, outcome, note, proof, updateCites, cites: parseList(entry.meta.words), stamp: now.stamp, closed: true};

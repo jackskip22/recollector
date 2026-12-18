@@ -1,5 +1,19 @@
 # Changelog
 
+## 2.6.0 (2026-12-18)
+
+- now opens with the person's own typed words of the last 48 hours, verbatim and newest first, before anything the
+  records say, so a session reads what the person asked before any decision, item or handoff built from it. Relays and
+  attachments are left out, and a project leaves out its own noise with `wordsNoise` (a regular expression) in
+  records/config.json.
+- brief prints the person's own words on the task, newest first and verbatim, before the decisions and items that
+  match it.
+- item done and item decline copy the returns an item names into its closed row, and reconcile reads closed.tsv and
+  landed.tsv, so closing an item no longer leaves its returns' ideas held by nobody.
+- incoming: a dispositions row names its branch by its first column, so a branch without a slash can be recorded.
+- reconcile: a return heading that names a backlog line by its id (`idea-850-gr-4`) is a verdict, not an ideas
+  section.
+
 ## 2.5.1 (2026-12-18)
 
 - Wording. Messages, warnings and docs say "the person" where they said "the owner", so the tool reads the same in any

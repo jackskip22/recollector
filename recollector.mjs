@@ -165,6 +165,7 @@ export function loadConfig(root) {
     get tzLabel() { return base.tzLabel; },
     logs: (Array.isArray(raw.logs) ? raw.logs : []).map(l => l?.path ? {...l, path: repoPath(l.path)} : l),
     journal: Array.isArray(raw.journal) ? raw.journal : [],
+    wordsNoise: typeof raw.wordsNoise === 'string' ? raw.wordsNoise : '',
     mail,
     handoff: repoPath(raw.handoff || 'HANDOFF.md'),
     state: typeof raw.state === 'string' ? raw.state : '',
@@ -761,6 +762,22 @@ export function looseEnds(root, cfg, now, items, words, preloaded = null) {
   return ends.sort((a, b) => (rank[a.kind] ?? 9) - (rank[b.kind] ?? 9));
 }
 
+function ownWordsLines(root, cfg, now, hours = 48) {
+  const dir = join(root, cfg.recordsDir, 'words'), since = now.epochMs - hours * 3600000, out = [];
+  const noise = cfg.wordsNoise ? new RegExp(cfg.wordsNoise, 'i') : null;
+  if (!existsSync(dir)) return out;
+  for (const f of readdirSync(dir).filter(n => /^\d{4}-\d{2}-\d{2}\.md$/.test(n)).sort().slice(-3)) {
+    for (const block of readFileSync(join(dir, f), 'utf8').split(/\n## /).slice(1)) {
+      if (!/^source: prompt$/m.test(block)) continue;
+      const t = block.match(/^time: (\d{4}-\d{2}-\d{2}) (\d{2}:\d{2})/m); if (!t) continue;
+      const ms = parseTimestamp(`${t[1]} ${t[2]}`, 0, cfg.timezone)?.epochMs ?? 0;
+      const text = block.split('\n').filter(l => l.startsWith('> ')).map(l => l.slice(2)).join(' ').trim();
+      if (ms >= since && text && !isRelayPrompt(text) && !(noise && noise.test(text))) out.push(`${t[1].slice(5)} ${t[2]} | ${text}`);
+    }
+  }
+  return out.length ? [`THE PERSON'S OWN WORDS, LAST ${hours} HOURS (${out.length}, verbatim, newest first). They outrank every record below: read each one before acting.`, ...out.toReversed(), '---'] : [];
+}
+
 function loadRecentWords(root, cfg, days) {
   const dir = join(root, cfg.recordsDir, 'words');
   if (!existsSync(dir)) return {recentDates: [], recentWords: []};
@@ -823,6 +840,7 @@ async function cmdNow(root, cfg, flags) {
 
   if (!full) {
     console.log(`recollector now — ${now.stamp}`);
+    for (const l of ownWordsLines(root, cfg, now)) console.log(l);
     const rec = freshReconcile(root, cfg, {background: Boolean(flags.hook)});
     for (const l of [...sameFailureLines(root), ...sizeLines(root, cfg), ...unmovedLines(root, cfg, {now, items: workItems, rec})]) console.log(l);
     try { const {plan, moved} = tidyShelf(root, cfg, {byCite: wordsData.byCite}); for (const l of shelfLines(plan, moved)) console.log(l); } catch {}

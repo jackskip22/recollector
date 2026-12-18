@@ -4,7 +4,7 @@ import {mkdirSync, mkdtempSync, readFileSync, writeFileSync} from 'node:fs';
 import {join} from 'node:path';
 import {tmpdir} from 'node:os';
 import {execFileSync} from 'node:child_process';
-import {incoming, incomingLines, unrecorded} from './incoming.mjs';
+import {incoming, incomingLines, names, unrecorded} from './incoming.mjs';
 
 const NOW = Date.parse('2026-12-14T12:00:00Z');
 const cfg = {recordsDir: 'records', timezone: 'UTC', mail: {branch: 'team/mail', folder: 'mail', inbox: 'lead'}, mainBranches: ['home'], raw: {reconcile: {days: 10}}};
@@ -86,4 +86,11 @@ test('incoming --sort names a branch folded when its home already holds its chan
   assert.match(readFileSync(join(r, 'handover/dispositions.tsv'), 'utf8'), /^carbon\/fix-c\t[0-9a-f]{12}\tfolded\tits changes are already on home/m);
   assert.ok(!unrecorded(r, cfg, {nowMs: now}).map(b => b.branch).includes('carbon/fix-c'));
   assert.ok(unrecorded(r, cfg, {nowMs: now}).map(b => b.branch).includes('ig5/fix-b'), 'work the home lacks stays in front of the lead');
+});
+
+test('a dispositions row names its branch even without a slash', () => {
+  const set = names('linux-exe\t31af6d85f0ac\tevidence\tthe Linux build branch\ncarbon/x-return\tabc\tfolded\tnote\n');
+  assert.ok(set.has('linux-exe'));
+  assert.ok(set.has('carbon/x-return'));
+  assert.ok(!names('the linux-exe build').has('linux-exe'), 'prose without a slash still names nothing');
 });

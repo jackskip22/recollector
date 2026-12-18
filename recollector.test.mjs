@@ -128,6 +128,21 @@ describe('recollector standalone CLI', () => {
     assert.match(out, /RECOLLECTOR \(the same in every project\):\n1\. Only the owner's recorded words approve anything[\s\S]*Work done three times becomes its tool[\s\S]*FUNDAMENTALS \(this project\):\n1\. A project fact\./);
   });
 
+  it('now opens with the person\'s own typed words, newest first, without relays or the project\'s noise', () => {
+    git(root, ['init', '-q']);
+    runCmd(root, ['init']);
+    const cfgPath = join(root, 'records', 'config.json');
+    writeFileSync(cfgPath, JSON.stringify({...(existsSync(cfgPath) ? JSON.parse(readFileSync(cfgPath, 'utf8')) : {}), wordsNoise: 'return archive'}));
+    runCmd(root, ['word', '--source=prompt', 'Keep no copy of their files.']);
+    runCmd(root, ['word', '--source=prompt', 'Here is the return archive.']);
+    runCmd(root, ['word', '--source=prompt', '@"/tmp/a.zip"']);
+    runCmd(root, ['word', '--source=prompt', 'Ship the fix today.']);
+    const out = runCmd(root, ['now']).stdout;
+    assert.match(out, /THE PERSON'S OWN WORDS, LAST 48 HOURS \(2, verbatim, newest first\)[^\n]*\n[^\n]*Ship the fix today\.\n[^\n]*Keep no copy of their files\.\n---/);
+    assert.ok(out.indexOf('OWN WORDS') < out.indexOf('RECOLLECTOR (the same in every project)'));
+    assert.doesNotMatch(out, /return archive|a\.zip/);
+  });
+
   it('logs only the commands the project names in its config journal, never a pattern built into the package', () => {
     git(root, ['init', '-q']);
     runCmd(root, ['init']);

@@ -588,3 +588,12 @@ export function checkDraftCites(root, cfg, text, {kind = 'general', date = '', w
 
   return {stops, paraphrases};
 }
+
+export function ownWordsOn(matches, full = false) {
+  const own = matches.map(m => m.candidate).filter(c => c.kind === 'words' && c.source === 'prompt' && c.quote && !/^(?:@["“]|<cross-session-message\b)/.test(c.quote.trim()))
+    .sort((a, b) => b.cite.localeCompare(a.cite)).slice(0, full ? 20 : 6);
+  const month = ['', 'Jan', 'Feb', 'Mar', 'Apr', 'May', 'Jun', 'Jul', 'Aug', 'Sep', 'Oct', 'Nov', 'Dec'];
+  const when = cite => { const t = cite.match(/w-\d{4}(\d{2})(\d{2})-(\d{2})(\d{2})/); return t ? `${+t[2]} ${month[+t[1]]} ${t[3]}:${t[4]}` : cite; };
+  return own.length ? ['THE PERSON\'S OWN WORDS ON THIS (newest first, verbatim; they outrank every decision and item below):',
+    ...own.map(w => `- ${when(w.cite)}: "${w.quote.replace(/\s+/g, ' ').slice(0, 700)}${w.quote.length > 700 ? '...' : ''}" (${w.cite})`)] : [];
+}

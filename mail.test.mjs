@@ -84,3 +84,23 @@ describe('team', () => {
     assert.deepEqual(teamBoxes(root, {branch: 'mail', inbox: 'lead', team: ['ig9']}, {nowMs: Date.now()}).map(r => r.box), ['ig9']);
   });
 });
+
+describe('mail wipe alert', () => {
+  let root;
+  beforeEach(() => {
+    root = mkdtempSync(join(tmpdir(), 'recollector-wipe-'));
+    git(root, ['init', '--initial-branch=main']);
+    run(root, ['init', '--mail']);
+  });
+  afterEach(() => rmSync(root, {recursive: true, force: true}));
+
+  it('an agent that clears the mail by accident is named the next time anyone reads it', () => {
+    for (const n of [1, 2, 3, 4]) run(root, ['mail', 'send', 'lead', `Note ${n}`, '--from', 'writer', '--body', `Body ${n}.`]);
+    const wt = join(root, '.wipe');
+    git(root, ['worktree', 'add', '-q', wt, 'mail']);
+    git(wt, ['rm', '-q', '-r', 'mail/lead']);
+    git(wt, ['-c', 'user.name=agent', '-c', 'user.email=agent@example.invalid', 'commit', '-q', '-m', 'tidy']);
+    const out = run(root, ['mail', 'list', 'lead']).stdout;
+    assert.match(out, /ALERT: unrecorded mail wipe in [0-9a-f]{10} .* by agent\) — removed 4\/4 mail files/);
+  });
+});

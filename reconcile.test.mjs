@@ -34,6 +34,7 @@ describe('reconcile', () => {
     assert.deepEqual(ideas, ['try the 32x32 merge on calm regions at effort 7 too']);
     assert.deepEqual(returnIdeas('## Not run\n- jxl7-build.mjs full bundle rebuild: not run on this host\n## Next steps\n- node tools/x.mjs --check passed on the base\n- price the 64x64 merge once the meter lands on 9.0\n'),
       ['price the 64x64 merge once the meter lands on 9.0'], 'unrun checks and command results are not ideas');
+    assert.deepEqual(returnIdeas('### L1177 (`idea-850-gr-4`)\n- Verdict: dropped, the gradient path already covers this line\n'), [], 'a backlog line named by its idea id is a verdict');
   });
 
   it('finds an open item whose lane is merged, a finished lane no home holds, a return idea nobody holds and a cut-off link', () => {
@@ -81,6 +82,9 @@ describe('reconcile', () => {
 
       cli(root, 'item', 'open', 'TRACE ideas', '--next', `${new Date().toISOString().slice(0, 10).replace(/-/g, '')}-trace: gradient fills taken by the trace lane`);
       assert.doesNotMatch(cli(root, 'reconcile'), /IDEAS NOBODY HOLDS/);
+
+      cli(root, 'item', 'decline', 'trace-ideas', '--because', 'gradient fills dropped by name');
+      assert.doesNotMatch(cli(root, 'reconcile'), /IDEAS NOBODY HOLDS/, 'a declined item still holds the return it named');
     } finally { rmSync(base, {recursive: true, force: true}); }
   });
 

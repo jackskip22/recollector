@@ -22,6 +22,7 @@ const homeList = cfg => [...new Set([...(cfg.raw?.homeBranches || []), ...(cfg.m
 export function names(text) {
   const set = new Set();
   for (const m of String(text).matchAll(BRANCH)) { const b = m[1].replace(/[.,;:]+$/, ''); set.add(b); set.add(b.replace(/^(?:refs\/remotes\/origin|refs\/heads|origin)\//, '')); }
+  for (const m of String(text).matchAll(/^([A-Za-z0-9][A-Za-z0-9._\/-]*)\t/gm)) set.add(m[1].replace(/^origin\//, ''));
   return set;
 }
 
