@@ -165,3 +165,16 @@ test('TEAM and IDLE read one source: a worker given a job in the last 2h is idle
   assert.deepEqual(teamIdle, ['zcv3', 'znx6'], out);
   assert.deepEqual(boardIdle, teamIdle, 'the board and TEAM agree');
 });
+
+test('work held by a worker no longer on the roster is named at once, and listed others and their patterns are not', async () => {
+  const {orphanLines} = await import('./recall.mjs');
+  const root = mkdtempSync(join(tmpdir(), 'orphans-'));
+  mkdirSync(join(root, 'records'), {recursive: true});
+  writeFileSync(join(root, 'records', 'workers.json'), JSON.stringify({others: ['jxl-lead', 'jb*'], workers: [{id: 'LH4', session: 's1'}]}));
+  const cfg = {recordsDir: 'records'};
+  const work = [
+    {id: 'a', holder: 'LH4 (s1)', status: 'open'}, {id: 'b', holder: 'IOS2 (s9)', status: 'open'}, {id: 'c', holder: 'JB4', status: 'open'},
+    {id: 'd', holder: 'Carbon', status: 'open'}, {id: 'e', holder: 'NX8', status: 'done'}, {id: 'f', holder: 'lead', status: 'open'},
+  ];
+  assert.deepEqual(orphanLines(root, cfg, work), ['HELD BY GONE WORKERS 1 (not on records/workers.json; move each now): b [IOS2]']);
+});

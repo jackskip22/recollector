@@ -2592,6 +2592,13 @@ describe('a merge left conflict markers in a record', () => {
     runCmd(root, ['init']);
     assert.doesNotMatch(runCmd(root, ['check']).stdout, /lacks merge=union/);
   });
+  it('init names the work-item merge driver in .gitattributes and configures it in the clone', () => {
+    spawnSync('git', ['init', '-q', root]);
+    runCmd(root, ['init']);
+    assert.match(readFileSync(join(root, '.gitattributes'), 'utf8'), /^records\/work\/\*\.md merge=recollector-item$/m);
+    const driver = spawnSync('git', ['-C', root, 'config', '--get', 'merge.recollector-item.driver'], {encoding: 'utf8'}).stdout;
+    assert.match(driver, /merge-item\.mjs" %O %A %B/);
+  });
 });
 
 describe('uncited words a day old fold into one line', () => {

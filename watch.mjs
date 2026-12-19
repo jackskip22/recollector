@@ -3,9 +3,10 @@ import {existsSync, readdirSync, readFileSync, statSync} from 'node:fs';
 import {join, resolve} from 'node:path';
 import {
   CLOSED_STATUSES, clip, escRegex, fail, formatAge, latestItemTimestamp, nowInZone, optionText,
-  parseList, parseTimestamp, posix, shortStamp, slugify, stampMs, withRecordsLock, writeFileAtomic,
+  parseList, parseTimestamp, posix, shortStamp, slugify, stampMs, statusKind, withRecordsLock, writeFileAtomic,
 } from './core.mjs';
 import {findRun, interruptedRuns, isPidAlive, loadRuns, resumeCommand} from './run.mjs';
+import {ensureMergeDriver} from './merge-item.mjs';
 
 const DEFAULT_SILENT_HOURS = 6;
 const DEFAULT_BRANCH_SILENT_MINUTES = 60;
@@ -516,6 +517,7 @@ function describeRunRecovery(root, run, {watch = null, fetch = false} = {}) {
 
 export function sessionStartLines(root, cfg, {fetch = false} = {}) {
   const lines = [];
+  try { ensureMergeDriver(root); } catch {}
   const watches = loadWatches(root, cfg);
   const handledRunIds = new Set();
   let rearmed = 0;
@@ -589,7 +591,7 @@ export function silentBoardLines(root, cfg, {compact = false, level = 0, lane = 
     const candidates = (work || []).filter(w => {
       if (lane && (w.meta?.lane || '') !== lane.id) return false;
       const st = (w.status || '').toLowerCase();
-      if (CLOSED_STATUSES.has(w.status) || ['parked', 'idea', 'queued', 'waiting on the owner'].includes(st)) return false;
+      if (CLOSED_STATUSES.has(w.status) || ['parked', 'idea', 'queued', 'waiting on the owner'].includes(st) || ['parked', 'idea'].includes(statusKind(w))) return false;
       if ((w.tags || []).some(t => t.toLowerCase() === 'owner')) return false;
       const holder = String(w.holder || '').trim() || packetCodeOf(w);
       if (!holder || people.has(holder.toLowerCase())) return false;

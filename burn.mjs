@@ -1,6 +1,7 @@
 import {existsSync, mkdirSync, readFileSync, readdirSync, renameSync, statSync, writeFileSync} from 'node:fs';
 import {join} from 'node:path';
-import {clip, hasPersonCite, isHisWords, loadDecisions, loadWords, nowInZone} from './core.mjs';
+import {clip, hasPersonCite, isHisWords, loadDecisions, loadFundamentals, loadProcedures, loadWords, nowInZone} from './core.mjs';
+import {carriedWhole} from './size.mjs';
 
 const ONE_OFF = /\b(?:tonight|today|this (?:morning|evening|afternoon|week)|tomorrow(?: night| morning)?|right now)\b/i;
 const RESTRICT = /\b(never|always|must|do not|don't|refuse[sd]?|forbid\w*)\b/i;
@@ -13,7 +14,8 @@ const words = s => new Set(String(s || '').toLowerCase().replace(/[^a-z0-9 ]/g, 
 function sentences(text) { return String(text || '').split(/(?<=[.!?])\s+(?=[A-Z`(])/).map(s => s.trim()).filter(Boolean); }
 
 function grounds(root, cfg) {
-  return (loadDecisions(root, cfg).items || []).filter(d => d.status === 'live' && d.words?.length).map(d => ({id: d.id, w: words(`${d.title} ${d.body || ''}`.slice(0, 1200))}));
+  const decided = (loadDecisions(root, cfg).items || []).filter(d => d.status === 'live' && d.words?.length).map(d => ({id: d.id, w: words(`${d.title} ${d.body || ''}`.slice(0, 1200))}));
+  return [...decided, ...loadFundamentals(root, cfg).map((f, i) => ({id: `fundamental-${i + 1}`, w: words(f)}))];
 }
 function covered(rule, ground) {
   const w = words(rule); if (w.size < 3) return true;
@@ -70,12 +72,19 @@ export function burn(root, cfg) {
   try { byCite = loadWords(root, cfg).byCite; } catch {}
   const cites = t => [...String(t).matchAll(/\d{4}-\d{2}-\d{2}#w-[\w-]+/g)].map(m => m[0]);
   const ownWords = t => !!byCite && cites(t).some(c => isHisWords(byCite.get(c)));
+  const saidBy = (sentence, t) => {
+    const q = cites(t).map(c => byCite?.get(c)).filter(w => isHisWords(w) && w.quote).map(w => w.quote.toLowerCase()).join(' ');
+    const plain = sentence.replace(/\d{4}-\d{2}-\d{2}#w-[\w-]+/g, ' ').toLowerCase();
+    const toks = [...new Set((plain.match(/[a-z][a-z0-9.]{3,}/g) || []).map(x => x.replace(/\.+$/, '')))].filter(x => x.length > 3 && !SUBJECT_SKIP.has(x));
+    return toks.length < 2 || toks.filter(x => q.includes(x.slice(0, 5))).length >= Math.max(2, Math.ceil(toks.length * 0.3));
+  };
   for (const r of procedureRules(root, cfg)) {
     const why = [];
     const prose = r.text.replace(/`[^`]*`/g, '');
     if (STORY.test(prose)) why.push('tells a story (a date, a time or a quote) instead of how the job is done');
-    const bare = ownWords(r.text) ? [] : sentences(prose).filter(s => RESTRICT.test(s) && !covered(s, ground));
-    if (bare.length) why.push(`restricts with nothing of his behind it: "${clip(bare[0], 110)}"`);
+    const restricting = sentences(prose).filter(s => RESTRICT.test(s) && !covered(s, ground));
+    const own = ownWords(r.text), bare = own ? restricting.filter(x => !saidBy(x, r.text)) : restricting;
+    if (bare.length) why.push(own ? `its cited words do not say this: "${clip(bare[0], 110)}"` : `restricts with nothing of his behind it: "${clip(bare[0], 110)}"`);
     if (why.length) found.push({...r, why});
   }
   for (const r of fileRules(root, cfg.raw?.burn?.paths)) if (!covered(r.text, ground)) found.push({...r, why: ['restricts with nothing of his behind it']});
@@ -91,6 +100,13 @@ export function burn(root, cfg) {
       found.push({where, id: d.id, text: d.title, decision: true, why: [why]});
     }
     else if (ONE_OFF.test(d.title) && nowMs - Date.parse(String(d.updated || '').slice(0, 10)) > 2 * 86400e3) found.push({where, id: d.id, text: d.title, decision: true, why: ['about a moment that has passed']});
+  }
+  const live = (loadDecisions(root, cfg).items || []).filter(d => d.status === 'live' && !productContract(d, rulings));
+  const procs = (loadProcedures(root, cfg).items || []).filter(p => !/^Retired:/i.test(p.title || ''));
+  for (const c of carriedWhole(live, procs)) {
+    const why = `its words are carried by ${c.procs.join(', ')}: once that step says what it decides, archive it --because "carried by ${c.procs[0]}"`;
+    const f = found.find(x => x.id === c.id);
+    if (f) { f.carried = c.procs; f.why.push(why); } else found.push({where: `records/decisions/${c.id}.md`, id: c.id, text: c.title, decision: true, carried: c.procs, why: [why]});
   }
   const kept = cfg.raw?.burn?.kept || {};
   return {at: nowInZone(cfg).stamp, found: found.filter(f => !String(kept[f.where] || '').trim())};

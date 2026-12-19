@@ -12,7 +12,11 @@ function recordText(root, cfg) {
   const dir = join(root, cfg.recordsDir || 'records'), parts = [];
   const read = f => { try { parts.push(readFileSync(f, 'utf8')); } catch { parts.push(git(root, ['show', `HEAD:${f.slice(root.length + 1)}`])); } };
   for (const sub of ['work', 'archive/work']) { const d = join(dir, sub); if (existsSync(d)) for (const f of readdirSync(d)) if (f.endsWith('.md')) read(join(d, f)); }
-  for (const f of [join(dir, 'lanes', 'landed.tsv'), join(dir, 'shipped.tsv'), join(root, 'handover', 'dispositions.tsv')]) read(f);
+  for (const f of [join(dir, 'lanes', 'landed.tsv'), join(dir, 'shipped.tsv')]) read(f);
+  const disp = join(root, 'handover', 'dispositions.tsv'), before = parts.length; read(disp);
+  const rows = parts.splice(before).join('\n').split('\n'), last = new Map();
+  for (const r of rows) { const c = r.split('\t'); if (c.length >= 3) last.set(c[0], c[2]); }
+  parts.push(rows.filter(r => last.get(r.split('\t')[0]) !== 'held').join('\n'));
   return parts.join('\n');
 }
 

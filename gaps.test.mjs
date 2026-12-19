@@ -24,6 +24,8 @@ const APK = 'OUT=/tmp/a ALPHA=1 bash tools/alpha-apk.sh video && adb install -r 
 test('a job is what makes or moves something people get, never a read or a quoted word', () => {
   assert.deepEqual(jobWords('bash handover/tools/lead/play-bundle.sh video'), ['bundle']);
   assert.deepEqual(jobWords('gradle -p android :app:assembleVideoDebug'), ['assemble']);
+  assert.deepEqual(jobWords("grep -n x records/work/a-publish-note.md | cut -d: -f1 | xargs -I{} sed -n '{}p' records/work/a-publish-note.md | fold -w 300"), [], 'xargs runs a reader');
+  assert.deepEqual(jobWords('ls | xargs -n1 bash tools/alpha-apk.sh'), ['apk'], 'xargs runs a job');
   assert.deepEqual(jobWords(APK).sort(), ['apk']);
   assert.deepEqual(jobWords('grep -rn "build the apk" tools/'), []);
   assert.deepEqual(jobWords('git commit -m "deploy the door"'), []);

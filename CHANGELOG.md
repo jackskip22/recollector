@@ -1,5 +1,29 @@
 # Changelog
 
+## 2.7.0 (2026-12-19)
+
+- `push` saves and shares the records in one step: renders the views, commits the records, HANDOFF.md and the views,
+  then fetches, merges and pushes with retries, so agents stop hand-rolling the loop and two writing at once both land.
+- `mail watch <name>` waits for new mail and exits printing it, so an agent runs it as a background task that wakes it:
+  mail that asks wakes it at once, the rest after `--batch` seconds so it is read in one go, and it resumes where it stopped.
+- Work items merge field by field. Two agents who update the same item minutes apart no longer leave conflict markers that
+  stop every push: each header field keeps the side that changed it (the later `updated:` when both did), and the log keeps
+  every line of both, in time order. `init` names the driver in .gitattributes and every session start configures it.
+- burn flags a step that cites the person's words for a rule those words do not say. A cite holds only what the quoted
+  words carry, so an agent can no longer put a rule in the person's mouth by citing a nearby message.
+- before ranks the decisions whose title and topics match a draft above broad ones that only match on body words, so the
+  specific rule a draft touches comes first.
+- burn counts the project's fundamentals as ground beside the person's decisions, so a rule that follows from one stands.
+- reconcile closes an item from a landed branch only when the branch's name stands as whole words in the item's id, and a
+  branch that several done items name closes none of them.
+- decide binds words to an open question only when they share three or more distinctive words with it, never words
+  spoken before the question was asked, and `--question none` binds to no question.
+- gaps reads commands run through xargs and output read through fold.
+- A status's first word is its kind: an item whose status reads "parked: not now, ..." is parked, so it no longer shows
+  as silent work on the board.
+- burn counts a decision as carried by a procedure only when a step that cites its words also says it. A step citing
+  the same words for another rule no longer marks it as repeated.
+
 ## 2.6.2 (2026-12-18)
 
 - reconcile's `ignorePrefixes` now also covers branches an item names in its text, so a branch that only carries work

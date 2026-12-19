@@ -175,6 +175,20 @@ describe('Recollector 2.0 item 2: a choice closes the question', () => {
     const cite3 = /recorded (\S+)/.exec(runCli(root, ['word', 'Paint the spacecraft chartreuse.']).stdout)[1];
     const zeroOut = runCli(root, ['decide', '--chose', 'Chartreuse spacecraft', '--words', cite3], 0).stdout;
     assert.match(zeroOut, /no item was closed/i);
+
+    runCli(root, ['item', 'open', 'Arrow rule', '--name', 'arrow-rule', '--status', 'running']);
+    runCli(root, ['item', 'update', 'arrow-rule', '--ask', 'Should touch screens show the scroll arrows?', '--options', 'Yes|No']);
+    const cite4 = /recorded (\S+)/.exec(runCli(root, ['word', 'Signing notices should never touch email.']).stdout)[1];
+    const looseOut = runCli(root, ['decide', '--chose', 'Notices through the apps', '--words', cite4], 0).stdout;
+    assert.match(looseOut, /no item was closed/i);
+
+    writeWordsFile(root, '2026-01-01', [{id: 'w-20260101-0900', time: '2026-01-01 09:00 UTC', quote: 'Show the scroll arrows on touch screens.'}]);
+    const earlyOut = runCli(root, ['decide', '--chose', 'Arrows shown', '--words', '2026-01-01#w-20260101-0900'], 0).stdout;
+    assert.match(earlyOut, /no item was closed/i);
+
+    const cite5 = /recorded (\S+)/.exec(runCli(root, ['word', 'The scroll arrows on touch screens must not jump.']).stdout)[1];
+    const noneOut = runCli(root, ['decide', '--chose', 'Arrows never jump', '--words', cite5, '--question', 'none'], 0).stdout;
+    assert.match(noneOut, /no item was closed/i);
   });
 
   it('6. item update --status parked without wait-words keeps status and prints agent note; with wait-words ("after") it parks', () => {

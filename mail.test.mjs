@@ -1,6 +1,6 @@
 import {describe, it, beforeEach, afterEach} from 'node:test';
 import assert from 'node:assert/strict';
-import {execFileSync, spawnSync} from 'node:child_process';
+import {execFileSync, spawn, spawnSync} from 'node:child_process';
 import {mkdtempSync, readFileSync, readdirSync, rmSync, writeFileSync} from 'node:fs';
 import {tmpdir} from 'node:os';
 import {dirname, join, resolve} from 'node:path';
@@ -102,5 +102,30 @@ describe('mail wipe alert', () => {
     git(wt, ['-c', 'user.name=agent', '-c', 'user.email=agent@example.invalid', 'commit', '-q', '-m', 'tidy']);
     const out = run(root, ['mail', 'list', 'lead']).stdout;
     assert.match(out, /ALERT: unrecorded mail wipe in [0-9a-f]{10} .* by agent\) — removed 4\/4 mail files/);
+  });
+});
+
+describe('mail watch', () => {
+  let root;
+  beforeEach(() => {
+    root = mkdtempSync(join(tmpdir(), 'recollector-mail-watch-'));
+    git(root, ['init', '--initial-branch=main']);
+    run(root, ['init', '--mail']);
+  });
+  afterEach(() => rmSync(root, {recursive: true, force: true}));
+
+  it('waits from now and exits on new mail to the name, printing it, and an ask wakes it at once', async () => {
+    run(root, ['mail', 'send', 'lead', 'Old news', '--from', 'helper', '--body', 'Seen before the watch.']);
+    const child = spawn(process.execPath, [RECOLLECTOR, '--root', root, 'mail', 'watch', 'lead', '--every', '5', '--batch', '600'], {cwd: root, env: TEST_ENV});
+    let out = '';
+    child.stdout.on('data', d => { out += d; });
+    const exited = new Promise(done => child.on('exit', done));
+    await new Promise(done => setTimeout(done, 1500));
+    run(root, ['mail', 'send', 'lead', 'Please decide the order', '--from', 'helper', '--body', 'Which lands first?']);
+    const code = await Promise.race([exited, new Promise(done => setTimeout(() => { child.kill(); done('timeout'); }, 15000))]);
+    assert.equal(code, 0, out);
+    assert.match(out, /watching mail\/lead\/ from now/);
+    assert.match(out, /mail\/lead\/\S+ {2}Please decide the order/);
+    assert.doesNotMatch(out, /Old news/);
   });
 });

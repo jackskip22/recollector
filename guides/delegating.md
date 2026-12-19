@@ -16,3 +16,6 @@ These handoffs preserve the person's intent and usable work when sessions end.
 6. A worker's advice to defer agreed scope does not change the person's decision. Check the recorded decision before
    acting on that advice, so the person does not have to settle the same question again.
 7. Announce each new shared tip with what changed, so workers know which work and evidence still apply.
+8. Land work through one queue, first in, first out. A new batch builds on the newest batch in flight, so it lands as a
+   fast-forward the moment the one ahead lands, with no merge and no second check. A batch someone has built on is never
+   rebuilt: what changes goes in the next one.

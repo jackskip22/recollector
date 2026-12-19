@@ -5,7 +5,7 @@ import {tmpdir} from 'node:os';
 import {dirname, join, resolve} from 'node:path';
 import {describe, it} from 'node:test';
 import {fileURLToPath} from 'node:url';
-import {cachePath, reconcileBoardLine, reconcileCount, reconcileLines, returnIdeas, shortName} from './reconcile.mjs';
+import {cachePath, ownsAll, reconcileBoardLine, reconcileCount, reconcileLines, returnIdeas, sharedBranches, shortName} from './reconcile.mjs';
 
 const HERE = dirname(fileURLToPath(import.meta.url)), RECOLLECTOR = resolve(HERE, 'recollector.mjs');
 const ENV = {...process.env, GIT_TERMINAL_PROMPT: '0', GIT_AUTHOR_NAME: 't', GIT_AUTHOR_EMAIL: 't@t', GIT_COMMITTER_NAME: 't', GIT_COMMITTER_EMAIL: 't@t'};
@@ -88,6 +88,23 @@ describe('reconcile', () => {
     } finally { rmSync(base, {recursive: true, force: true}); }
   });
 
+  it('counts a lane home when each of its commits is on a home under a new sha, even after the home changed the same file', () => {
+    const {base, root} = project();
+    try {
+      git(root, 'checkout', '-q', '-b', 'carbon/neon-picked-path-20261201');
+      commit(root, 'src/picked.js', 'one\ntwo\nthree\nfour\nfive\n', 'picked path', '2026-12-01T10:00:00Z');
+      git(root, 'push', '-q', 'origin', 'carbon/neon-picked-path-20261201');
+      git(root, 'checkout', '-q', 'main');
+      run(root, 'git', ['cherry-pick', '-x', 'carbon/neon-picked-path-20261201']);
+      run(root, 'git', ['commit', '-q', '--amend', '-m', 'A different subject on the home']);
+      commit(root, 'src/picked.js', 'one\ntwo\nthree\nfour\nFIVE changed later on the home\n', 'later change on the home');
+      git(root, 'push', '-q', 'origin', 'main');
+      git(root, 'fetch', '-q', 'origin');
+      cli(root, 'item', 'open', 'Lane picked-path: the picked path', '--holder', 'W5', '--next', 'carbon/neon-picked-path-20261201 waits to fold');
+      assert.match(cli(root, 'reconcile', '--full'), /LANDED \(1\)[\s\S]*lane-picked-path/);
+    } finally { rmSync(base, {recursive: true, force: true}); }
+  });
+
   it('drops STUCK, keeps the unmoved-holder flag, keeps DONE BUT OPEN wording, and sorts UNFOLDED unheld-or-unmoved first then newest finished', () => {
     const {base, root} = project();
     try {
@@ -126,6 +143,10 @@ describe('reconcile', () => {
       assert.doesNotMatch(reconcileLines(legacy).join('\n'), /STUCK/);
       assert.match(reconcileLines(legacy).join('\n'), /LANDED \(1\): every branch each names is home, so the next saved run closes it/);
       assert.doesNotMatch(reconcileBoardLine(root, legacy), /stuck/);
+      const shared = {...legacy, done: [{id: 'plan-a', branches: ['carbon/batch-return (its commits are home by subject)'], next: 'L2 plan: build it'}, {id: 'plan-b', branches: ['carbon/batch-return (named in a home commit)'], next: 'L3 plan'}, {id: 'own-c', branches: ['carbon/own-c'], next: ''}]};
+      const sharedOut = reconcileLines(shared).join('\n');
+      assert.match(sharedOut, /LANDED \(1\)[^\n]*\n- own-c/, sharedOut);
+      assert.match(sharedOut, /A SHARED BRANCH IS HOME \(2\)[\s\S]*plan-a[\s\S]*plan-b/, sharedOut);
     } finally { rmSync(base, {recursive: true, force: true}); }
   });
 
@@ -183,4 +204,12 @@ describe('reconcile', () => {
       assert.equal(JSON.parse(readFileSync(p, 'utf8')).unfolded[0].branch, 'carbon/neon-lost-idea-20261202');
     } finally { rmSync(base, {recursive: true, force: true}); }
   });
+});
+
+it('an item owns a branch only by whole words in its id, and a branch several items name closes none', () => {
+  assert.equal(ownsAll({id: 'carbon-packet-editor-speed-build-backlog-web-7s-six-editor-speed', branches: ['carbon/backlog-web-7-return-20261218 (its commits are home by subject)']}), false);
+  assert.equal(ownsAll({id: 'carbon-packet-backlog-web-7-29-findings', branches: ['carbon/backlog-web-7-return-20261218']}), true);
+  assert.equal(ownsAll({id: 'lane-fast-path-the-fast-path', branches: ['carbon/fast-path-20261201']}), true);
+  const shared = sharedBranches([{branches: ['carbon/batch-return (x)']}, {branches: ['carbon/batch-return (y)']}, {branches: ['carbon/own']}]);
+  assert.ok(shared.has('carbon/batch-return') && !shared.has('carbon/own'));
 });

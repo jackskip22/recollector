@@ -1,4 +1,6 @@
 import {execFileSync, spawnSync} from 'node:child_process';
+import {formatYourMove, landedIds, leadStillLines, orphanLines, recallLines, unpushedLines, yourMoves} from './recall.mjs';
+export {yourMoves};
 import {createHash, randomUUID} from 'node:crypto';
 import {appendFileSync, existsSync, mkdirSync, readdirSync, readFileSync, renameSync, rmSync, rmdirSync, statSync, unlinkSync, writeFileSync} from 'node:fs';
 import {basename, dirname, join, relative, resolve} from 'node:path';
@@ -645,7 +647,7 @@ export function findDecisions(root, cfg, text, {all = false, skip = [], decision
       out = mh.length ? mh : out.some(x => x.headHits >= 1) ? out.filter(x => x.headHits >= 1) : out.some(x => x.totalHits >= 2) ? out.filter(x => x.totalHits >= 2) : out;
     } else if (out.some(x => x.headHits >= 1)) out = out.filter(x => x.headHits >= 1);
   }
-  out.sort((a, b) => Number(b.totalHits >= 2) - Number(a.totalHits >= 2) || Number(hasRareGroup && b.rareHits > 0) - Number(hasRareGroup && a.rareHits > 0) || Number(b.headHits >= 1) - Number(a.headHits >= 1) || Number(b.cited) - Number(a.cited) || b.score - a.score || b.headHits - a.headHits || compareDecisionsNewestFirst(a.d, b.d, byCite, cfg));
+  out.sort((a, b) => Number(b.totalHits >= 2) - Number(a.totalHits >= 2) || Number(hasRareGroup && b.rareHits > 0) - Number(hasRareGroup && a.rareHits > 0) || Number(b.headHits >= 1) - Number(a.headHits >= 1) || Math.min(b.headHits, 3) - Math.min(a.headHits, 3) || Number(b.cited) - Number(a.cited) || b.score - a.score || b.headHits - a.headHits || compareDecisionsNewestFirst(a.d, b.d, byCite, cfg));
   return withMeta ? out : out.map(x => x.d);
 }
 
@@ -697,6 +699,8 @@ export function cmdBrief(root, cfg, flags, pos, hooks) {
   const briefCtx = hooks?.prepareBrief?.(root, cfg, {query, matches, ranked, shown, now, wordsData}) || null;
   hooks?.beforeDecided?.(briefCtx); for (const l of ownWordsOn(matches, full)) console.log(l);
   printDecided(root, cfg, query, {limit: full ? 24 : 8, all: includeAll, wordsByCite: wordsData.byCite});
+  for (const l of unpushedLines(root, cfg)) console.log(l);
+  for (const l of recallLines(root, cfg, {matches, items: loadWork(root, cfg).items, terms, now, match: (c, t) => matchRecord(c, t, phrase), max: full ? 20 : 6})) console.log(l);
   console.log(`brief "${query}" (${ranked.length} ${includeAll ? 'all' : 'live'} matches${!exactCount && ranked.length ? ' (partial)' : ''}; showing ${shown.length})`);
   for (const c of shown) {
     if (c.kind === 'work' && hooks?.formatWork) { hooks.formatWork(c, {full, ctx: briefCtx}); continue; }
@@ -946,6 +950,9 @@ export function cmdItem(root, cfg, flags, pos, hooks = null) {
     const title = optionText(flags.title) || pos.slice(1).join(' ').trim();
     const res = writeItem(root, cfg, isNewIdea ? 'idea-open' : 'open', {...flags, title, area: optionText(flags.area), holder: optionText(flags.holder), name: optionText(flags.name), done_when: flags['done-when'] || flags.done_when, body: flags.body ? optionBody(flags.body) : ''});
     console.log(`opened work item ${res.id} (${res.status}, holder: ${res.holder || 'none'}, ${res.stamp})`);
+    if (/session_/.test(res.holder || '')) console.log(`SEND ${res.holder} its brief this turn: an item is not a message`);
+    const twin = (loadWork(root, cfg).items || []).find(w => w.id !== res.id && String(w.title || '').trim().toLowerCase() === title.toLowerCase());
+    if (twin) console.log(`SAME TITLE OPEN: ${twin.id}. Keep one: recollector item merge ${res.id} --into ${twin.id}`);
     hooks?.onOpen?.(root, cfg, `${title}\n${optionText(flags.next)}\n${optionText(flags.note)}`, res.wordCites);
     return;
   }
@@ -982,7 +989,8 @@ export function laneConfig(cfg, id, root = '') {
 export const laneGoals = lane => (lane.goal || []).map(g => (typeof g === 'string' ? {cite: g} : g));
 export const laneWordsMatch = lane => { const p = lane.match || (lane.topics || []).map(escRegex).join('|'); return p ? new RegExp(p, 'i') : null; };
 export const laneItems = (root, cfg, lane) => loadWork(root, cfg).items.filter(w => (!lane || !w.meta.lane || w.meta.lane === lane.id) && !CLOSED_STATUSES.has(w.status));
-export const laneGroup = w => { const s = (w.status || '').toLowerCase(); return s === 'parked' ? 'parked' : s === 'idea' ? 'idea' : s === 'queued' ? 'next' : /waiting|blocked|held/.test(s) ? 'waiting' : 'flight'; };
+export const statusKind = w => (w.status || '').toLowerCase().trim().split(/[\s:(,]/)[0];
+export const laneGroup = w => { const s = (w.status || '').toLowerCase(), k = statusKind(w); return k === 'parked' ? 'parked' : k === 'idea' ? 'idea' : s === 'queued' ? 'next' : /waiting|blocked|held/.test(s) ? 'waiting' : 'flight'; };
 
 const BOARD_LEVELS = [
   {title: 80, holder: 20, next: 70, flight: 10, words: 3, wordLen: 180, goalLen: 260, landed: 4, activity: 5, other: 4, act: 140},
@@ -990,21 +998,6 @@ const BOARD_LEVELS = [
   {title: 52, holder: 0, next: 44, flight: 7, words: 2, wordLen: 110, goalLen: 150, landed: 2, activity: 3, other: 2, act: 90},
   {title: 44, holder: 0, next: 0, flight: 6, words: 2, wordLen: 90, goalLen: 110, landed: 2, activity: 2, other: 2, act: 80},
 ];
-
-export function yourMoves(workItems, cfg, nowZ, lane = null) {
-  const dueMs = w => parseTimestamp(w.due || '', nowZ.offsetMs, cfg.timezone)?.epochMs ?? Infinity;
-  const prio = w => ({P0: 0, P1: 1, P2: 2}[w.priority] ?? 3);
-  return workItems
-    .filter(w => !CLOSED_STATUSES.has(w.status) && !['parked', 'idea'].includes(w.status) && w.tags.some(t => t.toLowerCase() === 'owner') && (!lane || !w.meta.lane || w.meta.lane === lane.id))
-    .sort((a, b) => dueMs(a) - dueMs(b) || prio(a) - prio(b) || (a.minutes ?? Infinity) - (b.minutes ?? Infinity) || stampMs(b.updated, cfg, nowZ) - stampMs(a.updated, cfg, nowZ) || a.id.localeCompare(b.id));
-}
-
-function formatYourMove(w, cfg, nowZ, L = null) {
-  const parts = [`${clip(w.title, L ? L.title : 120)}${w.minutes ? ` (${w.minutes} min)` : ''}`];
-  if (w.next) parts.push(`next: ${clip(w.next, L ? (L.next || 40) : 110)}`);
-  if (w.due) { const dueTs = parseTimestamp(w.due, nowZ.offsetMs, cfg.timezone); parts.push(`due ${shortStamp(w.due)}${dueTs && dueTs.epochMs < nowZ.epochMs ? ' OVERDUE' : ''}`); }
-  return `- ${parts.join(' | ')} [${w.id.slice(0, 40)}]`;
-}
 
 export function proofsOnBranch(root, cfg, items) {
   const hits = new Map();
@@ -1067,6 +1060,7 @@ export function laneBoard(root, cfg, lane, {compact = false, level = 0, hooks = 
     for (const w of moves.slice(0, maxM)) out.push(formatYourMove(w, cfg, nowZ, L));
     if (moves.length > maxM) out.push(`  + ${moves.length - maxM} more: recollector board${lane ? ` ${lane.id}` : ''}`);
   } else out.push('YOUR MOVES (0): none');
+  out.push(...unpushedLines(root, cfg), ...orphanLines(root, cfg, work), ...leadStillLines(work, cfg, nowZ, L, landedIds(root)));
   if (lane) {
     const goal = laneGoals(lane).map(g => ({...g, w: byCite.get(g.cite)})).filter(g => g.w);
     if (goal.length) {

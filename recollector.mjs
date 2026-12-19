@@ -68,6 +68,8 @@ import {cmdIncoming} from './incoming.mjs';
 import {cmdJob, cmdJobs, jobOpenFlags, keepOpen, requireJob} from './jobs.mjs';
 import {briefParkLines, cmdPark, cmdParked, cmdUnpark, parkedTopicsLine} from './park.mjs';
 import {deliveryGapHits, gapBoardLines, noteJobGap, openRewrite} from './gaps.mjs';
+import {ensureMergeDriver, MERGE_DRIVER} from './merge-item.mjs';
+import {cmdPush} from './push.mjs';
 import {cmdWorker, idleHookLines, idleTopLines, noteWorkerJob, noteWorkerWord, teamBlock, teamBoardLines} from './workers.mjs';
 import {
   buildPacket, checkPacketInputs, cmdPackets, cmdSettled, fileReturn, inspectFindingsSection,
@@ -423,8 +425,9 @@ function cmdInit(root, cfg, flags) {
 
   const attrPath = join(root, '.gitattributes');
   const attrs = existsSync(attrPath) ? readFileSync(attrPath, 'utf8') : '';
-  const wanted = [`${cfg.recordsDir}/words/*.md`, ...cfg.views.map(v => v.path)].map(p => `${p} merge=union`).filter(l => !attrs.includes(l));
+  const wanted = [...[`${cfg.recordsDir}/words/*.md`, ...cfg.views.map(v => v.path)].map(p => `${p} merge=union`), `${cfg.recordsDir}/work/*.md merge=${MERGE_DRIVER}`].filter(l => !attrs.includes(l));
   if (wanted.length) writeFileSync(attrPath, attrs + (attrs && !attrs.endsWith('\n') ? '\n' : '') + wanted.join('\n') + '\n');
+  ensureMergeDriver(root);
 
   const cfgData = cfg.configPath ? {...cfg.raw} : {timezone: cfg.timezone};
   let writeCfg = Boolean(flags.config && !cfg.configPath);
@@ -1864,6 +1867,7 @@ export async function main(argv = process.argv.slice(2), opts = {}) {
       case 'procedures': return locked(cfg => cmdProcedures(root, cfg, flags));
       case 'check': return cmdCheck(root, config(), flags, hooks);
       case 'render': return flags.check ? cmdRender(root, config(), flags, hooks) : locked(cfg => cmdRender(root, cfg, flags, hooks));
+      case 'push': { locked(cfg => { for (const [rel, content] of Object.entries(renderAllViews(root, cfg, hooks))) writeFileAtomic(join(root, rel), content); }); return cmdPush(root, config(), flags); }
       case 'hook': return await cmdHook(root, config(), rest[0], flags, claudeHookOpts());
       case 'install-hooks': return cmdInstallHooks(root, config(), flags, rest, {installBillingGuard: writeBillingGuardHook});
       case 'billing-guard': return cmdBillingGuard(root, config(), flags, rest);

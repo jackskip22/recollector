@@ -1,6 +1,6 @@
 
 import {execFileSync, spawnSync} from 'node:child_process';
-import {existsSync, mkdtempSync, readFileSync, rmSync} from 'node:fs';
+import {existsSync, mkdtempSync, readFileSync, rmSync, writeFileSync} from 'node:fs';
 import {tmpdir} from 'node:os';
 import {join} from 'node:path';
 
@@ -474,6 +474,42 @@ function cmdList(root, mailCfg, flags, pos) {
   for (const f of files) console.log(f);
 }
 
+const ASKS = /\b(ask|asks|question|help|block|blocked|stuck|decide|urgent|stop)\b/i;
+function cmdWatch(root, mailCfg, flags, pos) {
+  const [nameRaw] = pos;
+  if (!nameRaw) fail('usage: recollector mail watch <name> [--every <s>] [--batch <s>]');
+  const name = slug(nameRaw, 48), {folder, remote, branch} = mailSettings(mailCfg);
+  const every = Math.max(5, Number(flags.every) || 60) * 1000, batch = Math.max(0, Number(flags.batch ?? 300)) * 1000;
+  const statePath = tryGit(root, ['rev-parse', '--git-path', `recollector-mail-seen-${name}`]).out.trim();
+  const statFile = statePath.startsWith('/') ? statePath : join(root, statePath);
+  const inbox = ref => {
+    const listed = tryGit(root, ['ls-tree', '-r', '--name-only', ref, '--', `${folder}/${name}/`]);
+    return listed.ok ? listed.out.split('\n').map(x => x.trim()).filter(x => x && !x.includes('/done/')) : [];
+  };
+  const subject = (ref, path) => {
+    const head = tryGit(root, ['show', `${ref}:${path}`]).out.split('\n').slice(0, 12).join('\n');
+    return (/^subject:\s*(.*)$/im.exec(head)?.[1] || path.split('/').pop().replace(/\.md$/, '')).trim();
+  };
+  let ref = fetchMailRef(root, remote, branch);
+  let seen = existsSync(statFile) ? new Set(readFileSync(statFile, 'utf8').split('\n').filter(Boolean)) : new Set(ref ? inbox(ref) : []);
+  const save = () => writeFileSync(statFile, [...seen].join('\n') + '\n');
+  if (!existsSync(statFile)) { save(); console.log(`watching ${folder}/${name}/ from now`); }
+  let firstNew = 0;
+  for (;;) {
+    const fresh = ref ? inbox(ref).filter(p => !seen.has(p)) : [];
+    if (fresh.length) {
+      firstNew ||= Date.now();
+      const asks = fresh.some(p => ASKS.test(subject(ref, p)));
+      if (asks || Date.now() - firstNew >= batch) {
+        for (const p of fresh) { console.log(`${p}  ${subject(ref, p)}`); seen.add(p); }
+        save(); console.log(`read each with: recollector mail read <path>`); return;
+      }
+    }
+    sleepSync(every);
+    ref = fetchMailRef(root, remote, branch);
+  }
+}
+
 function cmdRead(root, mailCfg, pos) {
   const [rawPath] = pos;
   if (!rawPath) fail('usage: recollector mail read <path>');
@@ -694,7 +730,7 @@ export function runMail(root, mailCfg, argv) {
   const {flags, pos} = parseMailArgs(argv);
   const sub = pos[0];
   if (!sub || sub === 'help' || flags.help) {
-    fail('usage: recollector mail <send|list|read|done|clean|check|restore> ...');
+    fail('usage: recollector mail <send|list|read|watch|done|clean|check|restore> ...');
   }
   ensureGitRepo(root);
   const rest = pos.slice(1);
@@ -702,10 +738,11 @@ export function runMail(root, mailCfg, argv) {
     case 'send': return cmdSend(root, mailCfg, flags, rest);
     case 'list': return cmdList(root, mailCfg, flags, rest);
     case 'read': return cmdRead(root, mailCfg, rest);
+    case 'watch': return cmdWatch(root, mailCfg, flags, rest);
     case 'done': return cmdDone(root, mailCfg, rest);
     case 'clean': return cmdClean(root, mailCfg, flags);
     case 'check': return cmdCheck(root, mailCfg, flags);
     case 'restore': return cmdRestore(root, mailCfg, flags, rest);
-    default: fail('usage: recollector mail <send|list|read|done|clean|check|restore> ...');
+    default: fail('usage: recollector mail <send|list|read|watch|done|clean|check|restore> ...');
   }
 }

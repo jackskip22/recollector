@@ -154,18 +154,20 @@ export function cmdDecideChoice(root, cfg, flags, pos, writeSingleDecision) {
   if (openList.length && !personCites.length) fail('--open requires --words <cite> from the person\'s words showing they left it open');
 
   let item = null, matchedByTopic = false;
-  if (questionId) {
+  if (questionId === 'none') {
+  } else if (questionId) {
     item = findRecord(root, cfg, 'work', questionId, loadWork);
     if (!item) fail(`work item not found: ${questionId}`);
   } else {
-    const asked = loadWork(root, cfg).items.filter(w => !CLOSED_STATUSES.has(w.status) && Boolean(w.question));
+    const spoken = personCites.map(c => String(byCite.get(c)?.time || '').slice(0, 16)).sort().pop() || '';
+    const asked = loadWork(root, cfg).items.filter(w => !CLOSED_STATUSES.has(w.status) && Boolean(w.question) && !(spoken && String(w.meta.asked || '').slice(0, 16) > spoken));
     const citedText = personCites.map(c => byCite.get(c)?.quote || '').join(' ');
     const queryStems = choiceStems(citedText || [chose, ...notList, ...openList].join(' '));
     const matches = [];
     for (const w of asked) {
       const iStems = choiceStems(`${w.title} ${w.question} ${(w.options || []).join(' ')} ${(w.tags || []).join(' ')}`);
       const shared = [...queryStems].filter(s => iStems.has(s));
-      if (shared.length >= 1) matches.push({w, shared: shared.length});
+      if (shared.length >= 3) matches.push({w, shared: shared.length});
     }
     if (matches.length === 1) { item = matches[0].w; matchedByTopic = true; }
     else if (matches.length > 1) {

@@ -11,8 +11,8 @@ const DELIVERED = new Map([['apk', 'apk'], ['apks', 'apk'], ['aab', 'bundle'], [
   ['ipa', 'testflight'], ['upload', 'upload'], ['uploaded', 'upload']]);
 const READERS = new Set(['grep', 'rg', 'cat', 'sed', 'awk', 'head', 'tail', 'ls', 'find', 'git', 'echo', 'printf', 'cd', 'test', 'wc', 'diff',
   'jq', 'less', 'sort', 'uniq', 'cut', 'tr', 'stat', 'file', 'sha256sum', 'du', 'mkdir', 'cp', 'mv', 'rm', 'touch', 'which', 'ps', 'kill',
-  'true', 'false', 'unzip', 'tar', 'ln', 'chmod', 'cmp', 'xxd', 'tee', 'curl', 'gh', 'date', 'sleep', 'pgrep']);
-const WRAPPERS = new Set(['timeout', 'nohup', 'env', 'time', 'exec', 'setsid', 'nice', 'sudo']);
+  'true', 'false', 'unzip', 'tar', 'ln', 'chmod', 'cmp', 'xxd', 'tee', 'curl', 'gh', 'date', 'sleep', 'pgrep', 'fold']);
+const WRAPPERS = new Set(['timeout', 'nohup', 'env', 'time', 'exec', 'setsid', 'nice', 'sudo', 'xargs']);
 const DELIVER_KINDS = new Set(['message', 'owner', 'general', 'mail']);
 const SHOW_AGAIN_MS = 10 * 60 * 1000;
 const JOB_DAYS = 7;

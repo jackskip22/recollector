@@ -55,12 +55,12 @@ describe('Recollector 2 architecture and core rules', () => {
     assert.ok(lineCount < 1500, `expected core.mjs under 1,500 lines, got ${lineCount}`);
     const imports = [...coreSrc.matchAll(/^\s*import\s+[\s\S]*?from\s+['"]([^'"]+)['"]/gm)].map(m => m[1]);
     assert.ok(imports.length > 0);
-    const coreSiblings = new Set(['./cite.mjs', './choice.mjs', './jobs-view.mjs', './park-topics.mjs']);
+    const coreSiblings = new Set(['./cite.mjs', './choice.mjs', './jobs-view.mjs', './park-topics.mjs', './recall.mjs']);
     for (const spec of imports) {
       assert.ok(spec.startsWith('node:') || coreSiblings.has(spec), `core.mjs must only import node:* builtins or core sibling modules, found "${spec}"`);
     }
     assert.doesNotMatch(coreSrc, /import\s*\(/, 'core.mjs must never dynamically import plug-ins');
-    for (const sib of ['cite.mjs', 'choice.mjs', 'jobs-view.mjs', 'park-topics.mjs']) {
+    for (const sib of ['cite.mjs', 'choice.mjs', 'jobs-view.mjs', 'park-topics.mjs', 'recall.mjs']) {
       const sibPath = join(HERE, sib);
       if (!existsSync(sibPath)) continue;
       const sibSrc = readFileSync(sibPath, 'utf8');
@@ -192,6 +192,8 @@ describe('Recollector 2 architecture and core rules', () => {
   it('prints YOUR MOVES at the top of board from owner-tagged items ranked by due with next step and minutes estimate', () => {
     runCli(root, ['lane', 'app', '--name', 'App release', '--holder', 'lead', '--mine']);
     runCli(root, ['item', 'open', 'Run CI build', '--lane', 'app', '--status', 'running', '--holder', 'worker', '--next', 'Wait for green']);
+    assert.match(runCli(root, ['item', 'open', 'Run CI build', '--next', 'Wait for green']).stdout, /SAME TITLE OPEN: run-ci-build\. Keep one: recollector item merge run-ci-build-2 --into run-ci-build/);
+    runCli(root, ['item', 'merge', 'run-ci-build-2', '--into', 'run-ci-build']);
     runCli(root, ['item', 'open', 'Enable OAuth app', '--tags', 'owner', '--due', '2099-12-10', '--minutes', '5', '--next', 'Open OAuth settings and click Enable']);
     runCli(root, ['item', 'open', 'Submit Windows package', '--lane', 'app', '--tags', 'owner', '--due', '2099-12-08', '--minutes', '15', '--next', 'Upload MSIX in Partner Center']);
     runCli(root, ['item', 'open', 'Approve brand colors', '--tags', 'owner', '--next', 'Reply yes or no on attached picture']);

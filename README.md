@@ -134,8 +134,9 @@ budgets | health [--quick]
 billing-guard [check|install [--settings PATH] [--user]]
 hook start|compact|prompt|send|stop|pre|tool
 install-hooks [--settings PATH] [--user] [--all] [--no-billing-guard]
-mail <send|list|read|done|clean|check|restore>
+mail <send|list|read|watch|done|clean|check|restore>
 tidy | render [--check] | check
+push [-m "<message>"]
 ```
 
 Use `--root PATH` to select a project directory and `--body -` to read Markdown from stdin. See

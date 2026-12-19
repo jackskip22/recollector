@@ -60,8 +60,11 @@ function branchState(root, hs, idx, ref, name, paths, refs) {
 function settle(root, hs, s, ref, paths) {
   if (!s || s.home || s.cut || s.checked) return s;
   s.checked = true;
-  if (sameFiles(root, hs, s, ref) || contentHome(root, newestHome(root, hs, ref), ref, paths)) { s.copied = true; s.home = true; }
+  if (sameFiles(root, hs, s, ref) || cherryHome(root, hs, ref) || contentHome(root, newestHome(root, hs, ref), ref, paths)) { s.copied = true; s.home = true; }
   return s;
+}
+function cherryHome(root, hs, ref) {
+  return hs.some(h => { const lines = git(root, ['cherry', h.ref, ref]).split('\n').filter(Boolean); return lines.length > 0 && lines.every(l => l.startsWith('- ')); });
 }
 const homeTrees = new Map();
 function treeOf(root, ref, files) {
@@ -228,7 +231,11 @@ export function reconcileLines(r, {full = false, cap = full ? Infinity : 6} = {}
   const lines = [], more = n => n > cap ? [`  + ${n - cap} more: recollector reconcile --full`] : [];
   const n = reconcileCount(r);
   lines.push(`RECONCILE (${n}, ${r.at}, homes: ${r.homes.join(', ') || 'none fetched'}):`);
-  if (r.done.length) { lines.push(`LANDED (${r.done.length}): every branch each names is home, so the next saved run closes it`); for (const x of r.done.slice(0, cap)) lines.push(`- ${x.id}: ${x.branches.join(', ')}`, `  still to do: ${clip(x.next || 'its next is empty: write what is left, or what a person now sees in the app', 200)}`); lines.push(...more(r.done.length)); }
+  const shared = sharedBranches(r.done), isBatch = x => x.branches.some(b => shared.has(String(b).split(' ')[0]));
+  const closes = r.done.filter(x => !isBatch(x)), batch = r.done.filter(isBatch);
+  const doneLine = x => [`- ${x.id}: ${x.branches.join(', ')}`, `  still to do: ${clip(x.next || 'its next is empty: write what is left, or what a person now sees in the app', 200)}`];
+  if (closes.length) { lines.push(`LANDED (${closes.length}): every branch each names is home, so the next saved run closes it`); for (const x of closes.slice(0, cap)) lines.push(...doneLine(x)); lines.push(...more(closes.length)); }
+  if (batch.length) { lines.push(`A SHARED BRANCH IS HOME (${batch.length}): several items name it (a return covering many lines, most of them plans), so landing it closes none. Close each whose still to do is done (item done --proof), leave the rest`); for (const x of batch.slice(0, cap)) lines.push(...doneLine(x)); lines.push(...more(batch.length)); }
   if (r.unfolded.length) { lines.push(`UNFOLDED (${r.unfolded.length}): finished work no home holds; fold it, or record why not`); for (const x of sortUnfolded(r.unfolded).slice(0, cap)) lines.push(`- ${x.branch}: ${x.commits} commit${x.commits === 1 ? '' : 's'}, last ${x.last}, "${clip(x.subject, 90)}"; ${x.holders.length ? `held by ${x.holders.map(h => (x.stuck || []).includes(h) ? `${h} (unmoved a day or more)` : h).join(', ')}` : 'held by nobody'}`); lines.push(...more(r.unfolded.length)); }
   if (r.ideas.length) { lines.push(`IDEAS NOBODY HOLDS (${r.ideas.length} returns): write each idea's action (taken, merged or declined) on an item that names the return`); for (const x of r.ideas.slice(0, cap)) lines.push(`- ${x.ret} (${x.count}): ${x.idea}`); lines.push(...more(r.ideas.length)); }
   if (r.replaced.length) { lines.push(`MAY BE REPLACED (${r.replaced.length}): recollector decide --name <newer> --supersedes <older> or --beside <older>`); for (const x of r.replaced.slice(0, cap)) lines.push(`- ${x.newer} vs older ${x.older} (${x.score}): "${x.olderTitle}"`); lines.push(...more(r.replaced.length)); }
@@ -251,12 +258,15 @@ function fetchAll(root) {
   try { for (const f of readdirSync(packs)) if (f.startsWith('tmp_pack_') && statSync(join(packs, f)).mtimeMs >= started) rmSync(join(packs, f), {force: true}); } catch {}
 }
 
+export const ownsAll = x => x.branches.map(b => String(b).split(' ')[0].replace(/^[^/]+\//, '').replace(/(-return)?(-\d{8})?(-\d+)?$/, '').replace(/-return$/, '')).every(n => n.length >= 4 && new RegExp(`(^|-)${n.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')}(-|$)`).test(x.id));
+export const sharedBranches = done => { const n = new Map(); for (const x of done || []) for (const b of x.branches) { const k = String(b).split(' ')[0]; n.set(k, (n.get(k) || 0) + 1); } return new Set([...n].filter(([, c]) => c > 1).map(([k]) => k)); };
+
 export function settleItems(root, cfg, r, {items = null} = {}) {
-  const work = items || loadWork(root, cfg).items, byId = new Map(work.map(w => [w.id, w])), out = {done: []};
+  const work = items || loadWork(root, cfg).items, byId = new Map(work.map(w => [w.id, w])), out = {done: []}, shared = sharedBranches(r.done);
   for (const x of r.done || []) {
+    if (x.branches.some(b => shared.has(String(b).split(' ')[0]))) continue;
     const w = byId.get(x.id), landings = [...String(x.close || '').matchAll(/commit:([0-9a-f]{7,40})@(\S+)/g)].map(m => ({sha: m[1], home: m[2]}));
-    const own = x.branches.map(b => String(b).split(' ')[0].replace(/^[^/]+\//, '').replace(/(-return)?(-\d{8})?(-\d+)?$/, '').replace(/-return$/, ''));
-    if (!w || CLOSED_STATUSES.has(w.status) || !landings.length || !own.every(n => n.length >= 4 && w.id.includes(n))) continue;
+    if (!w || CLOSED_STATUSES.has(w.status) || !landings.length || !ownsAll(x)) continue;
     writeItem(root, cfg, 'done', {id: w.id, outcome: `Landed on ${[...new Set(landings.map(l => l.home))].join(', ')}: ${x.branches.join(', ')} (closed by reconcile when its work reached home)`, proof: landings.map(l => `commit:${l.sha}@${l.home}`).join(',')});
     out.done.push(w.id);
   }

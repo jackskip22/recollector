@@ -111,3 +111,30 @@ test('a step that cites his own words stands on them once the decision it carrie
   writeFileSync(join(r, 'records/procedures/pictures.md'), '---\nid: pictures\ntitle: Pictures\n---\n1. Never send pictures of a hand-made page from the packet chat. (2026-12-09#w-1)\n');
   assert.ok(!burn(r, cfg).found.some(f => f.where === 'records/procedures/pictures.md step 1'));
 });
+
+test('a step that cites his words for a rule they do not say is flagged', () => {
+  const r = root(false);
+  mkdirSync(join(r, 'records/words'), {recursive: true});
+  writeFileSync(join(r, 'records/words/2026-12-09.md'), '---\ndate: 2026-12-09\n---\n## w-1\nsource: prompt\n\n> never send pictures of a page you made by hand\n');
+  writeFileSync(join(r, 'records/procedures/send.md'), '---\nid: send\ntitle: Send\n---\n1. Packets reach him only from the release lead, never from another chat. (2026-12-09#w-1)\n2. Never send pictures of a hand-made page. (2026-12-09#w-1)\n');
+  const at = n => burn(r, cfg).found.find(f => f.where === `records/procedures/send.md step ${n}`)?.why.join(' ') || '';
+  assert.match(at(1), /its cited words do not say this: "Packets reach him only/);
+  assert.equal(at(2), '');
+});
+
+test('a decision whose words a procedure step carries is listed with that procedure', () => {
+  const r = root(true);
+  writeFileSync(join(r, 'records/procedures/send.md'), '---\nid: send\ntitle: Send\n---\n1. Pictures sent from the packet chat are never of a hand-made page. (2026-12-09#w-1)\n');
+  const f = burn(r, cfg).found.find(x => x.id === 'pictures-real');
+  assert.deepEqual(f?.carried, ['send']);
+  assert.match(f.why.join(' '), /carried by send/);
+  writeFileSync(join(r, 'records/procedures/send.md'), '---\nid: send\ntitle: Send\n---\nwords: 2026-12-09#w-1\n\n1. Send the packet.\n');
+  assert.equal(burn(r, cfg).found.find(x => x.id === 'pictures-real')?.carried, undefined, 'a cite outside the steps carries nothing');
+});
+
+test('a rule that follows from the project fundamentals stands', () => {
+  const r = root(false);
+  writeFileSync(join(r, 'records/fundamentals.md'), '1. Real visual quality, judged at a matched look. No meter number, effort name or size figure is a goal.\n');
+  writeFileSync(join(r, 'records/procedures/measure.md'), '---\nid: measure\ntitle: Measure\n---\n1. Compare at a matched look, never by an effort name or a size figure.\n');
+  assert.ok(!burn(r, cfg).found.some(f => f.where === 'records/procedures/measure.md step 1'));
+});

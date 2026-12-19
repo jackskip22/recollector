@@ -128,3 +128,4 @@ export function idleLine(w, now) {
   return `${w.slot ? `${w.id} (${w.parent})` : `${w.id}${w.slots.length ? ` (${w.slots.join(', ')})` : ''}`}: ${w.job ? `last job ${ago(w.job, now)}` : 'no job on record'}, ${w.word ? `last word ${ago(w.word, now)}` : 'no word on record'}`;
 }
 
+

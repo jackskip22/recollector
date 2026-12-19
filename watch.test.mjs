@@ -367,3 +367,12 @@ describe('Item 4: built-in watch, session-start recovery, and board SILENT', () 
     }
   });
 });
+
+it('an item whose status starts "parked:" with its reason is parked, never silent', async () => {
+  const {statusKind, laneGroup} = await import('./core.mjs');
+  const w = {status: 'parked: not now, his 19 Dec 12:01'};
+  assert.equal(statusKind(w), 'parked');
+  assert.equal(laneGroup(w), 'parked');
+  assert.equal(laneGroup({status: 'idea (his 16:07)'}), 'idea');
+  assert.equal(laneGroup({status: 'running'}), 'flight');
+});
