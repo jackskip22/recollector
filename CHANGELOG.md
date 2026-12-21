@@ -1,5 +1,10 @@
 # Changelog
 
+## 3.0.2 (2026-12-21)
+
+- The board names finished work that has not landed from every lane, this lane first: returned, filed, ready, landing or
+  waiting on a pull request, not parked, and unmoved for a day, including work whose holder has gone.
+
 ## 3.0.1 (2026-12-21)
 
 - The repository no longer holds the 27 modules 3.0.0 replaced; the npm package never had them.

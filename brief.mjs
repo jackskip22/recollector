@@ -317,7 +317,7 @@ export function cmdHistory(root, cfg, flags, rest) {
 }
 
 
-const READY_RE = /\b(?:returned|filed|proved|ready to (?:land|push|merge)|in review|reviewed|PR \d+ (?:open|green|ready))\b/i;
+const READY_RE = /\b(?:returned|filed|proved|ready|landing|in review|reviewed|PR \d+)\b/i;
 const quietItem = w => ['idea', 'parked'].includes(laneGroup(w)) || ['parked', 'idea'].includes(w.status);
 const unownedItem = w => !w.holder || /^(?:the )?lead\b/i.test(w.holder);
 
@@ -383,10 +383,10 @@ export function leadStillLines(work, cfg, now, L = null, landed = new Set(), {la
   const inScope = w => (!lane || (w.meta?.lane || '') === lane.id) && (!holder || matchesHolder(w, holder));
   const allReady = work.filter(w => !w.id.startsWith('job-') && !CLOSED_STATUSES.has(w.status) && !quietItem(w) && !landed.has(w.id) && READY_RE.test(`${w.status} ${w.next}`) && age(w) > DAY).sort((a, b) => age(b) - age(a));
   const allStill = work.filter(w => !w.id.startsWith('job-') && !CLOSED_STATUSES.has(w.status) && !quietItem(w) && lead.test(w.holder || '') && age(w) > STILL).sort((a, b) => age(b) - age(a));
-  const ready = lane || holder ? allReady.filter(inScope) : allReady;
+  const ready = [...allReady.filter(inScope), ...allReady.filter(w => !inScope(w))];
   const still = lane || holder ? allStill.filter(inScope) : allStill;
   const n = L ? 4 : 10, out = [];
-  if (ready.length) out.push(`READY BUT NOT LANDED ${ready.length} (no real progress for a day; land it or say what stops it; oldest first): ${ready.slice(0, n).map(w => `${w.id.slice(0, 40)} [${clip(w.holder || 'NO OWNER', 12)}] (${formatAge(age(w))})`).join(', ')}${ready.length > n ? `, + ${ready.length - n} more` : ''}`);
+  if (ready.length) out.push(`READY BUT NOT LANDED ${ready.length} (every lane, finished and not parked, no real progress for a day; land it or say what stops it; this lane first): ${ready.slice(0, n).map(w => `${w.id.slice(0, 40)} [${clip(w.holder || 'NO OWNER', 12)}] (${formatAge(age(w))})`).join(', ')}${ready.length > n ? `, + ${ready.length - n} more` : ''}`);
   if (still.length) out.push(`THE LEAD HOLDS ${still.length} ITEMS UNMOVED 6 HOURS (move, hand on or drop each; oldest first): ${still.slice(0, n).map(w => `${w.id.slice(0, 40)} (${formatAge(age(w))})`).join(', ')}${still.length > n ? `, + ${still.length - n} more` : ''}`);
   return out;
 }

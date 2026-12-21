@@ -68,6 +68,15 @@ describe('recall: no work is lost', () => {
     assert.doesNotMatch(line, /fresh-return/);
     assert.deepEqual(leadStillLines([w], cfg, now, null, new Set(['rewrite'])), [], 'reconcile found it home');
   });
+
+  it('names finished work from every lane, a PR waiting on a holder who left included, this lane first', () => {
+    const other = item('speed-pr', {status: 'returned: PR 895', holder: 'LH7 (session_gone)', updated: '2026-12-16 10:00 UTC', meta: {lane: 'app'}});
+    const mine = item('mine', {status: 'open', next: 'PR 12 green, to land', updated: '2026-12-17 10:00 UTC', meta: {lane: 'jxl'}});
+    const parked = item('parked-pr', {status: 'parked', next: 'PR 3', updated: '2026-12-10 10:00 UTC', meta: {lane: 'app'}});
+    const [line] = leadStillLines([other, mine, parked], cfg, now, null, new Set(), {lane: {id: 'jxl'}});
+    assert.match(line, /^READY BUT NOT LANDED 2 .*mine .*speed-pr \[LH7/);
+    assert.doesNotMatch(line, /parked-pr/);
+  });
 });
 
 it('records committed here and never pushed are named once they are half an hour old', () => {
