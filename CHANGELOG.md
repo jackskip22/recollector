@@ -1,5 +1,9 @@
 # Changelog
 
+## 3.0.1 (2026-12-21)
+
+- The repository no longer holds the 27 modules 3.0.0 replaced; the npm package never had them.
+
 ## 3.0.0 (2026-12-21)
 
 - Smaller and simpler: 16 modules where there were 41, still with no dependencies. Mail, packets, returns, landing,
