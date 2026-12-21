@@ -182,7 +182,7 @@ describe('Recollector 2.0 item 6a: recollector return', () => {
 
     const out = runCli(root, ['return', zipPath, 'PKT-BASE']).stdout;
     const todayCompact = new Date().toISOString().slice(0, 10).replaceAll('-', '');
-    const expectedBranch = `carbon/pkt-base-return-${todayCompact}`;
+    const expectedBranch = `returns/pkt-base-return-${todayCompact}`;
 
     assert.match(out, new RegExp(expectedBranch));
     assert.match(out, /browser smoke test/);
@@ -235,7 +235,7 @@ describe('Recollector 2.0 item 6a: recollector return', () => {
     assert.match(out, /CHECK PASS pkg-smoke/i);
 
     const todayCompact = new Date().toISOString().slice(0, 10).replaceAll('-', '');
-    const expectedBranch = `carbon/pkt-lint-return-${todayCompact}`;
+    const expectedBranch = `returns/pkt-lint-return-${todayCompact}`;
     assert.ok(git(bare, ['rev-parse', '--verify', `refs/heads/${expectedBranch}`]).trim());
 
     const itemText = readFileSync(join(root, 'records', 'work', 'packet-pkt-lint.md'), 'utf8');
@@ -299,7 +299,7 @@ describe('Recollector 2.0 item 6a: recollector return', () => {
 
     const out1 = runCli(root, ['return', text1, 'PKT-TEXT']).stdout;
     const todayCompact = new Date().toISOString().slice(0, 10).replaceAll('-', '');
-    const br1 = `carbon/pkt-text-return-${todayCompact}`;
+    const br1 = `returns/pkt-text-return-${todayCompact}`;
     assert.match(out1, new RegExp(br1));
     assert.match(out1, /integration tests skipped/);
 

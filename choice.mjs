@@ -4,7 +4,7 @@ import {
   citedWords, clip, draftQuestions, escRegex, fail, findRecord, formatAge,
   formatList, getClockParts, gitStateFile, isRelayPrompt, loadDecisions, loadWords,
   loadWork, nowInZone, optionBody, optionText, parseList, parseTimestamp,
-  serializeFrontMatter, slugify, stampMs, writeFileAtomic, writeItem,
+  serializeFrontMatter, slugify, stampMs, withRecordsLock, writeFileAtomic, writeItem,
 } from './core.mjs';
 import {assertCites} from './cite.mjs';
 
@@ -225,20 +225,22 @@ export function cmdDecideChoice(root, cfg, flags, pos, writeSingleDecision) {
     return;
   }
 
-  const meta = {...item.meta};
-  delete meta.question;
-  delete meta.options;
-  delete meta.agent_note;
-  meta.answered = answerCite;
-  meta.words = formatList([...parseList(meta.words), ...personCites]);
-  meta.next = chose ? (openList.length ? `${chose} (left open: ${openList.join(', ')})` : chose) : `declined: ${notList.join(', ')}`;
-  if (meta.status === 'waiting on the owner') meta.status = 'running';
-  meta.updated = now.stamp;
-  const logLine = `- ${now.stamp}: answered (${answerCite}): ${summaryParts}`;
-  const rawBody = (item.body || '').trim();
-  const body = /^## Log\b/m.test(rawBody) ? `${rawBody}\n${logLine}` : `${rawBody ? `${rawBody}\n\n` : ''}## Log\n\n${logLine}`;
-  writeFileAtomic(item.absPath, serializeFrontMatter(meta, body, WORK_KEY_ORDER));
-  console.log(`closed question on ${meta.id}${matchedByTopic ? ' (matched by topic)' : ''} (answered ${answerCite})`);
+  withRecordsLock(root, () => {
+    const meta = {...item.meta};
+    delete meta.question;
+    delete meta.options;
+    delete meta.agent_note;
+    meta.answered = answerCite;
+    meta.words = formatList([...parseList(meta.words), ...personCites]);
+    meta.next = chose ? (openList.length ? `${chose} (left open: ${openList.join(', ')})` : chose) : `declined: ${notList.join(', ')}`;
+    if (meta.status === 'waiting on the owner') meta.status = 'running';
+    meta.updated = now.stamp;
+    const logLine = `- ${now.stamp}: answered (${answerCite}): ${summaryParts}`;
+    const rawBody = (item.body || '').trim();
+    const body = /^## Log\b/m.test(rawBody) ? `${rawBody}\n${logLine}` : `${rawBody ? `${rawBody}\n\n` : ''}## Log\n\n${logLine}`;
+    writeFileAtomic(item.absPath, serializeFrontMatter(meta, body, WORK_KEY_ORDER));
+    console.log(`closed question on ${meta.id}${matchedByTopic ? ' (matched by topic)' : ''} (answered ${answerCite})`);
+  });
 }
 
 function wordEpochMs(w, cfg, nowZ) {

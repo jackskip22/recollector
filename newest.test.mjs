@@ -3,7 +3,7 @@ import assert from 'node:assert/strict';
 import {mkdirSync, mkdtempSync, writeFileSync} from 'node:fs';
 import {join} from 'node:path';
 import {tmpdir} from 'node:os';
-import {newestLines, statusLines} from './newest.mjs';
+import {newestLines, statusLines} from './brief.mjs';
 
 const cfg = {recordsDir: 'records', timezone: 'UTC', views: [], areas: ['team'], raw: {}};
 function root() {
@@ -18,7 +18,7 @@ function root() {
 
 test("a brief that names a product shows his newest words on it first, a short status word on top, and no agent's words", () => {
   const lines = newestLines(root(), cfg, 'Video Shrinker for Android save');
-  assert.match(lines[0], /^HIS NEWEST WORDS ON VIDEO SHRINKER/);
+  assert.match(lines[0], /^OWNER NEWEST WORDS ON VIDEO SHRINKER/);
   assert.match(lines[1], /STATUS: "shrinker and opus both submitted to play now" \(2026-12-10#w-sub\)/);
   assert.match(lines[2], /w-old/);
   assert.equal(lines.length, 3);
@@ -27,7 +27,7 @@ test("a brief that names a product shows his newest words on it first, a short s
 
 test('his status word lists the open items of that product on the platform he names', () => {
   const lines = statusLines(root(), cfg, 'shrinker and opus both submitted to play now');
-  assert.match(lines[0], /^HE GAVE A STATUS FOR VIDEO SHRINKER/);
+  assert.match(lines[0], /^OWNER GAVE A STATUS FOR VIDEO SHRINKER/);
   assert.deepEqual(lines.slice(1).map(l => l.split(':')[0]), ['- vs-android-save']);
   assert.deepEqual(statusLines(root(), cfg, 'video shrinker save is still broken'), []);
 });

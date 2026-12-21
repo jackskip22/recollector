@@ -5,7 +5,8 @@ import {existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync}
 import {tmpdir} from 'node:os';
 import {dirname, join, resolve} from 'node:path';
 import {fileURLToPath} from 'node:url';
-import {beforeReport, loadConfig, loadWords} from './core.mjs';
+import {loadConfig, loadWords} from './core.mjs';
+import {beforeReport} from './before.mjs';
 import {attributions, checkCites, quoteFound} from './cite.mjs';
 
 const HERE = dirname(fileURLToPath(import.meta.url));

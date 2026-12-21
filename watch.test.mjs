@@ -6,6 +6,7 @@ import {tmpdir} from 'node:os';
 import {dirname, join, resolve} from 'node:path';
 import {fileURLToPath} from 'node:url';
 import {loadConfig, nowInZone, parseFrontMatter, serializeFrontMatter} from './core.mjs';
+import {nextDueMs} from './watch.mjs';
 
 const HERE = dirname(fileURLToPath(import.meta.url));
 const RECOLLECTOR = resolve(HERE, 'recollector.mjs');
@@ -57,6 +58,36 @@ describe('Item 4: built-in watch, session-start recovery, and board SILENT', () 
 
   afterEach(() => {
     rmSync(root, {recursive: true, force: true});
+  });
+
+  it('a timed duty lives in the records and falls due at its wall-clock time in the records\' zone', () => {
+    const perth = {timezone: 'Australia/Perth'};
+    const after = Date.UTC(2026, 11, 21, 10, 0);
+    assert.equal(nextDueMs(perth, '08:41', 86400000, after), Date.UTC(2026, 11, 22, 0, 41));
+    assert.equal(nextDueMs(perth, '18:30', 86400000, after), Date.UTC(2026, 11, 21, 10, 30));
+    assert.equal(nextDueMs(perth, '08:41', 3600000, after), Date.UTC(2026, 11, 21, 10, 41));
+
+    const addOut = runCli(root, ['watch', 'add', 'daily-read', '--at', '08:41', '--do', 'read the day\'s calls']).stdout;
+    assert.match(addOut, /watching daily-read \(time: 08:41, next \d{4}-\d{2}-\d{2} 08:41 UTC\)/);
+    assert.match(runCli(root, ['watch', 'list']).stdout, /daily-read: time 08:41 every 24 h, next .*: read the day's calls/);
+    assert.match(runCli(root, ['watch', '--once']).stdout, /No watch moved/);
+
+    const file = join(root, 'records', 'watches.json');
+    const {watches} = JSON.parse(readFileSync(file, 'utf8'));
+    watches[0].baseline -= 86400000;
+    writeFileSync(file, JSON.stringify({watches}));
+    assert.match(runCli(root, ['watch', '--once']).stdout, /^DUE daily-read: due .* 08:41 UTC: read the day's calls/m);
+    assert.ok(JSON.parse(readFileSync(file, 'utf8')).watches[0].baseline > Date.now(), 'the duty re-arms for its next time');
+    assert.match(runCli(root, ['watch', '--once']).stdout, /No watch moved/);
+    runCli(root, ['watch', 'add', 'other', '--at', '09:00', '--do', 'another agent\'s duty']);
+    const both = JSON.parse(readFileSync(file, 'utf8'));
+    both.watches.find(w => w.name === 'other').baseline -= 86400000;
+    writeFileSync(file, JSON.stringify(both));
+    assert.match(runCli(root, ['watch', 'daily-read', '--once']).stdout, /No watch moved/, 'a named wait sees only its own watches');
+    assert.match(runCli(root, ['watch', '--once']).stdout, /^DUE other: /m);
+    runCli(root, ['watch', 'nobody', '--once'], {expectFail: true});
+    runCli(root, ['watch', 'add', 'bad', '--at', '25:00', '--do', 'x'], {expectFail: true});
+    runCli(root, ['watch', 'add', 'bad', '--at', '08:00'], {expectFail: true});
   });
 
   it('watch add then a commit on the watched branch makes watch exit within one poll and name the new tip', async () => {

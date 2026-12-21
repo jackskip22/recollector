@@ -3,7 +3,7 @@ import assert from 'node:assert/strict';
 import {mkdirSync, mkdtempSync, writeFileSync} from 'node:fs';
 import {join} from 'node:path';
 import {tmpdir} from 'node:os';
-import {recordsSize, sizeLines} from './size.mjs';
+import {recordsSize, sizeLines} from './burn.mjs';
 
 const cfg = {recordsDir: 'records', timezone: 'UTC', raw: {size: {decisions: 2}}};
 function root() {

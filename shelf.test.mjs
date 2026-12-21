@@ -3,7 +3,7 @@ import assert from 'node:assert/strict';
 import {existsSync, mkdirSync, mkdtempSync, readFileSync, writeFileSync} from 'node:fs';
 import {join} from 'node:path';
 import {tmpdir} from 'node:os';
-import {fromArchive, noteShown, readShelf, shelfLines, shelfPlan, tidyShelf} from './shelf.mjs';
+import {fromArchive, noteShown, readShelf, shelfLines, shelfPlan, tidyShelf} from './burn.mjs';
 
 const cfg = {recordsDir: 'records', timezone: 'UTC', raw: {shelf: {budget: 2, idleDays: 14, warmupDays: 7}}};
 const DAY = 864e5, now = Date.parse('2026-12-31T12:00:00Z');
@@ -81,9 +81,9 @@ test("an agent's rule lapses 14 days after the shelf first saw it, shown or not;
   const first = tidyShelf(r, cfg, {nowMs: now});
   assert.deepEqual(first.moved, []);
   assert.deepEqual([...readShelf(r, cfg).agent], [['agent', '2026-12-31']]);
-  assert.match(shelfLines(first.plan, [])[0], /^SHELF: 1 agent's rules carry no words that code can check are his\. Each lapses 14 days after the shelf first saw it \(first on 2027-01-15\)/);
+  assert.match(shelfLines(first.plan, [])[0], /^SHELF: 1 agent's rules carry no words that code can check are the person's\. Each lapses 14 days after the shelf first saw it \(first on 2027-01-15\)/);
   const later = tidyShelf(r, cfg, {nowMs: now + 15 * DAY});
-  assert.deepEqual(later.moved.map(m => [m.id, m.why])[0], ['agent', "an agent's rule, 14 days without his words"]);
+  assert.deepEqual(later.moved.map(m => [m.id, m.why])[0], ['agent', "an agent's rule, 14 days without the person's words"]);
   assert.ok(!later.moved.some(m => m.id === 'contract') && existsSync(join(r, 'records/decisions/contract.md')));
   assert.ok(!later.moved.some(m => m.id === 'backed' && /agent/.test(m.why)), 'his words make it an ordinary decision: only the idle rule applies');
 });
@@ -93,5 +93,5 @@ test('the cite review demotes a NOT and labels a PARTLY until the decision chang
   writeFileSync(join(r, 'records/cite-review.tsv'), '# reviewed 2026-12-11 13:25 AWST\nnot\tNOT\tno\npartly\tPARTLY\tmore\nchanged\tNOT\tfixed since\n');
   const {attribution, loadDecisions, loadWords} = await import('./core.mjs');
   const byCite = loadWords(r, cfg).byCite, label = Object.fromEntries(loadDecisions(r, cfg).items.map(d => [d.id, attribution(d, byCite)]));
-  assert.deepEqual(label, {changed: '', copied: 'his quote, copied by an agent', not: "agent's rule", partly: 'says more than his words', typed: ''});
+  assert.deepEqual(label, {changed: '', copied: 'their quote, copied by an agent', not: "agent's rule", partly: 'says more than their words', typed: ''});
 });

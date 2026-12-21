@@ -26,7 +26,9 @@ call the same commands.
 9. A check that fires on something that passed is a broken check: fix it, never answer it.
 10. Cite only what the person's words say. A rule you made is yours: write it without their cite. `recollector burn`
     flags a step whose cited words do not carry its rule, so a nearby message never becomes words put in their mouth.
-11. A wait is a background task that wakes you when it ends: `recollector mail watch <you>`, a branch watch, or a deploy
-    that watches in its own run. A process started detached wakes nobody, so a rollback or a reply can sit unseen.
+11. Keep every recurring duty and every wait in Recollector so any agent on any account can pick it up:
+    `recollector watch add <name> --at HH:MM --every 1d --do "<duty>"` for a recurring duty, `--branch`, `--mail`, or
+    `--run` for a wait, and `recollector watch <name>...` or `recollector mail watch <you>` as the background task that
+    wakes you when it fires. A process started detached wakes nobody, so a duty or reply can sit unseen.
 12. Share the records with `recollector push`. Two agents updating one item merge field by field, and push refuses a
     record left with conflict markers.

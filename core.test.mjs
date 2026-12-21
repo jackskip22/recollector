@@ -6,17 +6,19 @@ import {tmpdir} from 'node:os';
 import {dirname, join, resolve} from 'node:path';
 import {fileURLToPath} from 'node:url';
 import {
-  beforeReport, laneBoardFit, loadConfig, nowInZone, parseFrontMatter, printProcedure, proofsOnBranch,
-  readRecords, serializeFrontMatter, writeItem, yourMoves,
+  loadConfig, nowInZone, parseFrontMatter, printProcedure, proofsOnBranch,
+  readRecords, serializeFrontMatter, writeItem,
 } from './core.mjs';
-import {deployNotes, scanGates} from './plugins/deploy-notes.mjs';
+import {beforeReport} from './before.mjs';
+import {laneBoardFit} from './board.mjs';
+import {yourMoves} from './brief.mjs';
+import {deployNotes, evaluateCustomBudgets, healthRows, scanGates} from './health.mjs';
 import {
   buildPacket, fileReturn, isSharedZipOnMachine, packetBoardLines, packetLaunchState,
   parseSharedSent, recordSharedSent, sentPacketStatuses, sharedZipStatuses,
-} from './plugins/packets.mjs';
+} from './deliver.mjs';
 import {BILLING_GUARD_MATCHER, billingGuardResponse, checkBillingGuard} from './plugins/billing-guard.mjs';
-import {evaluateCustomBudgets, healthRows} from './plugins/budgets.mjs';
-import {cmdMail, mailAlertLines, mailConfig} from './plugins/mail.mjs';
+import {cmdMail, mailAlertLines, mailConfig} from './mail.mjs';
 
 const HERE = dirname(fileURLToPath(import.meta.url));
 const RECOLLECTOR = resolve(HERE, 'recollector.mjs');
@@ -49,40 +51,35 @@ describe('Recollector 2 architecture and core rules', () => {
     rmSync(root, {recursive: true, force: true});
   });
 
-  it('keeps core.mjs under 1,500 lines with zero dependencies and zero plug-in imports', () => {
-    const coreSrc = readFileSync(join(HERE, 'core.mjs'), 'utf8');
-    const lineCount = coreSrc.split('\n').length - (coreSrc.endsWith('\n') ? 1 : 0);
-    assert.ok(lineCount < 1500, `expected core.mjs under 1,500 lines, got ${lineCount}`);
-    const imports = [...coreSrc.matchAll(/^\s*import\s+[\s\S]*?from\s+['"]([^'"]+)['"]/gm)].map(m => m[1]);
-    assert.ok(imports.length > 0);
-    const coreSiblings = new Set(['./cite.mjs', './choice.mjs', './jobs-view.mjs', './park-topics.mjs', './recall.mjs']);
-    for (const spec of imports) {
-      assert.ok(spec.startsWith('node:') || coreSiblings.has(spec), `core.mjs must only import node:* builtins or core sibling modules, found "${spec}"`);
-    }
-    assert.doesNotMatch(coreSrc, /import\s*\(/, 'core.mjs must never dynamically import plug-ins');
-    for (const sib of ['cite.mjs', 'choice.mjs', 'jobs-view.mjs', 'park-topics.mjs', 'recall.mjs']) {
-      const sibPath = join(HERE, sib);
-      if (!existsSync(sibPath)) continue;
-      const sibSrc = readFileSync(sibPath, 'utf8');
-      for (const m of sibSrc.matchAll(/^\s*import\s+[\s\S]*?from\s+['"]([^'"]+)['"]/gm)) {
-        assert.ok(m[1].startsWith('node:') || m[1] === './core.mjs' || coreSiblings.has(m[1]), `core module ${sib} must only import node:* or core modules, found "${m[1]}"`);
+  it('keeps the 14 core modules + 2 bindings clean, dependency-free, and smaller than baseline', () => {
+    const coreFiles = [
+      'recollector.mjs', 'core.mjs', 'cite.mjs', 'choice.mjs', 'before.mjs', 'brief.mjs',
+      'board.mjs', 'watch.mjs', 'mail.mjs', 'reconcile.mjs', 'burn.mjs', 'health.mjs',
+      'deliver.mjs', 'merge-item.mjs',
+    ];
+    const bindingFiles = ['claude-code.mjs', 'billing-guard.mjs'];
+    const coreSet = new Set(coreFiles.map(f => `./${f}`));
+    let totalLines = 0;
+    for (const f of coreFiles) {
+      const src = readFileSync(join(HERE, f), 'utf8');
+      totalLines += src.split('\n').length - (src.endsWith('\n') ? 1 : 0);
+      const imports = [...src.matchAll(/^\s*import\s+[\s\S]*?from\s+['"]([^'"]+)['"]/gm)].map(m => m[1]);
+      for (const spec of imports) {
+        if (f === 'recollector.mjs' && spec.startsWith('./plugins/')) continue;
+        assert.ok(spec.startsWith('node:') || coreSet.has(spec), `core module ${f} must only import node:* or core modules, found "${spec}"`);
       }
-      assert.doesNotMatch(sibSrc, /import\s*\(/, `core module ${sib} must never dynamically import plug-ins`);
+      assert.doesNotMatch(src, /import\s*\(/, `core module ${f} must never dynamically import plug-ins`);
     }
-
-    for (const name of ['deploy-notes.mjs', 'packets.mjs', 'budgets.mjs', 'claude-code.mjs', 'mail.mjs', 'billing-guard.mjs']) {
+    for (const name of bindingFiles) {
       const src = readFileSync(join(HERE, 'plugins', name), 'utf8');
+      totalLines += src.split('\n').length - (src.endsWith('\n') ? 1 : 0);
       const plugImports = [...src.matchAll(/^\s*import\s+[\s\S]*?from\s+['"]([^'"]+)['"]/gm)].map(m => m[1]);
       for (const spec of plugImports) {
-        assert.ok(spec.startsWith('node:') || spec === '../core.mjs', `plugin ${name} may only import node:* or ../core.mjs, found "${spec}"`);
+        assert.ok(spec.startsWith('node:') || (spec.startsWith('../') && coreSet.has(spec.replace(/^\.\.\//, './'))), `binding ${name} may only import node:* or core modules, found "${spec}"`);
       }
-      if (name === 'mail.mjs') {
-        for (const m of src.matchAll(/import\(\s*['"]([^'"]+)['"]\s*\)/g)) {
-          assert.equal(m[1], '../mail.mjs', `mail plugin dynamic import must target ../mail.mjs, found "${m[1]}"`);
-        }
-      }
-      assert.doesNotMatch(src, /records\/(?:words|decisions|procedures|work)\b/, `plugin ${name} must read/write the five records only via core API`);
+      assert.doesNotMatch(src, /records\/(?:words|decisions|procedures|work)\b/, `binding ${name} must read/write records only via core API`);
     }
+    assert.ok(totalLines < 12468, `expected total source lines below 12,468 baseline, got ${totalLines}`);
   });
 
   it('exposes the small plug-in API (readRecords, writeItem, printProcedure) for all five records', () => {
@@ -411,11 +408,9 @@ describe('Recollector 2 architecture and core rules', () => {
     assert.match(runCli(root, ['install-hooks', '--settings', settingsOut, '--all']).stdout, /kept existing/);
   });
 
-  it('mail plug-in wraps tool/mail.mjs lazily and refuses until enabled', async () => {
+  it('mail is built into core by default, respects explicit opt-out, and init --with mail adds the guard workflow', async () => {
     git(root, ['init', '-q', '-b', 'main']);
-    assert.equal(mailConfig(loadConfig(root)), null);
-    await assert.rejects(() => cmdMail(root, loadConfig(root), ['list', 'lead']), /Enable mail/);
-    assert.deepEqual(await mailAlertLines(root, loadConfig(root)), []);
+    assert.ok(mailConfig(loadConfig(root))?.enabled);
 
     const initOut = runCli(root, ['init', '--with', 'mail']).stdout;
     assert.match(initOut, /\.github\/workflows\/recollector-mail-guard\.yml: created/);
@@ -426,6 +421,13 @@ describe('Recollector 2 architecture and core rules', () => {
     assert.match(runCli(root, ['mail', 'list', 'sync-lead']).stdout, new RegExp(dest.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')));
     assert.match(runCli(root, ['mail', 'read', dest]).stdout, /All green\./);
     assert.match(runCli(root, ['mail', 'done', dest]).stdout, /moved/);
+    assert.deepEqual(await mailAlertLines(root, loadConfig(root)), []);
+
+    const cfgPath = join(root, 'records', 'config.json');
+    const prevCfg = JSON.parse(readFileSync(cfgPath, 'utf8'));
+    writeFileSync(cfgPath, JSON.stringify({...prevCfg, mail: {enabled: false}}, null, 2));
+    assert.equal(mailConfig(loadConfig(root)).enabled, false);
+    await assert.rejects(() => cmdMail(root, loadConfig(root), ['list', 'lead']), /disabled/i);
     assert.deepEqual(await mailAlertLines(root, loadConfig(root)), []);
   });
 

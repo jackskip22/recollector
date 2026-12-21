@@ -87,7 +87,7 @@ test('burn --archive archives nothing without a named contradiction, or for seve
     assert.equal(cmdBurn(r, cfg, {archive: 'pictures-real,other', because: 'his newer word'}), 1);
   } finally { console.log = log; }
   assert.ok(existsSync(join(r, 'records/decisions/pictures-real.md')), 'still live');
-  assert.match(said.join('\n'), /No cite of his found is not a contradiction/);
+  assert.match(said.join('\n'), /No cite of their words found is not a contradiction/);
 });
 
 test('a decision whose cited words have no source, or whose subject his words carry, is not called wordless', () => {
@@ -99,9 +99,9 @@ test('a decision whose cited words have no source, or whose subject his words ca
   dec('tracer-curves', 'The tracer keeps curves smooth and closed', '');
   dec('lonely', 'Popups use a dotted outline', '');
   const why = id => burn(r, cfg).found.find(f => f.id === id)?.why.join(' ') || '';
-  assert.match(why('android-ten'), /may rest on his words: read 2026-12-16#w-a/);
-  assert.match(why('tracer-curves'), /may rest on his words/);
-  assert.match(why('lonely'), /no cite of his found: find his words for it and add the cite; it stands unless/);
+  assert.match(why('android-ten'), /may rest on their words: read 2026-12-16#w-a/);
+  assert.match(why('tracer-curves'), /may rest on their words/);
+  assert.match(why('lonely'), /no cite of their words found: find their words for it and add the cite; it stands unless/);
 });
 
 test('a step that cites his own words stands on them once the decision it carried is archived', () => {

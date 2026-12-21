@@ -4,7 +4,7 @@ import {mkdirSync, mkdtempSync, readFileSync, writeFileSync} from 'node:fs';
 import {join} from 'node:path';
 import {tmpdir} from 'node:os';
 import {execFileSync} from 'node:child_process';
-import {lostCites, procedureFaultLines, procedureFaults, procedureMatches, putStep, saysTerm} from './procedures.mjs';
+import {lostCites, procedureFaultLines, procedureFaults, procedureMatches, putStep, saysTerm} from './core.mjs';
 
 const cfg = {recordsDir: 'records', timezone: 'UTC', views: [], areas: ['team'], raw: {}};
 function repo() {

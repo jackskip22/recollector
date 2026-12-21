@@ -4,7 +4,7 @@ import {mkdirSync, mkdtempSync, writeFileSync} from 'node:fs';
 import {join} from 'node:path';
 import {tmpdir} from 'node:os';
 import {execFileSync} from 'node:child_process';
-import {forgetReads, historyFor, historyLines, jobText, runOnly} from './history.mjs';
+import {forgetReads, historyFor, historyLines, jobText, runOnly} from './brief.mjs';
 
 const cfg = {recordsDir: 'records', timezone: 'UTC', views: [], areas: ['team'], raw: {}};
 const NOW = Date.parse('2026-12-12T12:00:00Z');
@@ -158,9 +158,18 @@ test('his message that repeats a decision of an earlier day says so, once in ten
   writeFileSync(join(r, 'records/decisions/use-it-up.md'), '---\nid: use-it-up\ntitle: Never conserve the Antigravity quota: use it from 100 percent to 0 percent, no lane waits to save it\nstatus: live\nwords: 2026-12-11#w-a, 2026-12-15#w-b\nupdated: 2026-12-15 10:00 AWST\n---\n> "use it up"\n');
   const said = {prompt: 'never conserve the antigravity quota, use it from 100 percent to 0 percent, no lane waits'};
   const out = historyFor(r, cfg, said, {nowMs: NOW});
-  assert.match(out, /^SAID BEFORE[^\n]*\n- Never conserve the Antigravity quota[^\n]*\[use-it-up, his words 2 times, 2026-12-11 to 2026-12-15\]/);
+  assert.match(out, /^SAID BEFORE[^\n]*\n- Never conserve the Antigravity quota[^\n]*\[use-it-up, owner words 2 times, 2026-12-11 to 2026-12-15\]/);
   assert.doesNotMatch(historyFor(r, cfg, said, {nowMs: NOW + 60e3}), /SAID BEFORE/);
   assert.doesNotMatch(historyFor(r, cfg, {prompt: 'the tuner app hints'}, {nowMs: NOW + 20 * 60e3}), /SAID BEFORE/);
+});
+
+test('a message the lead sends on a subject a live decision settles shows the decision first, once in ten minutes', () => {
+  const r = root();
+  writeFileSync(join(r, 'records/decisions/traffic.md'), '---\nid: traffic\ntitle: ChatGPT traffic since 16 Dec is not a fault: the drop after it is one heavy user who stopped\nstatus: live\nwords: 2026-12-17#w-1\n---\n');
+  const send = {tool_name: 'mcp__claude-code-remote__send_message', tool_input: {message: 'Find why ChatGPT traffic dropped since 16 Dec: is it a fault or one heavy user who stopped?'}};
+  const out = historyFor(r, cfg, send, {nowMs: NOW});
+  assert.match(out, /^DECIDED BEFORE[^\n]*\n- ChatGPT traffic since 16 Dec is not a fault[^\n]*\[traffic\]/);
+  assert.doesNotMatch(historyFor(r, cfg, send, {nowMs: NOW + 60e3}), /DECIDED BEFORE/);
 });
 
 test('a command matches by what it runs, not by the here-document text it writes', () => {

@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
-import {typedWithUpload} from './upload.mjs';
+import {typedWithUpload} from './core.mjs';
 
 test('what he types in front of an upload is his, the pasted report is not', () => {
   assert.equal(typedWithUpload('@"/up/a-HONE-START-return-1.zip" Run Neon full-time, start an extra sonnet medium Neon runner.\n\n\n\nI\'ve completed the 05-HONE-START work packet.'), 'Run Neon full-time, start an extra sonnet medium Neon runner.');

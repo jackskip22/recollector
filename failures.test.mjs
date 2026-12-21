@@ -4,7 +4,7 @@ import {mkdtempSync} from 'node:fs';
 import {join} from 'node:path';
 import {tmpdir} from 'node:os';
 import {execFileSync} from 'node:child_process';
-import {errorLines, failureKind, noteFailure, sameFailureLines} from './failures.mjs';
+import {errorLines, failureKind, noteFailure, sameFailureLines} from './health.mjs';
 
 const repo = () => { const r = mkdtempSync(join(tmpdir(), 'fail-')); execFileSync('git', ['init', '-q', r]); return r; };
 const run = (out, description = 'Run the release') => ({tool_input: {command: 'bash release.sh', description}, tool_response: {stdout: out, stderr: ''}});

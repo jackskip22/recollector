@@ -5,7 +5,7 @@ import {tmpdir} from 'node:os';
 import {join} from 'node:path';
 import {describe, it} from 'node:test';
 import {nowInZone} from './core.mjs';
-import {heldBranches, leadStillLines, progressMs, recallLines, unpushedLines} from './recall.mjs';
+import {heldBranches, leadStillLines, progressMs, recallLines, unpushedLines} from './brief.mjs';
 
 const cfg = {timezone: 'UTC', tzLabel: 'UTC', raw: {}};
 const now = nowInZone(cfg, new Date('2026-12-18T12:00:00Z'));

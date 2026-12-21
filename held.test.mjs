@@ -5,7 +5,7 @@ import {tmpdir} from 'node:os';
 import {dirname, join, resolve} from 'node:path';
 import {describe, it} from 'node:test';
 import {fileURLToPath} from 'node:url';
-import {isOrder, matchingOrders, owedRules} from './held.mjs';
+import {isOrder, matchingOrders, owedRules} from './health.mjs';
 
 const HERE = dirname(fileURLToPath(import.meta.url));
 const RECOLLECTOR = resolve(HERE, 'recollector.mjs');

@@ -5,7 +5,7 @@ import {tmpdir} from 'node:os';
 import {dirname, join, resolve} from 'node:path';
 import {describe, it} from 'node:test';
 import {fileURLToPath} from 'node:url';
-import {focusStepSnippet} from './before-focus.mjs';
+import {focusStepSnippet} from './before.mjs';
 
 const HERE = dirname(fileURLToPath(import.meta.url));
 const RECOLLECTOR = resolve(HERE, 'recollector.mjs');
@@ -65,7 +65,7 @@ describe('before-focus: focused step reminders, public-only style reminders, IDF
       const cAllowance = word('always spend the full xenon quota from 100% down to 0% with no reserve');
       runCli(root, ['procedure', '--title', 'Xenon runners', '--when', 'xenon, quota, runner',
         '--body', '1. Check host health before starting work and read metrics directly, never forum posts. Rotate temporary logs cleanly after every completed job so disk usage remains low across the cluster.']);
-      runCli(root, ['decide', 'Xenon quota is always used from 100% to 0% with never a reserve percentage', '--name', 'xenon-use-to-zero', '--words', cAllowance, '--into', 'xenon-runners:1']);
+      runCli(root, ['decide', 'Xenon quota is always used from 100% to 0% with never a reserve percentage', '--name', 'xenon-use-to-zero', '--words', cAllowance, '--pin', '--into', 'xenon-runners:1']);
 
       for (let i = 1; i <= 20; i++) {
         runCli(root, ['decide', `General code free policy number ${i} about caps and limits`, '--name', `filler-${i}`, ...(i === 1 ? ['--pin'] : [])]);

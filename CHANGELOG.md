@@ -1,5 +1,19 @@
 # Changelog
 
+## 3.0.0 (2026-12-21)
+
+- Smaller and simpler: 16 modules where there were 41, still with no dependencies. Mail, packets, returns, landing,
+  budgets and deploy notes are built in; only the Claude Code hooks and the billing guard stay plug-ins.
+- Recurring duties live in the records: `watch add <name> --at HH:MM --every 1d --do "<duty>"`. `watch <name>...` wakes
+  an agent when its own duties fall due or its own branches and mail move, so no duty depends on one harness's scheduler.
+- The owner's words are captured from any harness transcript, messages typed mid-turn included, read only from where
+  the last read stopped, once each. A message holding a credential is never recorded.
+- Each agent sees its own work first: `board --holder`, `watch list --lane`, with everyone else's in one line.
+- A decision a procedure step already carries is archived as the step is written, and every write takes its time from
+  the clock, never from a flag.
+- Breaking: `plugins/mail.mjs`, `budgets.mjs`, `deploy-notes.mjs` and `packets.mjs` are gone (built in now). Return
+  branches default to the `returns` prefix; set `returns.branchPrefix` in `records/config.json` to keep another.
+
 ## 2.7.0 (2026-12-19)
 
 - `push` saves and shares the records in one step: renders the views, commits the records, HANDOFF.md and the views,

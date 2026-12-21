@@ -5,7 +5,7 @@ import {mkdirSync, mkdtempSync, rmSync, writeFileSync} from 'node:fs';
 import {tmpdir} from 'node:os';
 import {dirname, join, resolve} from 'node:path';
 import {fileURLToPath} from 'node:url';
-import {loadLines, todayLines, unmovedLines} from './today.mjs';
+import {loadLines, todayLines, unmovedLines} from './board.mjs';
 import {cachePath} from './reconcile.mjs';
 import {gitStateFile} from './core.mjs';
 
@@ -57,9 +57,9 @@ test('today places a 5-line UNMOVED block right under HE ASKED across all lanes 
   process.env.RECOLLECTOR_NOW = NOW_ISO;
   try {
     const lines = todayLines(root, cfg);
-    const iAsked = lines.findIndex(l => l.startsWith('HE ASKED'));
+    const iAsked = lines.findIndex(l => l.startsWith('OWNER ASKED'));
     const iUnmoved = lines.findIndex(l => l.startsWith('UNMOVED'));
-    const iStatus = lines.findIndex(l => l.startsWith('HIS STATUS WORDS'));
+    const iStatus = lines.findIndex(l => l.startsWith('OWNER STATUS WORDS'));
     assert.ok(iAsked >= 0 && iUnmoved > iAsked && iStatus > iUnmoved, lines.join('\n'));
     const block = lines.slice(iUnmoved, iStatus);
     assert.equal(block.length, 6, `header + 5 concrete lines:\n${block.join('\n')}`);

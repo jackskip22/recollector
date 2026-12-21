@@ -227,10 +227,12 @@ describe('recollector standalone CLI', () => {
     const out = runCmd(root, ['decide', 'Never deploy on a Friday', '--words', cite, '--into', 'deploy']).stdout;
     assert.match(out, /decided never-deploy-on-a-friday/);
     assert.match(out, /step 3 of procedure deploy holds it/);
+    assert.match(out, /archived decision never-deploy-on-a-friday \(carried whole by procedure deploy step 3\)/);
     const proc = readFileSync(join(root, 'records', 'procedures', 'deploy.md'), 'utf8');
     assert.match(proc, new RegExp(`^3\\. Never deploy on a Friday\\. \\(${cite}\\)$`, 'm'));
     assert.match(proc, new RegExp(`^words: ${cite}$`, 'm'));
-    assert.match(readFileSync(join(root, 'records', 'decisions', 'never-deploy-on-a-friday.md'), 'utf8'), /never deploy on a Friday/);
+    assert.ok(!existsSync(join(root, 'records', 'decisions', 'never-deploy-on-a-friday.md')), 'carried-whole non-pinned decision is auto-archived');
+    assert.match(readFileSync(join(root, 'records', 'archive', 'decisions', 'never-deploy-on-a-friday.md'), 'utf8'), /never deploy on a Friday/);
     const cite2 = /recorded (\S+)/.exec(runCmd(root, ['word', 'never deploy on a weekend']).stdout)[1];
     assert.match(runCmd(root, ['decide', 'Deploy only on a weekday', '--words', cite2]).stdout, /HOW A JOB IS DONE\? [^\n]*--into deploy/);
   });
@@ -493,8 +495,6 @@ describe('recollector standalone CLI', () => {
     assert.match(readFileSync(join(root, 'HANDOFF.md'), 'utf8'), /xyzzy-handoff-only/);
     assert.match(runCmd(root, ['brief', 'xyzzy-handoff-only']).stdout, /0 live matches/);
 
-    assert.match(runCmd(root, ['mail', 'list', 'lead'], true).stderr, /Enable mail/);
-
     runCmd(root, ['init', '--mail']);
     const cfgMail = JSON.parse(readFileSync(join(root, 'records', 'config.json'), 'utf8'));
     assert.equal(cfgMail.mail.enabled, true);
@@ -504,6 +504,8 @@ describe('recollector standalone CLI', () => {
     const agentsMail = readFileSync(join(root, 'AGENTS.md'), 'utf8');
     assert.ok(agentsMail.startsWith('# Workspace rules\n\nKeep notes clear.\n'));
     assert.match(agentsMail, /recollector mail/);
+    writeFileSync(join(root, 'records', 'config.json'), JSON.stringify({...cfgMail, mail: {enabled: false}}, null, 2));
+    assert.match(runCmd(root, ['mail', 'list', 'lead'], true).stderr, /disabled/i);
   });
 
   it('records verbatim owner words using the clock and refuses invented times', () => {
@@ -530,17 +532,17 @@ describe('recollector standalone CLI', () => {
     }
   });
 
-  it('keeps abridged quotes and flag text verbatim and warns about an identical quote', () => {
+  it('keeps abridged quotes and flag text verbatim and records identical quotes idempotently', () => {
     assert.match(runCmd(root, ['word', '--help']).stdout, /use \.\.\. where you cut/);
     const quoted = ['word', '--context', 'editorial guide', 'keep', '--verbose', 'out', '... end with --quiet'];
     const first = runCmd(root, quoted).stdout.match(/recorded (\S+)/)[1];
-    assert.match(runCmd(root, quoted).stderr, /quote already recorded/);
+    const secondOut = runCmd(root, quoted).stdout;
+    assert.match(secondOut, new RegExp(`already recorded ${first.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')}`));
     runCmd(root, ['word', '--', '--date is an example']);
     const [day] = first.split('#');
     const words = readFileSync(join(root, 'records', 'words', `${day}.md`), 'utf8');
-    assert.equal(words.match(/> keep --verbose out \.\.\. end with --quiet/g).length, 2);
+    assert.equal(words.match(/> keep --verbose out \.\.\. end with --quiet/g).length, 1);
     assert.match(words, /> --date is an example/);
-    assert.match(runCmd(root, ['check']).stdout, /duplicate quote/);
   });
 
   it('creates and supersedes quoted decisions and refuses invented timestamps', () => {

@@ -4,7 +4,7 @@ import {execFileSync} from 'node:child_process';
 import {mkdirSync, mkdtempSync, rmSync, writeFileSync} from 'node:fs';
 import {tmpdir} from 'node:os';
 import {join} from 'node:path';
-import {healthLines, integratorBrief, newestWordDate, recordHealth, vanishedWork} from './record-health.mjs';
+import {healthLines, integratorBrief, newestWordDate, recordHealth, vanishedWork} from './health.mjs';
 import {nowInZone} from './core.mjs';
 
 const cfg = {recordsDir: 'records', timezone: 'UTC', tzLabel: 'UTC', views: [], areas: ['team'], raw: {}};
@@ -32,11 +32,11 @@ test('a healthy record says so in one line, and an overtaken record is named wit
   const lines = healthLines(root, cfg, {now, rec: null, loose: 0});
   assert.match(lines[0], /^RECORD HEALTHY: 2 open, 0 with no holder, 0 loose branches, 0 in the backlog/);
   const stale = lines.join('\n');
-  assert.match(stale, /HIS WORDS OLDER THAN 7 DAYS \(1\)/);
+  assert.match(stale, /OWNER WORDS OLDER THAN 7 DAYS \(1\)/);
   assert.match(stale, /the newer one wins: rewrite it citing them/);
   assert.match(stale, /Finding no newer words is not a contradiction: it stands/);
-  assert.match(stale, /Never put an overtaken record to him as a question/);
-  assert.match(stale, /- johans-key: his last word 2026-12-02 \(14d ago\), and it waits on him/);
+  assert.match(stale, /Never put an overtaken record to the owner as a question/);
+  assert.match(stale, /- johans-key: last word 2026-12-02 \(14d ago\), and it waits on the owner/);
   assert.doesNotMatch(stale, /- fresh:|closed-old/);
 });
 
@@ -44,7 +44,7 @@ test('past a limit the top line says the record is out of hand and names the int
   const root = fixture({backlog: 3, noHolder: true});
   const [first, fix] = healthLines(root, cfg, {now, rec: null, loose: 25});
   assert.equal(first, 'RECORD OUT OF HAND: 1 open with no holder, 25 branches no record holds, 3 in the backlog (3 open).');
-  assert.match(fix, /send an integrator now \(Opus medium; Sonnet medium if it is not urgent\).*recollector integrator/);
+  assert.match(fix, /start an integrator session now.*recollector integrator/);
   assert.deepEqual(recordHealth(root, {...cfg, raw: {health: {loose: 30, backlog: 5}}}, {now, rec: null, loose: 25}).over, ['noHolder']);
 });
 
@@ -53,9 +53,9 @@ test('the integrator brief carries the counts, the newer-word rule and the overt
   assert.match(brief, /3 open items|2 open items/);
   assert.match(brief, /4 branches no record holds, 2 in the backlog/);
   assert.match(brief, /the newer one wins/);
-  assert.match(brief, /Not finding his words is never a reason to archive, close or rewrite anything/);
+  assert.match(brief, /Not finding words is never a reason to archive, close or rewrite anything/);
   assert.match(brief, /Never delete a record file by hand/);
-  assert.match(brief, /- johans-key \(his last word 2026-12-02, waits on him\)/);
+  assert.match(brief, /- johans-key \(last word 2026-12-02, waits on the owner\)/);
 });
 
 test('a work item deleted by hand with no line anywhere is named as vanished; one closed or merged is not', () => {

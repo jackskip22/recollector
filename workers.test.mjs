@@ -167,7 +167,7 @@ test('TEAM and IDLE read one source: a worker given a job in the last 2h is idle
 });
 
 test('work held by a worker no longer on the roster is named at once, and listed others and their patterns are not', async () => {
-  const {orphanLines} = await import('./recall.mjs');
+  const {orphanLines} = await import('./brief.mjs');
   const root = mkdtempSync(join(tmpdir(), 'orphans-'));
   mkdirSync(join(root, 'records'), {recursive: true});
   writeFileSync(join(root, 'records', 'workers.json'), JSON.stringify({others: ['jxl-lead', 'jb*'], workers: [{id: 'LH4', session: 's1'}]}));

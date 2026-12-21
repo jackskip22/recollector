@@ -24,10 +24,9 @@ checkout in every command, quoting a path with spaces, for example `npx recollec
 The send hook's matcher names Claude Code's sending tools (`SendUserFile`, a remote session's `send_message` and
 `create_session`). Add any other tool your harness uses to send something out.
 
-The prompt, send, and stop commands read the harness event as JSON from stdin. Empty prompts and slash commands are skipped. A send that
-breaks a rule returns a JSON denial. Fix the draft, or run `before <file> --ok "<why it obeys>"` for a real exception to stamp a
-compliant draft. A send that breaks no rule goes through at once, silently: the hook never stops an obeying send to show reminders
-or procedure lines. The hook communicates a denial in JSON while exiting 0.
+The prompt, send, and stop commands read the harness event as JSON from stdin. Empty prompts, slash commands, harness notices, compaction summaries, tool results, and messages containing credentials are skipped whole. Every hook event (`prompt`, `pre`, `tool`, `send`, `stop`, and `history`) also syncs newly appended user messages and mid-turn queued messages from `transcript_path` silently and idempotently, tracking the byte offset in a temp-dir cursor file outside the records and starting over if the file shrinks. When lanes in `records/config.json` pin `session_*` holders, only a lane-holding session captures words. Set `RECOLLECTOR_NO_CAPTURE=1` in any worker or subagent session to disable capture explicitly.
+
+A send that breaks a rule returns a JSON denial. Fix the draft, or run `before <file> --ok "<why it obeys>"` for a real exception to stamp a compliant draft. A send that breaks no rule goes through at once, silently: the hook never stops an obeying send to show reminders or procedure lines. The hook communicates a denial in JSON while exiting 0.
 
 The stop hook reads `transcript_path` from the event. A `before` tool call counts only after the latest user message, while
 tool results keep the current turn open. A reply that breaks no rule is silent. It also stays silent
