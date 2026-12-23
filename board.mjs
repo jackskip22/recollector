@@ -1,22 +1,12 @@
 import {existsSync, readFileSync} from 'node:fs';
-import {basename, join, relative} from 'node:path';
-import {
-  BOARD_BUDGET_BYTES, CLOSED_STATUSES, COMMON, appendRowAtomic, clip, draftQuestions,
-  extractCitedWordIds, fail, formatAge, gitStateFile, isLiveWork, isPersonWords, isRelayPrompt,
-  jobBoardLines, jobLines, laneConfig, laneGoals, laneGroup, laneItems, laneLogFile,
-  laneWordsMatch, latestItemTimestamp, loadDecisions, loadProcedures, loadWords, loadWork,
-  matchesHolder, nowInZone, optionText, parkedTopicsLine, parseList, parseTimestamp, posix,
-  procedureFaultLines, proofsOnBranch, readMyLane, readRecords, shortStamp, splitProseSentences,
-  stampMs, withRecordsLock, writeItem,
-} from './core.mjs';
+import {basename, join} from 'node:path';
+import {BOARD_BUDGET_BYTES, CLOSED_STATUSES, COMMON, appendRowAtomic, clip, extractCitedWordIds, fail, formatAge, gitStateFile, isLiveWork, isPersonWords, isRelayPrompt, jobBoardLines, laneConfig, laneGoals, laneGroup, laneItems, laneLogFile, laneWordsMatch, latestItemTimestamp, loadDecisions, loadProcedures, loadWords, loadWork, matchesHolder, nowInZone, optionText, parkedTopicsLine, parseList, parseTimestamp, proofsOnBranch, readRecords, shortStamp, stampMs, withRecordsLock, writeItem, fetchProofs, activeMission, readCache} from './core.mjs';
 import {choiceBoardLines, markLeftOpenShown} from './choice.mjs';
 import {
   buildTagCounts, cleanBranchRef, compileTokenMatcher, formatRunOneLine, itemMatchTokens,
   listMailEntries, listReturnEntries, loadRuns, scanGitRefs,
 } from './watch.mjs';
-import {incomingLines, keepOpen, readCache} from './reconcile.mjs';
-import {healthLines} from './health.mjs';
-import {formatYourMove, landedIds, leadStillLines, orphanLines, unpushedLines, yourMoves} from './brief.mjs';
+import {formatYourMove, unpushedLines, yourMoves} from './brief.mjs';
 
 const DAY = 24 * 3600e3;
 const LANE_STALE_HOURS = {flight: 6, waiting: 24};
@@ -112,137 +102,6 @@ export function noteRepeats(root, cfg, input) {
 }
 
 
-const IDLE_MS = 2 * 3600e3;
-const rosterFile = (root, cfg) => join(root, cfg.recordsDir, 'workers.json');
-const workerLogFile = (root, cfg) => join(root, cfg.recordsDir, 'lanes', 'workers.tsv');
-
-export function loadRosterDetailed(root, cfg) {
-  const file = rosterFile(root, cfg);
-  if (!existsSync(file)) return {lane: '', workers: [], others: [], error: null};
-  try {
-    const raw = JSON.parse(readFileSync(file, 'utf8'));
-    if (!raw || typeof raw !== 'object' || Array.isArray(raw)) return {lane: '', workers: [], others: [], error: 'workers.json must be a JSON object'};
-    const workers = (raw.workers || []).filter(w => w && w.id).map(w => ({id: String(w.id), session: String(w.session || ''), slots: (w.slots || []).map(String), mail: [String(w.mail || w.id).toLowerCase()]}));
-    return {lane: String(raw.lane || ''), workers, others: (raw.others || []).map(s => String(s).toLowerCase()), error: null};
-  } catch (err) {
-    return {lane: '', workers: [], others: [], error: `invalid JSON in ${posix(relative(root, file))}: ${err.message}`};
-  }
-}
-
-export function loadRoster(root, cfg, parseErrors = null) {
-  const res = loadRosterDetailed(root, cfg);
-  if (res.error) parseErrors?.push({file: posix(relative(root, rosterFile(root, cfg))), error: res.error});
-  return {lane: res.lane, workers: res.workers, others: res.others};
-}
-
-export function logWorker(root, cfg, id, kind, note = '') {
-  withRecordsLock(root, () => {
-    const nowZ = nowInZone(cfg);
-    appendRowAtomic(workerLogFile(root, cfg), `${nowZ.stamp}\t${nowZ.epochMs}\t${id}\t${kind}\t${clip(String(note).replace(/[\t\r\n]+/g, ' '), 120)}`);
-  });
-}
-
-export function noteWorkerJob(root, cfg, input) {
-  if (!/send_message$/.test(String(input?.tool_name || ''))) return;
-  const session = String(input.tool_input?.session_id || ''), w = session && loadRoster(root, cfg).workers.find(x => x.session === session);
-  if (w) logWorker(root, cfg, w.id, 'job', input.tool_input?.message || '');
-}
-
-export function noteWorkerWord(root, cfg, text) {
-  const roster = loadRoster(root, cfg).workers;
-  for (const m of String(text || '').matchAll(/<cross-session-message\s+from-session="([^"]+)"/g)) {
-    const w = roster.find(x => x.session === m[1]);
-    if (w) logWorker(root, cfg, w.id, 'word', 'relayed message');
-  }
-}
-
-export function cmdWorker(root, cfg, pos) {
-  const [id, kind, ...note] = pos, want = String(id || '').toLowerCase(), {workers} = loadRoster(root, cfg);
-  const name = workers.find(x => x.id.toLowerCase() === want)?.id || workers.flatMap(x => x.slots).find(s => s.toLowerCase() === want);
-  if (!name || !['job', 'word'].includes(kind)) fail(`usage: recollector worker <id or slot on ${cfg.recordsDir}/workers.json> job|word [note]`);
-  logWorker(root, cfg, name, kind, note.join(' '));
-  console.log(`${name}: ${kind} recorded`);
-}
-
-export function workerStates(root, cfg, {cache = null} = {}) {
-  const {workers} = loadRoster(root, cfg);
-  if (!workers.length) return [];
-  const units = workers.flatMap(w => [{...w, slot: false}, ...w.slots.map(s => ({id: s, session: '', slots: [], mail: [s.toLowerCase()], parent: w.id, slot: true}))]);
-  const last = new Map(units.map(u => [u.id, {job: 0, word: 0}]));
-  if (existsSync(workerLogFile(root, cfg))) for (const line of readFileSync(workerLogFile(root, cfg), 'utf8').split('\n')) {
-    const [, ms, id, kind] = line.split('\t'), s = last.get(id);
-    if (s && (kind === 'job' || kind === 'word')) s[kind] = Math.max(s[kind], Number(ms) || 0);
-  }
-  const entries = cache?.mailEntries ?? listMailEntries(root, cfg);
-  for (const e of entries) {
-    const to = String(e.path || '').split('/').slice(-2)[0].toLowerCase(), base = String(e.base || '').toLowerCase();
-    for (const u of units) {
-      const from = u.mail.some(id => new RegExp(`^\\d{8}t\\d{4,6}z-${id}-`).test(base)), s = last.get(u.id);
-      if (from) s.word = Math.max(s.word, e.epochMs || 0);
-      else if (u.mail.includes(to)) s.job = Math.max(s.job, e.epochMs || 0);
-    }
-  }
-  return units.map(u => ({...u, ...last.get(u.id)}));
-}
-
-const lastBusy = u => (u.slot ? Math.max(u.job, u.word) : u.job);
-const countsUnit = u => u.slot || !u.slots.length;
-const agoH = (ms, now) => `${Math.max(1, Math.round((now - ms) / 3600e3))}h ago`;
-const unitName = u => (u.slot ? `${u.id} (${u.parent})` : u.id);
-
-export function idleWorkers(root, cfg, {cache = null, olderThanMs = IDLE_MS} = {}) {
-  const now = nowInZone(cfg).epochMs;
-  return workerStates(root, cfg, {cache}).filter(u => countsUnit(u) && now - lastBusy(u) > olderThanMs);
-}
-
-export function idleLine(w, now) {
-  return `${w.slot ? `${w.id} (${w.parent})` : `${w.id}${w.slots.length ? ` (${w.slots.join(', ')})` : ''}`}: ${w.job ? `last job ${agoH(w.job, now)}` : 'no job on record'}, ${w.word ? `last word ${agoH(w.word, now)}` : 'no word on record'}`;
-}
-
-export function idleTopLines(root, cfg, {lane = null, cache = null} = {}) {
-  const roster = loadRoster(root, cfg);
-  if (!roster.workers.length || (lane && roster.lane && roster.lane !== lane.id)) return [];
-  const now = nowInZone(cfg).epochMs, idle = idleWorkers(root, cfg, {cache});
-  if (!idle.length) return [];
-  return [`IDLE (${idle.length} with no job from the lead for over ${IDLE_MS / 3600e3}h: give ${idle.length === 1 ? 'it' : 'each'} a job now, then recollector worker <id> job):`,
-    ...idle.map(u => `- IDLE ${unitName(u)}: ${lastBusy(u) ? `no ${u.slot ? 'mail' : 'job'} for ${Math.max(1, Math.round((now - lastBusy(u)) / 3600e3))}h` : `no ${u.slot ? 'mail' : 'job'} on record`}`)];
-}
-
-export function idleHookLines(root, cfg) {
-  const roster = loadRoster(root, cfg), mine = readMyLane(root);
-  return !roster.workers.length || !mine || (roster.lane && roster.lane !== mine) ? [] : idleTopLines(root, cfg);
-}
-
-function unlistedSenders(cfg, roster, entries, now) {
-  const known = new Set([...roster.workers.flatMap(w => [w.id.toLowerCase(), ...w.mail, ...w.slots.map(s => s.toLowerCase())]), ...roster.others, 'all',
-    String(cfg.raw?.mail?.inbox || 'lead').toLowerCase(), ...Object.keys(cfg.raw?.lanes || {}).map(l => l.toLowerCase())]);
-  const out = new Set();
-  for (const e of entries) {
-    if (now - (e.epochMs || 0) > 48 * 3600e3 || !String(e.base || '').toLowerCase().endsWith('.md')) continue;
-    const from = /^\d{8}t\d{4,6}z-([a-z0-9]+)-/.exec(String(e.base || '').toLowerCase())?.[1];
-    if (from && !known.has(from)) out.add(from);
-  }
-  return [...out].sort();
-}
-
-export function teamBlock(root, cfg, {cache = null} = {}) {
-  const roster = loadRoster(root, cfg);
-  if (!roster.workers.length) return null;
-  const now = nowInZone(cfg).epochMs, entries = cache?.mailEntries ?? listMailEntries(root, cfg);
-  const states = workerStates(root, cfg, {cache: {mailEntries: entries}}), idle = states.filter(u => countsUnit(u) && now - lastBusy(u) > IDLE_MS);
-  const lines = [`TEAM (${roster.workers.length} on ${cfg.recordsDir}/workers.json${idle.length ? `, ${idle.length} idle over ${IDLE_MS / 3600e3}h: give ${idle.length === 1 ? 'it' : 'each'} a job now` : ''}):`,
-    ...idle.map(w => `- IDLE ${idleLine(w, now)}`), ...states.filter(w => !idle.includes(w)).map(w => `- ${idleLine(w, now)}`)];
-  const un = unlistedSenders(cfg, roster, entries, now);
-  if (un.length) lines.push(`- NOT ON THE ROSTER: ${un.join(', ')} ${un.length === 1 ? 'mails' : 'mail'} the team (last 48h). Add ${un.length === 1 ? 'it' : 'each'} to ${cfg.recordsDir}/workers.json, or to its others list`);
-  return lines;
-}
-
-export function teamBoardLines(root, cfg, {lane = null, cache = null} = {}) {
-  const roster = loadRoster(root, cfg);
-  return !roster.workers.length || (lane && roster.lane && roster.lane !== lane.id) ? [] : (teamBlock(root, cfg, {cache}) || []);
-}
-
-
 export function laneLine(w, cfg, nowZ, compact = false, L = compact ? BOARD_LEVELS[0] : null, proofHit = null) {
   const ms = stampMs(w.updated, cfg, nowZ), age = ms ? nowZ.epochMs - ms : 0, group = laneGroup(w);
   const dueTs = w.due ? parseTimestamp(w.due, nowZ.offsetMs, cfg.timezone) : null, pastDue = Boolean(dueTs && dueTs.epochMs < nowZ.epochMs && !['parked', 'idea'].includes(group));
@@ -263,18 +122,17 @@ export function laneBoard(root, cfg, lane, {compact = false, level = 0, holder =
   const L = compact ? BOARD_LEVELS[level] : null, nowZ = nowInZone(cfg), out = [];
   const wordsData = pre?.wordsData || loadWords(root, cfg), {byCite, allEntries} = wordsData;
   const work = pre?.work || loadWork(root, cfg).items, decisions = pre?.decisions || loadDecisions(root, cfg).items;
-  if (hooks?.boardIdleLines) out.push(...hooks.boardIdleLines(root, cfg, {lane, holder, compact, cache: pre?.topCache || null}));
-  const scopeTitle = holder ? `holder ${holder}` : lane ? `lane ${lane.id}, ${lane.holder || 'the lead'}` : 'project overview';
+  const scopeTitle = holder ? `holder ${holder}` : lane ? `lane ${lane.id}, ${clip((lane.holder || 'the lead').replace(/\s*[(;][\s\S]*$/, ''), 60)}` : 'project overview';
   out.push(lane ? `BOARD: ${lane.name} (${scopeTitle}), ${nowZ.stamp}` : `BOARD: ${scopeTitle}, ${nowZ.stamp}`);
-  if (hooks?.boardHeadLines) out.push(...hooks.boardHeadLines(root, cfg, {lane, holder, compact, cache: pre?.topCache || null}));
+  if (hooks?.boardHeadLines) out.push(...hooks.boardHeadLines(root, cfg, {full: !compact, wordsData, work, lane}));
   const moves = yourMoves(work, cfg, nowZ, lane), moveIds = new Set(moves.map(w => w.id));
   if (moves.length) {
     const maxM = L ? Math.max(L.other, 4) : Infinity;
     out.push(`YOUR MOVES (${moves.length}):`);
     for (const w of moves.slice(0, maxM)) out.push(formatYourMove(w, cfg, nowZ, L));
     if (moves.length > maxM) out.push(`  + ${moves.length - maxM} more: recollector board${lane ? ` ${lane.id}` : ''}`);
-  } else out.push('YOUR MOVES (0): none');
-  out.push(...unpushedLines(root, cfg), ...orphanLines(root, cfg, work, L, {lane}), ...leadStillLines(work, cfg, nowZ, L, landedIds(root), {lane, holder}));
+  }
+  out.push(...unpushedLines(root, cfg));
   if (lane) {
     const goal = laneGoals(lane).map(g => ({...g, w: byCite.get(g.cite)})).filter(g => g.w);
     if (goal.length) {
@@ -291,6 +149,19 @@ export function laneBoard(root, cfg, lane, {compact = false, level = 0, holder =
       for (const {w} of recent) out.push(`- ${shortStamp(w.time || w.date)}: "${clip(w.quote.replace(/\s+/g, ' '), L ? L.wordLen : 260)}"${w.note || cited.has(w.cite) ? '' : ` [ON NO ITEM: item open or update --note ${w.cite}, or decide --words ${w.cite}]`}`);
     }
   }
+  const corrupt = wordsData.parseErrors.length + loadWork(root, cfg).parseErrors.length + loadDecisions(root, cfg).parseErrors.length;
+  if (corrupt) out.push(`CORRUPT RECORDS (${corrupt}): run \`recollector check\` to see and fix them.`);
+  const parkedTopics = parkedTopicsLine(root, cfg, loadWork(root, cfg).items);
+  if (!lane && parkedTopics) out.push(parkedTopics);
+  if (!lane) {
+    const fund = readRecords(root, cfg, 'fundamentals'), mission = activeMission(decisions, byCite, cfg);
+    if (fund.length) out.push('FUNDAMENTALS (this project):', ...fund.map((l, i) => `${i + 1}. ${l}`));
+    if (mission) out.push(clip(mission.title.replace(/^MISSION:?\s*/i, 'MISSION: '), 300));
+    const newest = allEntries.filter(w => isPersonWords(w)).sort((a, b) => stampMs(b.time, cfg, nowZ) - stampMs(a.time, cfg, nowZ)).slice(0, 8);
+    if (newest.length) out.push("THE PERSON'S NEWEST WORDS:", ...newest.map(w => `- ${shortStamp(w.time || w.date)}: "${clip(w.quote.replace(/\s+/g, ' '), 200)}"`));
+  }
+  const sent = tsv(join(root, cfg.recordsDir, 'shipped.tsv')).filter(([st, , , home]) => home !== 'the person' && nowZ.epochMs - stampMs(st, cfg, nowZ) < 24 * 3600000);
+  if (sent.length) out.push(`SHIPPED (24h, ${sent.length}):`, ...sent.slice(-6).map(([st, what]) => `- ${shortStamp(st)} ${clip(what, L ? L.title : 110)}`));
   const choice = choiceBoardLines(root, cfg, work, wordsData, decisions, lane, nowZ, compact, L, recordLeftOpen);
   const re = lane ? laneWordsMatch(lane) : null;
   const touching = lane && re ? work.filter(w => w.meta.lane && w.meta.lane !== lane.id && !CLOSED_STATUSES.has(w.status) && laneGroup(w) !== 'parked' && !moveIds.has(w.id) && re.test(`${w.title} ${w.next || ''}`) && nowZ.epochMs - stampMs(w.updated, cfg, nowZ) < 48 * 3600000).sort((a, b) => stampMs(b.updated, cfg, nowZ) - stampMs(a.updated, cfg, nowZ)) : [];
@@ -319,7 +190,7 @@ export function laneBoard(root, cfg, lane, {compact = false, level = 0, holder =
     section('IN FLIGHT', groups.flight, L ? L.flight : Infinity);
     section('WAITING', groups.waiting, compact ? 4 : Infinity);
     section('NEXT, in order', groups.next, compact ? 4 : Infinity);
-    if (otherOpen.length && (lane || holder)) out.push(`Other ${holder ? 'holders' : 'lanes'}: ${otherOpen.length} open item${otherOpen.length === 1 ? '' : 's'} (recollector now).`);
+    if (otherOpen.length && (lane || holder)) out.push(`Other ${holder ? 'holders' : 'lanes'}: ${otherOpen.length} open item${otherOpen.length === 1 ? '' : 's'} (recollector board).`);
   }
   if (!compact || level < 3) section("OTHER LANES' WORK THAT TOUCHES THIS LANE (48h, take your part onto an item of this lane)", touching, L ? L.other : 12);
   else if (touching.length) out.push(`Other lanes touching ${lane.id} (48h): ${touching.length} (recollector board ${lane.id}).`);
@@ -363,9 +234,8 @@ export function laneBoardFit(root, cfg, lane, budget = BOARD_BUDGET_BYTES, hooks
 }
 
 export function cmdBoard(root, cfg, flags, pos, hooks = null) {
-  const hasLanes = Object.keys(cfg.raw?.lanes || {}).length > 0, lane = laneConfig(cfg, pos[0] || flags.lane, root), holder = optionText(flags.holder);
-  if (!lane && !holder && hasLanes) fail('usage: recollector board <lane> [--holder <who>], or name this machine\'s lane once: recollector lane <id> --mine');
-  for (const l of flags.compact ? laneBoardFit(root, cfg, lane, BOARD_BUDGET_BYTES, hooks, null, holder) : laneBoard(root, cfg, lane, {holder, hooks})) console.log(l);
+  const lane = laneConfig(cfg, pos[0] || flags.lane, root), holder = optionText(flags.holder);
+  for (const l of !flags.full ? laneBoardFit(root, cfg, lane, BOARD_BUDGET_BYTES, hooks, null, holder) : laneBoard(root, cfg, lane, {holder, hooks})) console.log(l);
   if (flags.all) for (const w of laneItems(root, cfg, lane).filter(w => ['idea', 'parked'].includes(laneGroup(w)))) console.log(`${laneGroup(w).toUpperCase()} ${laneLine(w, cfg, nowInZone(cfg))}`);
 }
 
@@ -476,9 +346,10 @@ export function cmdBoardSync(root, cfg, flags, pos, opts = {}) {
       if (!match.proposal) fail(`${match.item.id} has NO NEWS and no proposal to apply`);
       if (!seen.has(match.item.id)) { seen.add(match.item.id); selected.push(match); }
     }
+    fetchProofs(root, selected.flatMap(row => parseList(row.proposal.proof)));
     withRecordsLock(root, () => {
       for (const row of selected) {
-        const p = row.proposal, kept = p.op === 'done' ? keepOpen(root, cfg, p.id, {outcome: p.outcome}) : null;
+        const p = row.proposal, kept = p.op === 'done' ? opts.keepOpen?.(root, cfg, p.id, {outcome: p.outcome}) : null;
         if (kept) { for (const l of kept) console.log(l); continue; }
         if (p.op === 'done') { writeItem(root, cfg, 'done', {id: p.id, outcome: p.outcome, ...(p.proof ? {proof: p.proof} : {}), onClose: opts.onClose}); console.log(`applied done ${p.id}: ${p.outcome}${p.proof ? ` (${p.proof})` : ''}`); }
         else { writeItem(root, cfg, 'update', {id: p.id, next: p.next, ...(p.clearDue ? {due: 'none'} : {}), note: p.note}); console.log(`applied update ${p.id}: next -> ${p.next}`); }
@@ -500,8 +371,6 @@ export function cmdBoardSync(root, cfg, flags, pos, opts = {}) {
 }
 
 
-const STATUS_WORD_RE = /\b(?:(?:re)?submitted|in review|pending (?:approval|review)|approved|rejected|(?:is|are|now|went) live|released|published|cancel+ed)\b/i;
-const NOTICE_RE = /^(?:Permission granted for this exact command|accept edits on)/i;
 const INACTIVE = new Set(['parked', 'idea', 'queued', 'landed, not done']);
 const tsv = file => (existsSync(file) ? readFileSync(file, 'utf8').split('\n').filter(l => l && !l.startsWith('#')).map(l => l.split('\t')) : []);
 const branchMs = x => Date.parse(String(x?.last || '').replace(' ', 'T')) || 0;
@@ -513,7 +382,7 @@ export function unmovedLines(root, cfg, {now = null, items = null, rec} = {}) {
   const touched = w => stampMs(w.updated, cfg, nowZ) || latestItemTimestamp(w, nowZ, cfg)?.epochMs || 0;
   const active = work.filter(w => isLiveWork(w, cfg) && !INACTIVE.has(String(w.status || '').trim().toLowerCase())).sort((a, b) => touched(a) - touched(b) || a.id.localeCompare(b.id)).slice(0, 3);
   if (!branches.length && !active.length) return [];
-  const lines = ['UNMOVED (every lane and unlaned — each leaves only when landed, moved or closed):'];
+  const lines = [`UNMOVED (${Object.keys(cfg.raw?.lanes || {}).length ? 'every lane and unlaned — ' : ''}each leaves only when landed, moved or closed):`];
   for (const x of branches) {
     const ms = branchMs(x), age = ms ? `${formatAge(Math.max(0, nowZ.epochMs - ms))} ago` : (x.last || 'no time');
     const held = (x.holders || []).map(id => byId.get(id)).filter(Boolean);
@@ -528,41 +397,3 @@ export function unmovedLines(root, cfg, {now = null, items = null, rec} = {}) {
   return lines;
 }
 
-export function loadLines(root, cfg, {now, items = null} = {}) {
-  const work = items || loadWork(root, cfg).items, rows = tsv(laneLogFile(root, cfg));
-  const opened = span => work.filter(w => { const m = /^- (\d{4}-\d\d-\d\d \d\d:\d\d)/m.exec(w.body || ''); const ms = m ? stampMs(m[1], cfg, now) : 0; return ms && now.epochMs - ms < span; }).length;
-  const landed = span => rows.filter(r => { const ms = stampMs(r[0], cfg, now); return ms && now.epochMs - ms < span; }).length;
-  const o1 = opened(DAY), l1 = landed(DAY), o3 = opened(3 * DAY), l3 = landed(3 * DAY);
-  const live = work.filter(w => isLiveWork(w, cfg) && !INACTIVE.has(String(w.status || '').trim().toLowerCase()));
-  const holders = new Map();
-  for (const w of live) { const h = String(w.holder || 'nobody').replace(/\s*\(.*$/, '').trim() || 'nobody'; holders.set(h, (holders.get(h) || 0) + 1); }
-  const top = [...holders].sort((a, b) => b[1] - a[1]).slice(0, 3).map(([h, n]) => `${h} ${n}`).join(', ');
-  const piling = o3 > l3 * 1.2 + 5 || o1 > l1 + 15;
-  return [`${piling ? 'PILING UP' : 'LOAD'}: ${o1} opened and ${l1} landed in 24h, ${o3} and ${l3} in 3 days, ${live.length} active (most held: ${top}).${piling ? ' More work arrives than lands: tell the owner this turn who is the bottleneck and ask what to do.' : ''}`];
-}
-
-export function todayLines(root, cfg) {
-  const now = nowInZone(cfg, new Date(Number(Date.parse(process.env.RECOLLECTOR_NOW || '')) || Date.now()));
-  const at = stamp => stampMs(stamp, cfg, now), fresh = stamp => { const age = now.epochMs - at(stamp); return age >= 0 && age < DAY; };
-  const mine = readMyLane(root), seen = new Set(), out = [];
-  const ownerWords = [nowInZone(cfg, new Date(now.epochMs - DAY)).dateStr, now.dateStr].flatMap(day => loadWords(root, cfg, day).allEntries)
-    .filter(w => isPersonWords(w) && !NOTICE_RE.test(w.quote) && (!mine || w.lane === mine) && fresh(w.time) && !seen.has(w.quote) && seen.add(w.quote))
-    .sort((a, b) => at(a.time) - at(b.time));
-  const asked = ownerWords.length ? draftQuestions(ownerWords.at(-1).quote).slice(0, 3) : [];
-  if (asked.length) out.push(`OWNER ASKED, ${shortStamp(ownerWords.at(-1).time)} (answer these first):`, ...asked.map(q => `- ${clip(q.text, 200)}`));
-  const parkedLine = parkedTopicsLine(root, cfg, loadWork(root, cfg).items);
-  out.push(...jobLines(root, cfg), ...(parkedLine ? [parkedLine] : []), ...unmovedLines(root, cfg, {now}));
-  const status = ownerWords.toReversed().flatMap(w => splitProseSentences(w.quote).filter(s => STATUS_WORD_RE.test(s)).map(s => `- ${shortStamp(w.time)}: "${clip(s, 200)}"`)).slice(0, 5);
-  if (status.length) out.push('OWNER STATUS WORDS (24h):', ...status);
-  const done = [...tsv(join(root, cfg.recordsDir, 'shipped.tsv')).map(r => [r[0], `shipped: ${r[1]}`]),
-    ...tsv(laneLogFile(root, cfg)).map(r => [r[0], `landed: ${r[2]}${r[3] ? `: ${r[3]}` : ''}`])]
-    .filter(r => fresh(r[0])).sort((a, b) => at(b[0]) - at(a[0]));
-  if (done.length) out.push(`SHIPPED AND LANDED (24h, ${done.length}):`, ...done.slice(0, 8).map(r => `- ${shortStamp(r[0])} ${clip(r[1], 150)}`));
-  const counts = {};
-  out.push(...incomingLines(root, cfg, {nowMs: now.epochMs, counts}));
-  const health = healthLines(root, cfg, {now, loose: counts.loose === undefined ? undefined : counts.loose + counts.incoming});
-  out.push(...procedureFaultLines(loadProcedures(root, cfg).items, {root, cfg}));
-  return ['TODAY (facts, not rules):', ...health, ...loadLines(root, cfg, {now}), ...out];
-}
-
-export function cmdToday(root, cfg) { for (const l of todayLines(root, cfg)) console.log(l); }

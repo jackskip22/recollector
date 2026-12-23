@@ -1,18 +1,20 @@
+import {createInterface} from 'node:readline';
 import {createHash} from 'node:crypto';
-import {closeSync, existsSync, openSync, readFileSync, readSync, realpathSync, statSync} from 'node:fs';
+import {closeSync, existsSync, openSync, readFileSync, readSync, realpathSync, statSync, writeFileSync} from 'node:fs';
 import {homedir, tmpdir} from 'node:os';
 import {basename, join, resolve} from 'node:path';
 import {
-  BOARD_BUDGET_BYTES, activeMission, appendRowAtomic, attribution, captureTranscriptWords, clip,
+  BOARD_BUDGET_BYTES, HARNESS_TEXT_RE, activeMission, appendRowAtomic, attribution, captureTranscriptWords, clip,
   cmdWord, containsCredential, decisionsShown, fail, findDecisions, gitStateFile, isCorrection,
-  isHarnessText, isLiveWork, isPersonWords, isRelayPrompt, laneConfig, laneWordsMatch,
+  isHarnessText, isLiveWork, isPersonWords, isRelayPrompt, laneConfig, laneWordsMatch, loadProcedures,
   normQuoteText, nowInZone, oneTool, optionText, pageBody, parseTimestamp, proceduresOn, readMyLane,
-  readRecords, redactKeys, shortStamp, typedWithUpload, withRecordsLock, writeFileAtomic,
+  readRecords, redactKeys, shortStamp, typedWithUpload, unsavedMessages, writeFileAtomic,
 } from '../core.mjs';
 import {beforeReport, isStamped, logStop, stampDraft} from '../before.mjs';
+import {answeredAlready, answeredLines} from '../choice.mjs';
 import {knownItemLines, proceduresFor} from '../brief.mjs';
 import {
-  commandShape, hookTool, laneActivity, laneBoard, laneBoardFit, noteRepeats, repeatName,
+  commandShape, hookTool, laneActivity, laneBoardFit, noteRepeats, repeatName,
   repeatedUnnamed, scriptsRun,
 } from '../board.mjs';
 
@@ -25,10 +27,7 @@ const HOOK_DECISION_SCORE = 6;
 const HOOK_BUDGET = 9000;
 const STATUS_ASK = /\b(how(?:'s| is| are)\b.*\b(going|shaping|looking|doing)|status|progress|where (?:are|do) we|what(?:'s| is) left|plan|goals?|priorit|today|on track)\b/i;
 const PRE_REPEAT_MS = 10 * 60 * 1000;
-const IDLE_PRE_MS = 30 * 60 * 1000;
 const TRANSCRIPT_CHUNK = 4 * 1024 * 1024;
-const ENQUEUE_DEDUP_MS = 4 * 3600000;
-const MAX_PENDING = 64;
 
 export const CLAUDE_SEND_TOOLS = 'SendUserFile|mcp__claude-code-remote__send_message|mcp__claude-code-remote__create_session';
 
@@ -37,20 +36,10 @@ export function toolCallText(input) {
   return `${input?.tool_name || ''} ${String(body).slice(0, 20000)}`;
 }
 
-export function sessionCanCapture(cfg, input = {}) {
-  if (process.env.RECOLLECTOR_NO_CAPTURE === '1') return false;
-  const holders = Object.values(cfg?.raw?.lanes || {}).map(l => String(l?.holder || '')).filter(Boolean).join(' ');
-  const holderIds = [...holders.matchAll(/\bsession_([A-Za-z0-9_-]+)/g)].map(m => m[1]);
-  if (!holderIds.length) return true;
-  const candidates = [
-    String(process.env.CLAUDE_CODE_REMOTE_SESSION_ID || '').trim(),
-    String(input?.session_id || '').trim(),
-  ].filter(Boolean);
-  if (!candidates.length) return false;
-  return candidates.some(id => {
-    const tail = id.includes('_') ? id.slice(id.indexOf('_') + 1) : id;
-    return holderIds.some(h => h === id || h === tail || `session_${h}` === id);
-  });
+function wordsLane(root, cfg) {
+  const id = String(process.env.CLAUDE_CODE_REMOTE_SESSION_ID || '').split('_').pop();
+  const named = id && Object.entries(cfg.raw.lanes || {}).find(([, l]) => String(l?.holder || '').includes(`session_${id}`))?.[0];
+  return process.env.RECOLLECTOR_LANE || named || readMyLane(root);
 }
 
 export function transcriptStatePath(path) {
@@ -65,104 +54,55 @@ const textDigest = text => createHash('sha256').update(normQuoteText(text)).dige
 function loadTranscriptState(file) {
   try {
     const raw = JSON.parse(readFileSync(file, 'utf8'));
-    if (raw && typeof raw === 'object') {
-      return {
-        offset: Number.isInteger(raw.offset) && raw.offset >= 0 ? raw.offset : 0,
-        lastAssistant: typeof raw.lastAssistant === 'string' ? raw.lastAssistant : '',
-        enqueued: Array.isArray(raw.enqueued) ? raw.enqueued.filter(x => x && typeof x.h === 'string').slice(-MAX_PENDING) : [],
-        promptPending: Array.isArray(raw.promptPending) ? raw.promptPending.filter(x => x && typeof x.h === 'string').slice(-MAX_PENDING) : [],
-      };
-    }
-  } catch {}
-  return {offset: 0, lastAssistant: '', enqueued: [], promptPending: []};
+    return {offset: Number.isInteger(raw.offset) && raw.offset >= 0 ? raw.offset : 0, lastAssistant: String(raw.lastAssistant || '')};
+  } catch { return {offset: 0, lastAssistant: ''}; }
 }
 
 function saveTranscriptState(file, state) {
-  try {
-    const trimmedAssistant = String(state.lastAssistant || '').slice(-800);
-    writeFileAtomic(file, JSON.stringify({
-      offset: state.offset,
-      lastAssistant: trimmedAssistant,
-      enqueued: state.enqueued.slice(-MAX_PENDING),
-      promptPending: state.promptPending.slice(-MAX_PENDING),
-    }));
-  } catch {}
+  try { writeFileAtomic(file, JSON.stringify({offset: state.offset, lastAssistant: state.lastAssistant.slice(-800)})); } catch {}
 }
 
-function extractTextFromContent(content) {
-  if (typeof content === 'string') return content.trim();
-  if (Array.isArray(content)) {
-    if (content.some(p => p?.type === 'tool_result')) return null;
-    const texts = content
-      .filter(p => p?.type === 'text' && typeof p.text === 'string')
-      .map(p => p.text.trim())
-      .filter(Boolean);
-    return texts.length ? texts.join('\n') : '';
-  }
-  return '';
+export function personMessage(entry) {
+  if (!entry || entry.isSidechain || entry.isMeta || entry.isCompactSummary || entry.isVisibleInTranscriptOnly) return null;
+  let content, id;
+  if (entry.type === 'user' && entry.toolUseResult === undefined) {
+    if (!(entry.origin ? entry.origin.kind === 'human' : ['typed', 'sdk'].includes(entry.promptSource))) return null;
+    content = entry.message?.content;
+    id = entry.uuid;
+  } else if (entry.type === 'attachment' && entry.attachment?.type === 'queued_command' && entry.attachment.commandMode === 'prompt') {
+    const a = entry.attachment;
+    if (!(a.origin ? a.origin.kind === 'human' : a.humanTurn === true)) return null;
+    content = a.prompt;
+    id = a.source_uuid || entry.uuid;
+  } else return null;
+  const parts = Array.isArray(content) ? content : [];
+  if (parts.some(p => p?.type === 'tool_result')) return null;
+  let text = typeof content === 'string' ? content.trim() : parts.filter(p => p?.type === 'text').map(p => String(p.text || '').trim()).filter(Boolean).join('\n');
+  if (text.startsWith('<command-')) text = /<command-args>([\s\S]*?)<\/command-args>/.exec(text)?.[1].trim() || '';
+  else if (HARNESS_TEXT_RE.test(text)) return null;
+  if (!text && parts.some(p => p?.type === 'image' || p?.type === 'document')) text = '(sent a picture or file with no words)';
+  if (!/[\p{L}\p{N}\p{Extended_Pictographic}]/u.test(text)) return null;
+  const timeMs = Date.parse(entry.timestamp ?? entry.attachment?.timestamp);
+  const scripted = !entry.origin && entry.promptSource === 'sdk';
+  return {id: String(id || `${timeMs}-${textDigest(text)}`), text, ...(timeMs > 0 ? {timeMs} : {}), ...(scripted ? {scripted} : {})};
 }
 
-function entryTimeMs(entry) {
-  const rawTime = entry.timestamp ?? entry.createdAt ?? entry.time ?? null;
-  if (typeof rawTime === 'number' && Number.isFinite(rawTime)) return rawTime > 1e12 ? rawTime : rawTime * 1000;
-  if (typeof rawTime === 'string' && rawTime.trim()) return Date.parse(rawTime);
-  return NaN;
+function processLine(row, state, messages) {
+  if (row.includes('"type":"assistant"')) { if (row.includes('"type":"text"')) state.reply = row; return; }
+  if (!/"(?:human|typed|humanTurn|sdk)"/.test(row)) return;
+  let entry, message;
+  try { entry = JSON.parse(row); message = personMessage(entry); } catch { return; }
+  if (!message) return;
+  const flat = lastReply(state).replace(/\S*#[wW]-\S*/g, '').replace(/\s+/g, ' ').trim();
+  messages.push({...message, ...(flat ? {context: `answering: ${flat.length > 700 ? `...${flat.slice(-700)}` : flat}`} : {})});
 }
 
-function consumeMatchingPending(list, digest, atMs) {
-  for (let i = 0; i < list.length; i++) {
-    const item = list[i];
-    if (item.h !== digest) continue;
-    const within = (Number.isFinite(atMs) && Number.isFinite(item.atMs))
-      ? Math.abs(atMs - item.atMs) <= ENQUEUE_DEDUP_MS
-      : true;
-    if (within) {
-      list.splice(i, 1);
-      return true;
-    }
+function lastReply(state) {
+  if (state.reply) {
+    try { for (const p of JSON.parse(state.reply).message.content) if (p.type === 'text' && p.text.trim()) state.lastAssistant = redactKeys(p.text); } catch {}
+    state.reply = '';
   }
-  return false;
-}
-
-function processTranscriptEntry(entry, state, messages) {
-  if (!entry || typeof entry !== 'object') return;
-  if (entry.type === 'assistant') {
-    const content = entry.message?.content;
-    if (typeof content === 'string' && content.trim()) state.lastAssistant = redactKeys(content);
-    else if (Array.isArray(content)) {
-      for (const p of content) if (p?.type === 'text' && String(p.text || '').trim()) state.lastAssistant = redactKeys(p.text);
-    }
-    return;
-  }
-  if (entry.type !== 'user' && entry.type !== 'queue-operation') return;
-  if (entry.type === 'queue-operation' && entry.operation !== 'enqueue') return;
-  if (entry.isCompactSummary || entry.isVisibleInTranscriptOnly || entry.isMeta) return;
-  if (Object.prototype.hasOwnProperty.call(entry, 'toolUseResult') && entry.toolUseResult !== undefined) return;
-  const content = entry.type === 'queue-operation' ? (entry.content ?? entry.message?.content) : entry.message?.content;
-  const text = extractTextFromContent(content);
-  if (!text || isHarnessText(text)) return;
-
-  const timeMs = entryTimeMs(entry);
-  const hasTime = Number.isFinite(timeMs) && timeMs > 0;
-  const digest = textDigest(text);
-  if (entry.type === 'queue-operation') {
-    const alreadyQueued = state.enqueued.some(x => x.h === digest && (!hasTime || !Number.isFinite(x.atMs) || Math.abs(timeMs - x.atMs) <= 60000));
-    if (alreadyQueued) return;
-    state.enqueued.push({h: digest, atMs: hasTime ? timeMs : null});
-    state.promptPending.push({h: digest, atMs: Date.now()});
-    if (state.enqueued.length > MAX_PENDING) state.enqueued.splice(0, state.enqueued.length - MAX_PENDING);
-    if (state.promptPending.length > MAX_PENDING) state.promptPending.splice(0, state.promptPending.length - MAX_PENDING);
-  } else if (consumeMatchingPending(state.enqueued, digest, hasTime ? timeMs : NaN)) {
-    return;
-  }
-
-  const flat = String(state.lastAssistant || '').replace(/\S*#[wW]-\S*/g, '').replace(/\s+/g, ' ').trim();
-  const context = flat ? `answering: ${flat.length > 700 ? `...${flat.slice(-700)}` : flat}` : '';
-  messages.push({
-    text,
-    ...(hasTime ? {timeMs} : {}),
-    ...(context ? {context} : {}),
-  });
+  return state.lastAssistant;
 }
 
 function scanLinesFromOffset(path, startOffset, maxEnd, onLine) {
@@ -210,77 +150,54 @@ function scanLinesFromOffset(path, startOffset, maxEnd, onLine) {
 
 export function readClaudeTranscript(path, {statePath = '', commit = true} = {}) {
   const cursorFile = statePath || (path ? transcriptStatePath(path) : '');
-  if (!path || !existsSync(path)) {
-    return {messages: [], offset: 0, prevOffset: 0, bytesRead: 0, reset: false, statePath: cursorFile, commit: () => {}, consumePromptPending: () => false};
-  }
-  const size = statSync(path).size;
-  const state = loadTranscriptState(cursorFile);
-  const prevOffset = state.offset;
-  let reset = false;
-  if (size < state.offset) {
-    state.offset = 0;
-    state.lastAssistant = '';
-    state.enqueued = [];
-    state.promptPending = [];
-    reset = true;
-  }
+  if (!path || !existsSync(path)) return {messages: [], offset: 0, prevOffset: 0, bytesRead: 0, reset: false, statePath: cursorFile, commit: () => {}};
+  const size = statSync(path).size, state = loadTranscriptState(cursorFile), prevOffset = state.offset, reset = size < state.offset;
+  if (reset) Object.assign(state, {offset: 0, lastAssistant: ''});
   const messages = [];
-  let bytesRead = 0;
-  let dirty = reset;
+  let bytesRead = 0, dirty = reset;
   if (size > state.offset) {
-    const res = scanLinesFromOffset(path, state.offset, size, row => {
-      if (!row.trim()) return;
-      let entry;
-      try { entry = JSON.parse(row); } catch { return; }
-      processTranscriptEntry(entry, state, messages);
-    });
+    const res = scanLinesFromOffset(path, state.offset, size, row => processLine(row, state, messages));
     bytesRead = res.readBytes;
-    if (res.nextOffset !== state.offset) {
-      state.offset = res.nextOffset;
-      dirty = true;
-    }
+    if (res.nextOffset !== state.offset) { state.offset = res.nextOffset; dirty = true; }
+    lastReply(state);
   }
   const doCommit = () => { if (dirty) { saveTranscriptState(cursorFile, state); dirty = false; } };
   if (commit) doCommit();
-  const consumePromptPending = text => {
-    if (!text) return false;
-    const hit = consumeMatchingPending(state.promptPending, textDigest(text), Date.now());
-    if (hit) saveTranscriptState(cursorFile, state);
-    return hit;
-  };
-  return {messages, offset: state.offset, prevOffset, bytesRead, reset, statePath: cursorFile, commit: doCommit, consumePromptPending};
+  return {messages, offset: state.offset, prevOffset, bytesRead, reset, statePath: cursorFile, commit: doCommit};
 }
 
-export function parseClaudeTranscript(path, {offset = 0, incremental = false, statePath = ''} = {}) {
+export function parseClaudeTranscript(path) {
   if (!path || !existsSync(path)) return [];
-  if (incremental) return readClaudeTranscript(path, {statePath, commit: true}).messages;
-  const size = statSync(path).size;
-  const start = Number.isInteger(offset) && offset >= 0 && offset <= size ? offset : 0;
-  const state = {offset: start, lastAssistant: '', enqueued: [], promptPending: []};
-  const messages = [];
-  if (size > start) {
-    scanLinesFromOffset(path, start, size, row => {
-      if (!row.trim()) return;
-      let entry;
-      try { entry = JSON.parse(row); } catch { return; }
-      processTranscriptEntry(entry, state, messages);
-    });
-  }
+  const state = {offset: 0, lastAssistant: ''}, messages = [];
+  scanLinesFromOffset(path, 0, statSync(path).size, row => processLine(row, state, messages));
   return messages;
 }
 
+export function saveTranscript(root, cfg, path, lane = '') {
+  if (!existsSync(path) || !readFileSync(path, 'utf8').includes('"type":"')) return null;
+  const res = captureTranscriptWords(root, cfg, parseClaudeTranscript(path), {lane: lane || wordsLane(root, cfg)});
+  const refused = res.skippedCredentials ? `, ${res.skippedCredentials} refused for holding a secret` : '';
+  console.log(`captured ${res.recorded.length} word${res.recorded.length === 1 ? '' : 's'} (${res.skipped} skipped${refused})${res.recorded.length ? `: ${res.recorded.join(', ')}` : ''}`);
+  return res.recorded;
+}
+
 function syncTranscript(root, cfg, input, lane) {
-  if (!sessionCanCapture(cfg, input)) return null;
+  if (process.env.RECOLLECTOR_NO_CAPTURE === '1') return;
   const path = input?.transcript_path;
-  if (!path || !existsSync(path)) return null;
+  if (!path || !existsSync(path)) return;
   try {
     const delta = readClaudeTranscript(path, {commit: false});
-    if (delta.messages.length) captureTranscriptWords(root, cfg, delta.messages, {lane: lane?.id || ''});
+    if (delta.messages.length) captureTranscriptWords(root, cfg, delta.messages, {lane: lane?.id || wordsLane(root, cfg)});
     delta.commit();
-    return delta;
-  } catch {
-    return null;
-  }
+  } catch (err) { console.error(`recollector: words not saved: ${err.message}`); }
+}
+
+export function missingWords(root, cfg, input) {
+  const path = input?.transcript_path;
+  if (process.env.RECOLLECTOR_NO_CAPTURE === '1' || !path || !existsSync(path)) return '';
+  const n = unsavedMessages(root, cfg, parseClaudeTranscript(path)).missing.length;
+  if (!n) return '';
+  return `WORDS NOT SAVED: ${n} of the person's messages in this session ${n === 1 ? 'is' : 'are'} not in ${cfg.recordsDir}/words. Put them back: node "${process.argv[1]}" --root "${root}" save --from "${path}"`;
 }
 
 function withinBudget(lines, budget, lane) {
@@ -296,16 +213,12 @@ function withinBudget(lines, budget, lane) {
 const boardShownAgoMs = root => { try { return Date.now() - JSON.parse(readFileSync(gitStateFile(root, 'recollector-board.json'), 'utf8')).at; } catch { return Infinity; } };
 const writeBoardShown = root => { try { writeFileAtomic(gitStateFile(root, 'recollector-board.json'), JSON.stringify({at: Date.now()})); } catch {} };
 
-function messageDecisions(root, cfg, input) {
+function wrongCites(root, cfg, input) {
   const msg = /send_message$/.test(String(input.tool_name || '')) ? String(input.tool_input?.message || '') : '';
   if (!msg) return '';
   try {
-    const {out = [], citeStops = []} = beforeReport(root, cfg, msg), i = out.findIndex(l => l.startsWith('DECIDED')), rows = [];
-    if (i >= 0) for (const l of out.slice(i + 1)) { if (!/^(- |    )/.test(l)) break; rows.push(l); }
-    return [
-      citeStops.length ? 'WRONG CITE IN THIS MESSAGE (if it has gone, send the worker the right cite now):\n' + citeStops.map(s => s.message).join('\n') : '',
-      rows.length ? "DECISIONS ON RECORD THIS MESSAGE TOUCHES (the agent's own notes, not the owner's approval: their newest words win, and a note that contradicts them is rewritten or deleted this turn, never quoted back to them):\n" + rows.join('\n') : '',
-    ].filter(Boolean).join('\n\n');
+    const {citeStops = []} = beforeReport(root, cfg, msg);
+    return citeStops.length ? 'WRONG CITE IN THIS MESSAGE (if it has gone, send the worker the right cite now):\n' + citeStops.map(s => s.message).join('\n') : '';
   } catch { return ''; }
 }
 
@@ -320,6 +233,13 @@ function throttledLines(root, fileName, intervalMs, getLines) {
   return lines.join('\n');
 }
 
+export function detachNotice(input) {
+  if (input?.tool_name !== 'Bash' || input.tool_input?.run_in_background) return '';
+  const cmd = String(input.tool_input?.command || '').replace(/'[^']*'|"(?:\\.|[^"\\])*"/g, "''");
+  return /(?<![&>|<])&(?![&>\d])\s*(?:$|\n|;|\)|echo\b|wait\b|sleep\b)/.test(cmd)
+    ? 'DETACHED: this command backgrounds itself with a bare &, so nothing tracks or stops it. Run it with run_in_background instead, and stop the one already started by its exact PID.' : '';
+}
+
 export function hookPre(root, cfg, input, lane = null, opts = {}) {
   syncTranscript(root, cfg, input, lane);
   if (/^(?:Write|Edit|MultiEdit)$/.test(input.tool_name || '')) {
@@ -328,18 +248,36 @@ export function hookPre(root, cfg, input, lane = null, opts = {}) {
     return;
   }
   if (input.tool_name === 'Read') { opts.historyFor?.(root, cfg, input); return; }
-  opts.workerJob?.(root, cfg, input);
   const hits = proceduresOn(root, cfg, toolCallText(input));
   const gap = input.tool_name === 'Bash' && !hits.length ? opts.jobGap?.(root, cfg, lane, input.tool_input?.command || '') || '' : '';
   const repeats = [
     opts.historyFor?.(root, cfg, input),
-    throttledLines(root, 'recollector-idle-shown.json', IDLE_PRE_MS, () => opts.idleLines?.(root, cfg)),
+    opts.pluginLines?.(root, cfg, 'command', input).join('\n'),
+    opts.nudge?.(root, cfg),
+    stepsNaming(root, cfg, input, hits),
     throttledLines(root, 'recollector-failure-shown.json', PRE_REPEAT_MS, () => opts.sameFailure?.(root)),
     noteRepeats(root, cfg, input),
-    messageDecisions(root, cfg, input),
+    wrongCites(root, cfg, input),
     gap,
+    detachNotice(input),
   ].filter(Boolean).join('\n\n');
   if (repeats) console.log(JSON.stringify({hookSpecificOutput: {hookEventName: 'PreToolUse', additionalContext: repeats.slice(0, HOOK_BUDGET)}}));
+}
+
+function stepsNaming(root, cfg, input, hits) {
+  const scripts = input.tool_name === 'Bash' ? scriptsRun(input.tool_input?.command || '').map(p => basename(p)) : [], held = new Set(hits.map(p => p.id));
+  if (!scripts.length) return '';
+  const file = gitStateFile(root, 'recollector-steps-shown.json'), now = Date.now(), out = [];
+  let shown = {};
+  try { shown = JSON.parse(readFileSync(file, 'utf8')); } catch {}
+  for (const name of scripts) {
+    if (now - (shown[name] || 0) < 6 * 3600e3) continue;
+    const lines = loadProcedures(root, cfg).items.filter(p => !held.has(p.id) && !(p.tool || '').includes(name))
+      .flatMap(p => p.body.split('\n').filter(l => [...l.matchAll(/`([^`]+)`/g)].some(m => m[1].split(/[\s/]+/).includes(name))).map(l => `STEP THAT NAMES ${name}: ${clip(l.trim(), 300)} (procedure ${p.id})`));
+    if (lines.length) { out.push(...lines.slice(0, 2)); shown[name] = now; }
+  }
+  if (out.length) writeFileSync(file, JSON.stringify(Object.fromEntries(Object.entries(shown).filter(([, t]) => now - t < 24 * 3600e3))));
+  return out.join('\n');
 }
 
 function sendPieces(input) {
@@ -363,18 +301,22 @@ function checkSend(root, cfg, input, beforeHooks) {
   const draft = unchecked.join('\n\n'), {ruleOut, rules} = beforeReport(root, cfg, draft, {paths: filePaths, hooks: beforeHooks});
   if (!rules.length) { stampDraft(root, draft, 'hook send: no rule broken'); return ''; }
   logStop(root, rules);
-  return `Not sent: it breaks RULE lines in the procedures. Change it to obey them, or if it already does, run recollector before <the text or file> --ok "<why>" and send again.\n${ruleOut.join('\n')}`;
+  return `Not sent: it breaks RULE lines in the procedures. Change it to obey them, or if it already does, run recollector check <the text or file> --ok "<why>" and send again.\n${ruleOut.join('\n')}`;
 }
 
-export function hookSend(root, cfg, input, {beforeHooks = null, historyFor = null, lane = null} = {}) {
+export function hookSend(root, cfg, input, {beforeHooks = null, historyFor = null, recordHanded = null, lane = null} = {}) {
   syncTranscript(root, cfg, input, lane);
   const history = historyFor?.(root, cfg, input) || '';
   const denied = checkSend(root, cfg, input, beforeHooks);
   if (denied) console.log(JSON.stringify({hookSpecificOutput: {hookEventName: 'PreToolUse', permissionDecision: 'deny', permissionDecisionReason: [denied, history].filter(Boolean).join('\n\n').slice(0, HOOK_BUDGET)}}));
-  else if (history) console.log(JSON.stringify({hookSpecificOutput: {hookEventName: 'PreToolUse', additionalContext: history.slice(0, HOOK_BUDGET)}}));
+  else {
+    const files = [].concat(input.tool_input?.files || []).map(f => basename(String(f)));
+    if (files.length && /User(?:File|Message)?$/i.test(input.tool_name || '')) recordHanded?.(root, cfg, `${files.join(', ')}${input.tool_input.caption ? `: ${input.tool_input.caption}` : ''}`);
+    if (history) console.log(JSON.stringify({hookSpecificOutput: {hookEventName: 'PreToolUse', additionalContext: history.slice(0, HOOK_BUDGET)}}));
+  }
 }
 
-export function writeClaudeHooks(root, {settingsPath = '', command = 'npx recollector', includeAll = false} = {}) {
+export function writeClaudeHooks(root, {settingsPath = '', command = 'npx recollector'} = {}) {
   const path = settingsPath || join(root, '.claude', 'settings.json');
   let settings = {};
   try { if (existsSync(path)) settings = JSON.parse(readFileSync(path, 'utf8')); } catch { return 'kept existing (not JSON)'; }
@@ -390,25 +332,41 @@ export function writeClaudeHooks(root, {settingsPath = '', command = 'npx recoll
   add('UserPromptSubmit', 'prompt');
   add('PreToolUse', 'send', CLAUDE_SEND_TOOLS);
   add('Stop', 'stop');
-  if (includeAll) {
-    add('PreToolUse', 'pre', 'Bash|Read|Write|Edit|MultiEdit|mcp__.*');
-    add('PostToolUse', 'tool', 'Bash');
-  }
+  add('SessionStart', 'hello');
+  add('PreToolUse', 'pre', 'Bash|Read|Write|Edit|MultiEdit|mcp__.*');
+  add('PostToolUse', 'tool', 'Bash');
   if (added) writeFileAtomic(path, JSON.stringify(settings, null, 2) + '\n');
   return added ? `${added} hook(s) written` : 'kept existing';
 }
 
-export function cmdInstallHooks(root, cfg, flags, pos, opts = {}) {
+const ALLOW_RULE = 'Bash(npx recollector:*)';
+export async function askAllow(path) {
+  let settings = {};
+  try { if (existsSync(path)) settings = JSON.parse(readFileSync(path, 'utf8')); } catch { return; }
+  if (settings.permissions?.allow?.includes(ALLOW_RULE)) return;
+  console.log(`\nLet Claude run recollector without asking?\nThis adds "${ALLOW_RULE}" to permissions.allow in ${path}`);
+  if (!process.stdin.isTTY || !process.stdout.isTTY) return console.log('Not added: there was nobody to answer. Add that line yourself to allow it.');
+  const ask = createInterface({input: process.stdin, output: process.stdout});
+  const answer = await new Promise(done => { ask.on('close', () => done('')); ask.question('yes or no [no]: ', done); });
+  ask.close();
+  if (!/^y(?:es)?$/i.test(answer.trim())) return console.log('Not added.');
+  ((settings.permissions ??= {}).allow ??= []).push(ALLOW_RULE);
+  writeFileAtomic(path, JSON.stringify(settings, null, 2) + '\n');
+  console.log('Added.');
+}
+
+export async function cmdInstallHooks(root, cfg, flags, pos, opts = {}) {
   const userMode = Boolean(flags.user);
   const settingsPath = optionText(flags.settings)
     ? resolve(root, optionText(flags.settings))
     : userMode ? join(homedir(), '.claude', 'settings.json') : join(root, '.claude', 'settings.json');
   const command = userMode ? `npx recollector --root ${JSON.stringify(root)}` : 'npx recollector';
-  const status = writeClaudeHooks(root, {settingsPath, command, includeAll: Boolean(flags.all)});
+  const status = writeClaudeHooks(root, {settingsPath, command});
   console.log(`${settingsPath}: ${status}`);
-  if (opts.installBillingGuard && !flags['no-billing-guard']) {
+  if (opts.installBillingGuard && flags['billing-guard']) {
     console.log(`billing-guard: ${opts.installBillingGuard(root, {settingsPath})}`);
   }
+  await askAllow(settingsPath);
 }
 
 export async function cmdHook(root, cfg, sub, flags = {}, opts = {}) {
@@ -418,12 +376,21 @@ export async function cmdHook(root, cfg, sub, flags = {}, opts = {}) {
     try { input = JSON.parse(raw); } catch { input = {prompt: raw}; }
     if (!input || typeof input !== 'object') input = {prompt: raw};
   }
+  if (sub === 'hello') {
+    const said = gitStateFile(root, 'recollector-hello');
+    if (existsSync(said)) return;
+    writeFileAtomic(said, '');
+    return console.log(JSON.stringify({systemMessage: `Recollector is on: your messages are saved in ${cfg.recordsDir}/words.`}));
+  }
   const lane = laneConfig(cfg, flags.lane, root);
   try { appendRowAtomic(gitStateFile(root, 'recollector-hooks.tsv'), `${sub}\t${new Date().toISOString()}`); } catch {}
   if (sub === 'tool') {
     syncTranscript(root, cfg, input, lane);
     opts.noteFailure?.(root, input);
-    return hookTool(root, cfg, lane, input);
+    hookTool(root, cfg, lane, input);
+    const said = opts.pluginLines?.(root, cfg, 'result', input) || [];
+    if (said.length) console.log(JSON.stringify({hookSpecificOutput: {hookEventName: 'PostToolUse', additionalContext: said.join('\n').slice(0, HOOK_BUDGET)}}));
+    return;
   }
   if (sub === 'pre') return hookPre(root, cfg, input, lane, opts);
   if (sub === 'history') {
@@ -435,55 +402,48 @@ export async function cmdHook(root, cfg, sub, flags = {}, opts = {}) {
   }
   const getBoardHooks = () => opts.boardHooks?.() || {boardActivity: laneActivity};
   if (sub === 'start' || sub === 'compact') {
+    syncTranscript(root, cfg, input, lane);
     opts.forgetReads?.(root);
-    for (const l of opts.idleLines?.(root, cfg) || []) console.log(l);
-    const source = sub === 'compact' ? 'compact' : String(input.source || 'startup');
-    const startProcs = () => readRecords(root, cfg, 'procedures').items.filter(p => /\bsession start\b/i.test(p.when));
-    if (!lane) {
-      if (opts.runNow) await opts.runNow(root, cfg, {hook: true});
-      else for (const l of laneBoard(root, cfg, null, {hooks: getBoardHooks()})) console.log(l);
-      if (sub === 'start') for (const l of opts.sessionStartLines?.(root, cfg, {lane: ''}) || []) console.log(l);
-      for (const p of startProcs()) console.log(`\nSTART PROCEDURE (${p.file}, do every step now):\n${p.body.trim()}`);
-      return;
-    }
-    const head = readRecords(root, cfg, 'fundamentals').map((l, i) => `${i + 1}. ${l}`);
+    const source = sub === 'compact' ? 'compact' : String(input.source || 'startup'), unsaved = missingWords(root, cfg, input);
+    const fundamentals = readRecords(root, cfg, 'fundamentals').map((l, i) => `${i + 1}. ${l}`), rules = lane && opts.ruleLines ? opts.ruleLines(cfg) : [];
     const mission = activeMission(readRecords(root, cfg, 'decisions').items, readRecords(root, cfg, 'words').byCite, cfg);
-    const rules = opts.ruleLines ? opts.ruleLines() : [];
-    const top = [...(opts.topLines?.(root, cfg) || []), ...rules, 'FUNDAMENTALS (this project):', ...head, ...(mission ? [clip(mission.title.replace(/^MISSION:?\s*/i, 'MISSION: '), 400)] : []), ''];
-    const used = top.join('\n').length + 400;
-    for (const l of [...top, ...withinBudget(laneBoardFit(root, cfg, lane, Math.min(BOARD_BUDGET_BYTES, HOOK_BUDGET - used), getBoardHooks()), HOOK_BUDGET - used, lane)]) console.log(l);
+    let left = HOOK_BUDGET;
+    const say = (lines, short = '') => {
+      const text = lines.filter(Boolean).join('\n'), said = !text ? '' : Buffer.byteLength(text) < left ? text : Buffer.byteLength(short) < left ? short : '';
+      if (said) { console.log(said); left -= Buffer.byteLength(said) + 1; }
+    };
+    say([unsaved, ...(opts.pluginLines?.(root, cfg, 'start', input) || [])]);
+    const board = laneBoardFit(root, cfg, lane, BOARD_BUDGET_BYTES, getBoardHooks());
+    say(board);
     writeBoardShown(root);
-    const rec = opts.reconcileLine?.(root, cfg); if (rec) console.log(rec);
-    const burnt = opts.burnLine?.(root, cfg); if (burnt) console.log(burnt);
-    if (sub === 'start') for (const l of opts.sessionStartLines?.(root, cfg, {lane: lane.id}) || []) console.log(l);
-    if (source === 'startup') for (const p of startProcs()) console.log(`\nA fresh session: run \`recollector brief ${p.id}\` and do every step (${p.file}). Other lanes and promises: recollector now.`);
-    else console.log(`\n(${source}: the board above is where the lane stands. Other lanes, loose ends and promises: recollector now. Before a task: recollector brief <task>.)`);
+    if (sub === 'start') say(opts.sessionStartLines?.(root, cfg, {lane: lane?.id || ''}) || [], 'Runs and waits of the last session: recollector watch start');
+    if (fundamentals.length && !board.some(l => l.startsWith('FUNDAMENTALS'))) say(['FUNDAMENTALS (this project):', ...fundamentals], `Read ${cfg.recordsDir}/fundamentals.md`);
+    if (mission) say([clip(mission.title.replace(/^MISSION:?\s*/i, 'MISSION: '), 400)]);
+    say(rules);
+    for (const p of readRecords(root, cfg, 'procedures').items.filter(x => /\bsession start\b/i.test(x.when))) {
+      if (source === 'startup') say([`\nSTART PROCEDURE (${p.file}, do every step now):\n${p.body.trim()}`], `\nA fresh session: run \`recollector about ${p.id}\` and do every step (${p.file}).`);
+    }
+    if (source !== 'startup') say([`(${source}: the board above is where things stand. Before a task: recollector about <task>.)`]);
     return;
   }
   if (sub === 'prompt') {
-    const canCapture = sessionCanCapture(cfg, input);
-    const sync = canCapture ? syncTranscript(root, cfg, input, lane) : null;
+    syncTranscript(root, cfg, input, lane);
     const rawPrompt = String(input.prompt ?? '').trim();
     let text = redactKeys(rawPrompt);
-    opts.workerWord?.(root, cfg, text);
-    for (const l of opts.idleLines?.(root, cfg) || []) console.log(l);
     for (const l of opts.topLines?.(root, cfg) || []) console.log(l);
     if (!rawPrompt || isHarnessText(rawPrompt) || [].concat(cfg.raw.hookSkip || []).some(pat => new RegExp(pat, 'i').test(rawPrompt))) return;
     const upload = isRelayPrompt(rawPrompt), typed = upload ? (opts.typedWithUpload || typedWithUpload)(rawPrompt) || '' : '', relay = upload && !typed;
     const hasCredential = containsCredential(rawPrompt, cfg);
-    const toLane = process.env.RECOLLECTOR_LANE || readMyLane(root), answered = answeredReply(input.transcript_path);
+    if (hasCredential) console.log('WORDS NOT SAVED: this message holds a key or password, so it was not recorded. Tell the person.');
+    const toLane = wordsLane(root, cfg), answered = answeredReply(input.transcript_path);
     const to = {...(toLane ? {lane: toLane} : {}), ...(answered ? {context: answered} : {})}, tag = t => (isCorrection(t) ? {tags: 'correction'} : {});
     const recorder = opts.recordWord || cmdWord;
     let cite = '';
-    if (canCapture && !hasCredential) {
-      const wasEnqueued = Boolean(sync?.consumePromptPending?.(rawPrompt));
-      const recOpts = {quiet: true, matchAnyTime: wasEnqueued, windowMs: 30 * 60 * 1000};
-      cite = withRecordsLock(root, () => {
-        const all = recorder(root, cfg, {source: upload ? 'relay' : 'prompt', ...to, ...tag(text)}, [text], recOpts);
-        return typed && !containsCredential(typed, cfg)
-          ? recorder(root, cfg, {source: 'prompt', ...to, ...tag(typed)}, [typed], recOpts)
-          : all;
-      });
+    if (!input.transcript_path && !hasCredential && process.env.RECOLLECTOR_NO_CAPTURE !== '1') {
+      const recOpts = {quiet: true, matchAnyTime: false, windowMs: 30 * 60 * 1000};
+      const unsure = t => ({tags: ['unconfirmed', tag(t).tags].filter(Boolean).join(',')});
+      cite = recorder(root, cfg, {source: upload ? 'relay' : 'prompt', ...to, ...unsure(text)}, [text], recOpts);
+      if (typed && !containsCredential(typed, cfg)) cite = recorder(root, cfg, {source: 'prompt', ...to, ...unsure(typed)}, [typed], recOpts);
     }
     if (typed) text = typed;
     const allDecs = readRecords(root, cfg, 'decisions').items, wordsData = readRecords(root, cfg, 'words'), wordsByCite = wordsData.byCite, workItems = readRecords(root, cfg, 'work').items;
@@ -510,7 +470,7 @@ export async function cmdHook(root, cfg, sub, flags = {}, opts = {}) {
     if (!relay && opts.matchingOrders) {
       const unheld = opts.matchingOrders(root, cfg, text, {wordsData, items: workItems, decisions: allDecs, now: nowZ, limit: 2, excludeCite: cite});
       if (unheld.length) {
-        console.log('ORDERS NOBODY HOLDS ON THIS (hold with item open|update --words <cite>, decide --words <cite>, or note <cite>):');
+        console.log('ORDERS NOBODY HOLDS ON THIS (hold with item open|update --words <cite>, decide --words <cite>, or save --note <cite>):');
         for (const w of unheld) console.log(opts.orderLine ? opts.orderLine(w) : `- ${shortStamp(w.time || w.date)}: "${clip(w.quote.replace(/\s+/g, ' '), 110)}" (${w.cite})`);
       }
     }
@@ -537,7 +497,7 @@ export async function cmdHook(root, cfg, sub, flags = {}, opts = {}) {
     if (owed.length) {
       console.log('PROMISED (overdue or due within 6h):');
       for (const w of owed.slice(0, 2)) console.log(`- ${clip(w.title, 80)} due ${w.due.slice(5, 16)}`);
-      if (owed.length > 2) console.log(`  + ${owed.length - 2} more: recollector now`);
+      if (owed.length > 2) console.log(`  + ${owed.length - 2} more: recollector board`);
     }
     if (isCorrection(text)) {
       const touched = proceduresFor(root, cfg, text, lane ? 1 : 2);
@@ -551,9 +511,18 @@ export async function cmdHook(root, cfg, sub, flags = {}, opts = {}) {
     return;
   }
   if (sub === 'send') return hookSend(root, cfg, input, {...opts, lane});
-  if (sub !== 'stop') fail('usage: recollector hook start|compact|prompt|send|stop|pre|tool');
+  if (sub === 'ask') {
+    const asked = askedInBox(input.tool_input), lines = [...answeredLines(answeredAlready(root, cfg, asked)), ...(opts.handedAlready?.(root, cfg, asked) || [])];
+    if (lines.length) console.log(JSON.stringify({hookSpecificOutput: {hookEventName: 'PreToolUse', permissionDecision: 'deny', permissionDecisionReason: `${lines.join('\n')}\nUse the answer and leave the question out. If it is a new question all the same, send it again.`}}));
+    return;
+  }
+  if (sub !== 'stop' && sub !== 'save') fail('usage: recollector hook start|compact|prompt|send|ask|stop|save|pre|tool');
   syncTranscript(root, cfg, input, lane);
-  if (input.stop_hook_active || !input.transcript_path || !existsSync(input.transcript_path)) return;
+  const unsaved = missingWords(root, cfg, input), say = (out = {}) => { if (unsaved || out.decision) console.log(JSON.stringify({...(unsaved ? {systemMessage: unsaved} : {}), ...out})); };
+  if (input.stop_hook_active || !input.transcript_path || !existsSync(input.transcript_path)) return say();
+  if (sub === 'save') return say();
+  const now = replies(input.transcript_path).now, again = [...answeredLines(answeredAlready(root, cfg, now)), ...(opts.handedAlready?.(root, cfg, now) || [])];
+  if (again.length) return say({decision: 'block', reason: `${again.join('\n')}\nTell the person in one line that you have the answer, and go on with it.`});
   let last = '', checked = false;
   for (const row of readFileSync(input.transcript_path, 'utf8').split('\n')) {
     if (!row.trim()) continue;
@@ -565,27 +534,37 @@ export async function cmdHook(root, cfg, sub, flags = {}, opts = {}) {
       if (typeof entry.message?.content === 'string' && entry.message.content.trim()) last = entry.message.content;
       for (const part of parts) {
         if (part.type === 'text' && part.text.trim()) last = part.text;
-        if (part.type === 'tool_use' && /recollector(?:\.mjs)?\b[^\n]*\bbefore\b/.test(JSON.stringify(part.input || {}))) checked = true;
+        if (part.type === 'tool_use' && /recollector(?:\.mjs)?\b[^\n]*\bcheck\b/.test(JSON.stringify(part.input || {}))) checked = true;
       }
     }
   }
-  if (!last.trim() || checked || isStamped(root, last)) return;
+  if (!last.trim() || checked || isStamped(root, last)) return say();
   const {ruleOut, rules} = beforeReport(root, cfg, last, {kind: 'message', hooks: opts.beforeHooks || null});
-  if (!rules.length) return;
+  if (!rules.length) return say();
   stampDraft(root, last, 'stop hook shown');
-  console.log(JSON.stringify({decision: 'block', reason: `This reply breaks a RULE line in the procedures and did not go through \`recollector before\` this turn. The records say:\n${ruleOut.join('\n')}\nIf it breaks one of these lines, send the corrected reply. If it does not, end the turn without another message.`}));
+  say({decision: 'block', reason: `This reply breaks a RULE line in the procedures and did not go through \`recollector check\` this turn. The records say:\n${ruleOut.join('\n')}\nIf it breaks one of these lines, send the corrected reply. If it does not, end the turn without another message.`});
+}
+
+export const askedInBox = input => [input?.ask, ...(Array.isArray(input?.questions) ? input.questions.map(q => q?.question) : [])].filter(q => typeof q === 'string' && q.trim()).join(' ');
+
+function replies(path) {
+  let text = '', box = '', final = '';
+  const whole = () => (!box || text.includes(box) ? text : `${text} ${box}`);
+  for (const row of readFileSync(path, 'utf8').split('\n')) {
+    let entry;
+    try { entry = JSON.parse(row); } catch { continue; }
+    if (entry.type === 'assistant') for (const part of Array.isArray(entry.message?.content) ? entry.message.content : []) {
+      if (part.type === 'text' && part.text.trim()) text = part.text;
+      else if (part.type === 'tool_use') box = askedInBox(part.input) || box;
+    }
+    if (entry.type === 'system' && entry.subtype === 'stop_hook_summary') { final = whole(); text = ''; box = ''; }
+  }
+  return {final, now: whole()};
 }
 
 export function answeredReply(path, max = 700) {
   if (!path || !existsSync(path)) return '';
-  let text = '', final = '';
-  for (const row of readFileSync(path, 'utf8').split('\n')) {
-    let entry;
-    try { entry = JSON.parse(row); } catch { continue; }
-    if (entry.type === 'assistant') for (const part of Array.isArray(entry.message?.content) ? entry.message.content : []) if (part.type === 'text' && part.text.trim()) text = part.text;
-    if (entry.type === 'system' && entry.subtype === 'stop_hook_summary') final = text;
-  }
-  const flat = (final || text).replace(/\S*#[wW]-\S*/g, '').replace(/\s+/g, ' ').trim();
+  const {final, now} = replies(path), flat = (final || now).replace(/\S*#[wW]-\S*/g, '').replace(/\s+/g, ' ').trim();
   return flat ? `answering: ${flat.length > max ? `...${flat.slice(-max)}` : flat}` : '';
 }
 

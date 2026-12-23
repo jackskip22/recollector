@@ -68,21 +68,6 @@ describe('team', () => {
   });
   afterEach(() => rmSync(root, {recursive: true, force: true}));
 
-  it('names a worker whose report waits on the lead, and not one the lead has answered', async () => {
-    const send = (to, from, body) => run(root, ['mail', 'send', to, '--from', from, '--body', body]);
-    const tick = () => Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, 1100);
-    send('ig5', 'lead', 'work');
-    send('ig9', 'lead', 'work');
-    tick();
-    send('lead', 'ig5', 'done');
-    send('lead', 'ig9', 'done');
-    tick();
-    send('ig9', 'lead', 'more work');
-    const {teamBoxes} = await import('./mail.mjs');
-    const rows = teamBoxes(root, {branch: 'mail', inbox: 'lead'}, {nowMs: Date.now() + 3 * 3600000});
-    assert.deepEqual(rows.map(r => [r.box, r.waitingHours >= 2]), [['ig5', true], ['ig9', false]]);
-    assert.deepEqual(teamBoxes(root, {branch: 'mail', inbox: 'lead', team: ['ig9']}, {nowMs: Date.now()}).map(r => r.box), ['ig9']);
-  });
 });
 
 describe('mail wipe alert', () => {

@@ -1,281 +1,29 @@
 import {existsSync, readdirSync, readFileSync, statSync} from 'node:fs';
-import {homedir} from 'node:os';
 import {basename, extname, join, relative, resolve} from 'node:path';
-import {
-  BOARD_BUDGET_BYTES, CLOSED_STATUSES, COMMON, FUNDAMENTALS_MAX, PROCEDURE_STEPS_MAX,
-  appendRowAtomic, clip, extractCitedWordIds, fail, formatAge, gitOut, gitStateFile,
-  isLiveWork, laneLogFile, loadDecisions, loadProcedures, loadWords, loadWork, nowInZone,
-  onMatchers, posix, printProcedure, proofsOnBranch, readRecords, slugify, stampMs,
-  withRecordsLock,
-} from './core.mjs';
-import {incoming, readCache, unrecorded} from './reconcile.mjs';
+import {COMMON, appendRowAtomic, clip, extractCitedWordIds, fail, gitStateFile, isPersonWords, laneLogFile, loadDecisions, loadProcedures, loadWords, loadWork, nowInZone, onMatchers, posix, printProcedure, readRecords, slugify, stampMs, stems, strongDecisions, withRecordsLock} from './core.mjs';
 
 const DAY = 24 * 3600e3;
 
 
-export const HEALTH_LIMITS = {
-  boardBytes: BOARD_BUDGET_BYTES,
-  pinned: 12,
-  fundamentals: FUNDAMENTALS_MAX,
-  steps: PROCEDURE_STEPS_MAX,
-  uncitedHours: 24,
-};
-
-export function beforeTally(root, hours = 24) {
-  const file = gitStateFile(root, 'recollector-before.tsv'), since = Date.now() - hours * 3600e3;
-  const t = {passed: 0, stopped: 0, waved: 0, by: new Map(), wavedBy: new Map()};
-  for (const row of existsSync(file) ? readFileSync(file, 'utf8').split('\n') : []) {
-    const [h, at, note = ''] = row.split('\t');
-    if (!h || !(Date.parse(at) >= since)) continue;
-    if (h === 'stop') { t.stopped++; for (const id of note.split(',').filter(Boolean)) t.by.set(id, (t.by.get(id) || 0) + 1); }
-    else if (note.startsWith('ok:')) {
-      t.waved++;
-      const rm = /\[rules:\s*([^\]]+)\]\s*$/.exec(note);
-      if (rm) for (const id of rm[1].split(',').map(s => s.trim()).filter(Boolean)) t.wavedBy.set(id, (t.wavedBy.get(id) || 0) + 1);
-    } else if (note !== 'stop hook shown') t.passed++;
-  }
-  return t;
-}
-
-export function evaluateCustomBudgets(root, cfg) {
-  const entries = Array.isArray(cfg.raw?.budgets) ? cfg.raw.budgets : [], rows = [];
-  for (const b of entries) {
-    if (!b || typeof b !== 'object') continue;
-    const name = String(b.name || b.path || b.dir || 'budget').trim(), fix = String(b.fix || '').trim();
-    if (b.path && Number.isFinite(Number(b.maxBytes))) {
-      const abs = resolve(root, b.path), value = existsSync(abs) ? statSync(abs).size : 0, limit = Number(b.maxBytes);
-      rows.push({measure: `${name} bytes`, value, limit, fix, over: value > limit});
-    } else if (b.path && Number.isFinite(Number(b.maxLines))) {
-      const abs = resolve(root, b.path), value = existsSync(abs) ? readFileSync(abs, 'utf8').split('\n').length : 0, limit = Number(b.maxLines);
-      rows.push({measure: `${name} lines`, value, limit, fix, over: value > limit});
-    } else if (b.dir && Number.isFinite(Number(b.maxFiles))) {
-      const abs = resolve(root, b.dir), value = existsSync(abs) ? readdirSync(abs).filter(f => !f.startsWith('.')).length : 0, limit = Number(b.maxFiles);
-      rows.push({measure: `${name} files`, value, limit, fix, over: value > limit});
-    } else if (Number.isFinite(Number(b.value)) && Number.isFinite(Number(b.limit))) {
-      const value = Number(b.value), limit = Number(b.limit);
-      rows.push({measure: name, value, limit, fix, over: value > limit});
-    }
-  }
-  return rows;
-}
-
-export function healthRows(root, cfg, {fetch = false, shippedUnsaved = null, repeatedUnnamed = null, repeatName = null, boardHooks = null, laneBoardFit = null, laneLine = null, pre = null} = {}) {
-  const nowZ = nowInZone(cfg), rows = [];
-  const add = (measure, value, limit, fix, over = value > limit) => rows.push({measure, value, limit, fix, over});
-  const allDecisions = pre?.decisions || readRecords(root, cfg, 'decisions').items;
-  const decisions = allDecisions.filter(d => (d.meta?.status || d.status || 'live') === 'live');
-  const procedures = pre?.procs || readRecords(root, cfg, 'procedures').items;
-  const fundamentals = readRecords(root, cfg, 'fundamentals');
-  const allWork = pre?.work || readRecords(root, cfg, 'work').items;
-  const wordsData = pre?.wordsData || readRecords(root, cfg, 'words');
-  const procText = procedures.map(p => p.rawText || `${JSON.stringify(p.meta || {})}\n${p.body || ''}`).join('\n');
-
-  add('pinned decisions (shown to every agent at start)', decisions.filter(d => d.meta?.pin === 'true' || d.pin === true).length, HEALTH_LIMITS.pinned, 'unpin the ones every agent does not need at start');
-  add('fundamentals', fundamentals.length, HEALTH_LIMITS.fundamentals, 'merge or drop one in records/fundamentals.md');
-
-  const hookFile = gitStateFile(root, 'recollector-hooks.tsv');
-  const stamps = existsSync(hookFile) ? readFileSync(hookFile, 'utf8').split('\n').filter(Boolean).map(l => l.split('\t')) : [];
-  const times = stamps.map(([, at]) => Date.parse(at) || 0).filter(Boolean), nowMs = Date.now();
-  const lastPrompt = Math.max(0, ...stamps.filter(([s]) => s === 'prompt').map(([, at]) => Date.parse(at) || 0));
-  const missing = [...(!times.length || nowMs - Math.max(...times) > DAY ? ['every hook'] : []),
-    ...(times.length && nowMs - Math.min(...times) > DAY && nowMs - lastPrompt > DAY ? ['the prompt hook'] : [])];
-  add('hooks that have not run on this machine in a day', missing.length, 0, missing.length ? `install them (recollector init --claude-code, or the project's install script, claude-code.md): ${missing.join(', ')}` : '');
-
-  if (cfg.raw.guard) {
-    const re = new RegExp(cfg.raw.guard);
-    const has = [join(root, '.claude', 'settings.json'), join(homedir(), '.claude', 'settings.json')].some(f => {
-      try { return (JSON.parse(readFileSync(f, 'utf8')).hooks?.PreToolUse || []).some(e => re.test(e.matcher || '')); } catch { return false; }
-    });
-    add('the guard against what bills the owner, missing from settings', has ? 0 : 1, 0, has ? '' : `put back the PreToolUse hook whose matcher matches ${cfg.raw.guard} (.claude/settings.json)`);
-  }
-
-  const file = laneLogFile(root, cfg);
-  const landed = existsSync(file) ? readFileSync(file, 'utf8').split('\n').filter(Boolean).map(l => l.split('\t')).filter(([stamp]) => nowZ.epochMs - stampMs(stamp, cfg, nowZ) < DAY) : [];
-  const bare = landed.filter(r => !r[4]);
-  add('work done in a day with no proof the tool checked', bare.length, 0, bare.length ? `close with item done <id> --proof commit:<sha>@<branch>|run:<log>|mail:<commit>: ${bare.slice(-3).map(r => clip(r[2], 50)).join(', ')}` : '');
-
-  const longSteps = procedures.filter(p => !p.id.startsWith('product-') && !/^Retired:/.test(p.title || '') && [...(p.body || '').matchAll(/^\d+\. /gm)].length > HEALTH_LIMITS.steps).map(p => p.id);
-  add('playbooks over twelve steps', longSteps.length, 0, longSteps.length ? `move mechanical steps into the tool: ${longSteps.join(', ')}` : '');
-
-  const toolDirs = cfg.raw?.health?.toolDirs || [], orphans = [];
-  for (const dir of toolDirs) {
-    const abs = join(root, dir);
-    if (!existsSync(abs)) continue;
-    for (const f of readdirSync(abs)) if (/\.(sh|mjs|js|py)$/.test(f) && !/\.test\./.test(f) && !procText.includes(f)) orphans.push(`${dir}/${f}`);
-  }
-  if (toolDirs.length) add('tools no playbook names (a second way to do a job)', orphans.length, 0, orphans.length ? `name it on its playbook's tool: line, or delete it: ${orphans.slice(0, 6).join(', ')}${orphans.length > 6 ? ' ...' : ''}` : '');
-
-  const work = allWork.filter(w => isLiveWork(w, cfg));
-  const noOwner = allWork.filter(w => !CLOSED_STATUSES.has(w.status) && !String(w.holder || '').trim()).map(w => w.id);
-  add('open items with no owner', noOwner.length, 0, noOwner.length ? `give each an owner with recollector item update <id> --holder <who>: ${noOwner.slice(0, 6).join(', ')}${noOwner.length > 6 ? ' ...' : ''}` : '');
-
-  const unsaved = pre?.unsaved ?? (shippedUnsaved ? shippedUnsaved(root, cfg, {fetch}) : []);
-  const lanes = Object.keys(cfg.raw?.lanes || {});
-  if (lanes.length && laneBoardFit && laneLine) {
-    const citedAll = new Set();
-    for (const r of [...allWork, ...allDecisions, ...procedures]) for (const c of extractCitedWordIds(r.rawText || `${Object.values(r.meta || {}).join('\n')}\n${r.body || ''}`)) citedAll.add(c);
-    const boardPre = {wordsData, work: allWork, decisions: allDecisions, procs: procedures, cited: citedAll, topCache: {unsaved}, proofHits: proofsOnBranch(root, cfg, allWork.filter(w => !CLOSED_STATUSES.has(w.status)))};
-    for (const id of lanes) {
-      const lane = {id, ...cfg.raw.lanes[id]};
-      const bytes = Buffer.byteLength(laneBoardFit(root, cfg, lane, HEALTH_LIMITS.boardBytes, boardHooks, boardPre).join('\n'));
-      add(`board ${id} bytes`, bytes, HEALTH_LIMITS.boardBytes, 'close finished items, merge duplicates, shorten next lines');
-      const stale = allWork.filter(w => (w.meta.lane || '') === lane.id && !CLOSED_STATUSES.has(w.status) && / STALE/.test(laneLine(w, cfg, nowZ))).length;
-      add(`board ${id} stale items`, stale, 0, `recollector board ${id}: update or close each STALE line`);
-    }
-  }
-
-  const cited = new Set();
-  for (const r of [...work, ...decisions, ...procedures]) for (const c of extractCitedWordIds(r.rawText || `${Object.values(r.meta || {}).join('\n')}\n${r.body || ''}`)) cited.add(c);
-  const backlogPath = join(root, cfg.recordsDir, 'backlog.md');
-  if (existsSync(backlogPath)) for (const c of extractCitedWordIds(readFileSync(backlogPath, 'utf8'))) cited.add(c);
-  const old = wordsData.allEntries.filter(w => !w.note && !cited.has(w.cite) && w.source !== 'relay' && w.source !== 'prompt'
-    && nowZ.epochMs - (stampMs(w.time || w.date, cfg, nowZ) || nowZ.epochMs) > HEALTH_LIMITS.uncitedHours * 3600e3
-    && nowZ.epochMs - (stampMs(w.time || w.date, cfg, nowZ) || 0) < 7 * DAY);
-  add("the person's words no record cites (last 7 days, older than a day)", old.length, 0, old.length ? `item update <id> --note ${old[0].cite}, or decide --words ${old[0].cite}` : '');
-  add('NOT SAVED (shipped, not on its home branch)', unsaved.length, 0, 'recollector shipped --list, then merge each into its home today');
-
-  const rep = repeatedUnnamed ? repeatedUnnamed(root, cfg, procText) : [], fmtRep = repeatName || (p => p);
-  add("work run three times in a day that no playbook's tool covers", rep.length, 0, rep.length ? `make each the job's one tool and name it on its playbook: ${rep.slice(0, 5).map(r => `${fmtRep(r.path)} (${r.n})`).join(', ')}` : '');
-
-  const t = beforeTally(root);
-  add('before waivers against stops (24h)', t.waved, Math.max(t.stopped, 1), 'a rule waved through twice is rewritten to stop only on what it can check', t.waved > t.stopped);
-  rows.push(...evaluateCustomBudgets(root, cfg));
-  return rows;
-}
-
-export function cmdHealth(root, cfg, flags, opts = {}) {
-  const rows = healthRows(root, cfg, {fetch: !flags.quick, ...opts});
-  for (const r of rows) console.log(`${r.over ? 'OVER' : 'ok  '}  ${r.measure}: ${r.value} (limit ${r.limit})${r.over && r.fix ? `\n      -> ${r.fix}` : ''}`);
-  const over = rows.filter(r => r.over).length;
-  console.log(over ? `health: ${over} of ${rows.length} over their limit` : `health: all ${rows.length} within their limits`);
-}
 
 
-export const LIMITS = {noHolder: 0, loose: 20, backlog: 0, pastDue: 10, staleDays: 7};
-const WAITS_ON_OWNER = /\b(?:him|his (?:yes|word|ok|answer|call)|he (?:approves|decides|sends|answers|accepts|places|signs|picks)|her|their (?:yes|word|ok|answer|call)|the owner|the person)\b/i;
-
-export const newestWordDate = w => (w.words || []).map(x => /^(\d{4}-\d{2}-\d{2})/.exec(String(x).trim())?.[1] || '').sort().at(-1) || '';
-export const waitsOnOwner = w => w.status === 'waiting on the owner' || WAITS_ON_OWNER.test(w.next || '');
-export const waitsOnHim = waitsOnOwner;
-
-export function vanishedWork(root, cfg, {nowMs = Date.now(), days = 2} = {}) {
-  const dir = cfg.recordsDir || 'records';
-  const log = gitOut(root, ['log', `--since=${new Date(nowMs - days * DAY).toISOString()}`, '--diff-filter=D', '--format=%x00%H', '--name-only', '--', `${dir}/work`], 8000);
-  const gone = new Map();
-  for (const chunk of log.split('\0').filter(Boolean)) {
-    const [sha, ...paths] = chunk.split('\n').map(l => l.trim()).filter(Boolean);
-    for (const p of paths) if (p.endsWith('.md') && !gone.has(p) && !existsSync(join(root, p))) gone.set(p, sha);
-  }
-  if (!gone.size) return [];
-  const read = f => { try { return readFileSync(f, 'utf8'); } catch { return ''; } };
-  const parts = [read(join(root, dir, 'lanes', 'landed.tsv')), read(join(root, 'handover', 'dispositions.tsv'))];
-  for (const sub of ['work', 'archive']) { const d = join(root, dir, sub); if (existsSync(d)) for (const f of readdirSync(d)) if (/\.(md|tsv)$/.test(f)) parts.push(read(join(d, f))); }
-  const named = parts.join('\n'), out = [];
-  for (const [p, sha] of gone) {
-    const id = p.split('/').pop().replace(/\.md$/, ''), title = (/^title: (.*)$/m.exec(gitOut(root, ['show', `${sha}^:${p}`], 5000)) || [])[1] || '';
-    if (named.includes(id) || (title && named.includes(title.slice(0, 60)))) continue;
-    out.push({id, title, sha: sha.slice(0, 12)});
-  }
-  return out;
-}
-
-export function recordHealth(root, cfg, {now = null, items = null, rec, loose, vanished} = {}) {
-  const nowZ = now || nowInZone(cfg, new Date(Number(Date.parse(process.env.RECOLLECTOR_NOW || '')) || Date.now()));
-  const limits = {...LIMITS, ...(cfg.raw?.health || {})};
-  const open = (items || loadWork(root, cfg).items).filter(w => !CLOSED_STATUSES.has(w.status));
-  const cache = loose !== undefined ? null : rec !== undefined ? rec : readCache(root);
-  const backlogFile = join(root, cfg.recordsDir || 'records', 'backlog.md');
-  const backlog = existsSync(backlogFile) ? readFileSync(backlogFile, 'utf8').split('\n').filter(l => l.startsWith('- ')).length : 0;
-  const staleBefore = nowZ.epochMs - limits.staleDays * DAY;
-  const stale = open.filter(w => { const d = newestWordDate(w); return d && Date.parse(`${d}T23:59:59Z`) < staleBefore; })
-    .map(w => ({w, date: newestWordDate(w), owner: waitsOnOwner(w)}))
-    .sort((a, b) => Number(b.owner) - Number(a.owner) || a.date.localeCompare(b.date) || a.w.id.localeCompare(b.w.id));
-  const counts = {
-    open: open.length,
-    noHolder: open.filter(w => !String(w.holder || '').trim()).length,
-    loose: loose !== undefined ? loose : (cache?.unfolded || []).filter(x => !(x.holders || []).length).length,
-    backlog,
-    pastDue: open.filter(w => { const due = stampMs(w.due, cfg, nowZ); return due && due < nowZ.epochMs; }).length,
-  };
-  const gone = vanished !== undefined ? vanished : vanishedWork(root, cfg, {nowMs: nowZ.epochMs});
-  const over = ['noHolder', 'loose', 'backlog', 'pastDue'].filter(k => counts[k] > limits[k]);
-  return {counts, over, stale, limits, nowZ, gone};
-}
-
-const LABEL = {noHolder: n => `${n} open with no holder`, loose: n => `${n} branches no record holds`, backlog: n => `${n} in the backlog`, pastDue: n => `${n} past due`};
-
-export function healthLines(root, cfg, opts = {}) {
-  const {counts, over, stale, limits, nowZ, gone} = recordHealth(root, cfg, opts), out = [];
-  if (gone.length) {
-    out.push(`WORK THAT VANISHED (${gone.length}): deleted from the records in the last two days with no landing, fate or other item naming it.`,
-      '  Put each back (git checkout <commit>^ -- records/work/<id>.md), then close it with `recollector item done` or `item decline`, which leave a line.',
-      ...gone.slice(0, 8).map(g => `- ${g.id} (deleted in ${g.sha}): ${clip(g.title, 100)}`), ...(gone.length > 8 ? [`  + ${gone.length - 8} more`] : []));
-  }
-  if (over.length) {
-    out.push(`RECORD OUT OF HAND: ${over.map(k => LABEL[k](counts[k].toLocaleString('en-US'))).join(', ')} (${counts.open} open).`,
-      '  Fix: start an integrator session now with the brief from `recollector integrator`,',
-      '  and tell the owner in your next message that you did. Building waits on nothing; the integrator works beside it.');
-  } else out.push(`RECORD HEALTHY: ${counts.open} open, ${counts.noHolder} with no holder, ${counts.loose} loose branches, ${counts.backlog} in the backlog.`);
-  if (stale.length) {
-    out.push(`OWNER WORDS OLDER THAN ${limits.staleDays} DAYS (${stale.length}): newer words or the live product may have overtaken these. Before you act on one or pass`,
-      '  it on, read their newer words on it. Where they or the live product contradict it, the newer one wins: rewrite it citing them.',
-      '  Finding no newer words is not a contradiction: it stands. Never put an overtaken record to the owner as a question.');
-    for (const {w, date, owner} of stale.slice(0, 5)) {
-      const age = formatAge(Math.max(0, nowZ.epochMs - Date.parse(`${date}T12:00:00Z`))).replace(/ \d+h$/, '');
-      out.push(`- ${w.id}: last word ${date} (${age} ago)${owner ? ', and it waits on the owner' : ''} | next: ${clip(w.next || 'none', 90)}`);
-    }
-    if (stale.length > 5) out.push(`  + ${stale.length - 5} more: recollector integrator`);
-  }
-  return out;
-}
-
-export function integratorBrief(root, cfg, opts = {}) {
-  const {counts, stale, limits} = recordHealth(root, cfg, opts);
-  const project = String(cfg.raw?.name || cfg.raw?.project || 'this project').trim();
-  return [
-    `You are the lead's integrator on ${project}. You keep the record true so no work is lost. You build no features.`,
-    '',
-    `Now: ${counts.open} open items, ${counts.noHolder} with no holder, ${counts.loose} branches no record holds, ${counts.backlog} in the backlog, ${counts.pastDue} past due, ${stale.length} citing only words from more than ${limits.staleDays} days ago.`,
-    '',
-    'Your work, in this order:',
-    '1. Land procedure and Recollector fixes the lead approved within the hour; a procedure fix never waits.',
-    '2. Give every open item a holder, and every branch a record or a line in handover/dispositions.tsv.',
-    '3. Sort the backlog to zero: each line ends done (with proof it is in the app), dropped for a reason, or open under a job with an owner.',
-    '4. Check each item that cites only old words against newer words (records/words) and the live product. Where they',
-    '   contradict it, the newer one wins: rewrite it yourself, citing the words that overtook it. Never put an overtaken record',
-    '   to the owner as a question. Only two recent statements that disagree, with nothing newer to settle them, go to the lead.',
-    '5. Not finding words is never a reason to archive, close or rewrite anything: it stands until something newer contradicts it.',
-    '   Archive a decision one at a time with `recollector burn --archive <id> --because "<the contradiction>"`.',
-    '6. Never delete a record file by hand. Close an item only with `recollector item done` (what it was for is done in the app and',
-    '   cannot be taken back; a merge alone is not done) or `item decline` (dropped by the owner\'s words, named), so its fate stays on the record.',
-    '7. A rule about how a job is done is a step of that job\'s one procedure, ending with its cites (`recollector decide',
-    '   --into <procedure>`). Folding decisions or rewriting a procedure keeps every rule: a step backed by owner words stays until',
-    '   newer words replace it. `recollector procedures --lost` names each that fell out: put it back, or name the words that replaced it.',
-    '',
-    'Run `recollector today` at the start of each turn. Report to the lead by team mail when its top line reads RECORD HEALTHY.',
-    ...(stale.length ? ['', 'Oldest first, the ones that wait on the owner leading:', ...stale.slice(0, 40).map(({w, date, owner}) => `- ${w.id} (last word ${date}${owner ? ', waits on the owner' : ''})`)] : []),
-  ];
-}
-
-export function cmdIntegrator(root, cfg) {
-  let loose;
-  try { const mailed = incoming(root, cfg), named = new Set(mailed.map(n => n.branch)); loose = mailed.length + unrecorded(root, cfg).filter(b => !named.has(b.branch)).length; } catch {}
-  for (const l of integratorBrief(root, cfg, {loose})) console.log(l);
-}
 
 
 const FILLER = String.raw`(?:(?:ok(?:ay|ie dokie)?|yes|yeah|yep|so|cool|boom|alright|right|well|now|please|pls|plz|and|also|btw|oh|hey|great|nice|sweet|perfect|sure|dude|bro|bruh)[\s,.!]+)*`;
-const OPENERS = String.raw`(?:(?:let'?s|can you|could you|will you|would you|please|pls|plz|just|we should|we need to)\s+){0,2}(?:also\s+|pls\s+|plz\s+|please\s+|just\s+)?`;
+const OPENERS = String.raw`(?:(?:let'?s|can you|could you|will you|would you|you can|you may|you should|you could|feel free to|go ahead and|i want you to|i need you to|i'?d like you to|please|pls|plz|just|we should|we need to)\s+){0,2}(?:also\s+|pls\s+|plz\s+|please\s+|just\s+)?`;
 const VERBS = ['make', 'finalise', 'finalize', 'publish', 'ship', 'build', 'fix', 'add', 'remove', 'put', 'send', 'launch', 'get',
   'run', 'use', 'update', 'change', 'create', 'write', 'check', 'double check', 'test', 'deploy', 'release', 'land', 'merge', 'start', 'stop',
   'delete', 'move', 'keep', 'give', 'show', 'set', 'work on', 'finish', 'redo', 'rebuild', 'turn', 'bring', 'drop', 'cut',
   'switch', 'install', 'redesign', 'rename', 'replace', 'find', 'enable', 'disable', 'link', 'upgrade'];
 const NEED = /\b(?:needs? to (?:have|be|include|show|say|mention|use|go|get)|must (?:have|be))\b/i;
+const SHOULD = /\b(?:should|ought to|has to|have to)\s+(?:(?:also|just|only|always|never|not)\s+)?(?:be|have|find|show|say|open|work|look|use|get|go|keep|stay|let|allow|include|support|print|save|sync|load|run|make|do)\b/i;
+const NOT_A_THING = /^\s*(?:i|we|you|they|if|what|why|how|when|maybe)\b|\b(?:i|you|we|they)\s+(?:should|have to|ought)\b|\?\s*$/i;
+const wantsOf = text => text.length < 400 && text.split(/(?<=[.?!])\s+|\n/).some(s => SHOULD.test(s) && !NOT_A_THING.test(s));
 const ARCH_SOURCE_RE = /\.(?:md|txt|tsv)(?:#L\d+)?$/i;
 const NON_ORDER_CODE_RE = /\{\s*(?:\/\/|"[^"]+"\s*:)|(?:^|\s)[\w-]+\.(?:jsonc?|toml|ya?ml)\b[\s\S]*\{/i;
 const NON_ORDER_HEADER_RE = /^(?:his|her|their)\s+words,\s+dictated\b/i;
 const NON_ORDER_STATUS_RE = /^(?:test|tests|build|check|deploy|run|merge|push)\s+(?:done|passed|failed|ok|finished|green|complete|ready)[.!]?$/i;
-const NON_ORDER_IDIOM_RE = /^get\s+a\s+grip\b/i;
+const NON_ORDER_IDIOM_RE = /^get\s+a\s+grip\b|^you\s+(?:can|may|could)\s+(?:also\s+|just\s+)?(?:use|keep|run|check|test|find|get|stop|start|show|give|send|turn|see)\b/i;
 const INTERROGATIVE_RE = /^(?:why|how|what|who|where|when|is|are|was|were|did|does|do)\b/i;
 const POLITE_ASK_RE = /^(?:can|could|will|would)\s+you\b/i;
 const EPISTEMIC_MUST_RE = /\b(?:you|it|he|she|they|that|this)\s+must\s+be\s+\w+ing\b|\bwhatever\s+must\s+be\b/i;
@@ -287,7 +35,7 @@ export function isOrder(quote, extraVerbs = []) {
   const lead = text.replace(/^(?:(?:dude|bro|bruh|man|wait|hey|oh|so|but|and|no|nope|nah|what the fuck)[\s,.!?]+)+/i, '');
   if (INTERROGATIVE_RE.test(lead) && !POLITE_ASK_RE.test(lead)) return false;
   const verbs = [...VERBS, ...extraVerbs].map(v => v.replace(/[.*+?^${}()|[\]\\]/g, '\\$&').replace(/\s+/g, '\\s+')).join('|');
-  return new RegExp(`^${FILLER}${OPENERS}(?:${verbs})\\b`, 'i').test(text) || (NEED.test(text.slice(0, 180)) && !EPISTEMIC_MUST_RE.test(text));
+  return new RegExp(`^${FILLER}${OPENERS}(?:${verbs})\\b`, 'i').test(text) || (NEED.test(text.slice(0, 180)) && !EPISTEMIC_MUST_RE.test(text)) || wantsOf(text);
 }
 
 function heldCites(root, cfg, items, decisions, procedures) {
@@ -308,14 +56,17 @@ function heldCites(root, cfg, items, decisions, procedures) {
   return cited;
 }
 
+const sameSaid = w => String(w.quote).toLowerCase().replace(/[^\p{L}\p{N}]+/gu, ' ').trim();
+
 export function unheldOrders(root, cfg, {wordsData = null, items = null, decisions = null, procedures = null, now = null} = {}) {
   const words = wordsData || loadWords(root, cfg);
   const cited = heldCites(root, cfg, items || loadWork(root, cfg).items, decisions || loadDecisions(root, cfg).items, procedures || loadProcedures(root, cfg).items);
   const days = Number(cfg.orders?.days ?? 7), extra = Array.isArray(cfg.orders?.verbs) ? cfg.orders.verbs : [];
   const today = (now?.stamp || new Date().toISOString()).slice(0, 10);
   const since = new Date(Date.parse(`${today}T00:00:00Z`) - Math.max(0, days - 1) * DAY).toISOString().slice(0, 10);
+  const held = new Set(words.allEntries.filter(w => cited.has(w.cite)).map(sameSaid)), last = new Map(words.allEntries.map(w => [sameSaid(w), w]));
   return words.allEntries
-    .filter(w => w.date >= since && !w.note && w.source !== 'relay' && !ARCH_SOURCE_RE.test(String(w.source || '')) && !w.supersededBy && !cited.has(w.cite) && isOrder(w.quote, extra))
+    .filter(w => w.date >= since && last.get(sameSaid(w)) === w && !held.has(sameSaid(w)) && !w.note && w.source !== 'relay' && !ARCH_SOURCE_RE.test(String(w.source || '')) && !w.supersededBy && !cited.has(w.cite) && isOrder(w.quote, extra))
     .sort((a, b) => `${a.date} ${a.time}`.localeCompare(`${b.date} ${b.time}`));
 }
 
@@ -330,32 +81,35 @@ function orderTokens(text) {
   return [...out];
 }
 
-export function matchingOrders(root, cfg, query, {wordsData = null, items = null, decisions = null, procedures = null, now = null, limit = 3, excludeCite = ''} = {}) {
+export function orderBehind(root, cfg, title) {
+  const want = stems(title), words = loadWords(root, cfg), now = nowInZone(cfg), week = now.epochMs - 7 * DAY;
+  const cited = heldCites(root, cfg, loadWork(root, cfg).items, loadDecisions(root, cfg).items, loadProcedures(root, cfg).items);
+  const found = words.allEntries.filter(w => isPersonWords(w) && !w.note && !w.supersededBy && !cited.has(w.cite) && !/^@["/]/.test(w.quote) && stampMs(w.time || w.date, cfg, now) >= week).map(w => {
+    const own = stems(w.quote), shared = [...want].filter(t => own.has(t)).length;
+    return {w, shared, says: shared / Math.max(1, want.size), holds: shared / Math.max(1, own.size)};
+  }).filter(x => (x.shared >= 2 && x.says >= 0.6 && x.holds >= 0.1) || (x.shared >= 3 && x.holds >= 0.2)).sort((a, b) => b.says + b.holds - a.says - a.holds);
+  return found.length && !(found[1] && found[1].says + found[1].holds === found[0].says + found[0].holds && sameSaid(found[1].w) !== sameSaid(found[0].w)) ? found[0].w : null;
+}
+
+export function matchingOrders(root, cfg, query, {wordsData = null, items = null, decisions = null, procedures = null, now = null, limit = 3, excludeCite = '', atLeast = 0} = {}) {
   const qToks = orderTokens(query);
   if (!qToks.length) return [];
-  const orders = unheldOrders(root, cfg, {wordsData, items, decisions, procedures, now}), minHits = qToks.length >= 2 ? 2 : 1, scored = [];
+  const orders = unheldOrders(root, cfg, {wordsData, items, decisions, procedures, now}), minHits = Math.max(atLeast, qToks.length >= 2 ? 2 : 1), scored = [];
   for (const w of orders) {
     if (excludeCite && w.cite === excludeCite) continue;
     const hay = ` ${String(w.quote || '').toLowerCase().replace(/[^a-z0-9.\-]+/g, ' ')} `;
     let hits = 0, rareHits = 0;
     for (const tok of qToks) if (hay.includes(` ${tok}`) || (tok.length >= 5 && hay.includes(tok))) { hits++; if (tok.length >= 6) rareHits++; }
-    if (hits >= minHits || (qToks.length <= 3 && rareHits >= 1)) scored.push({w, hits, rareHits});
+    if (hits >= minHits || (!atLeast && qToks.length <= 3 && rareHits >= 1)) scored.push({w, hits, rareHits});
   }
   return scored.sort((a, b) => b.hits - a.hits || b.rareHits - a.rareHits || `${b.w.date} ${b.w.time}`.localeCompare(`${a.w.date} ${a.w.time}`)).slice(0, limit).map(x => x.w);
 }
 
-const holdHow = '(hold each: item open|update --words <cite>, decide --words <cite>, or note <cite> "<why it needs nothing>")';
+const holdHow = '(hold each: item open|update --words <cite>, decide --words <cite>, or save --note <cite> "<why it needs nothing>")';
 export const orderLine = w => `- ${String(w.time || w.date).slice(0, 16)}: "${clip(w.quote.replace(/\s+/g, ' '), 110)}" (${w.cite})`;
-export function orderLines(orders, {max = 10} = {}) {
-  if (!orders.length) return [];
-  const head = Math.min(2, Math.floor(max / 3)), tail = max - head;
-  const show = orders.length > max ? [...orders.slice(0, head), ...orders.slice(-tail)] : orders;
-  return [`ORDERS NOBODY HOLDS (${orders.length}, oldest first ${holdHow}):`, ...show.map(orderLine),
-    ...(orders.length > show.length ? [`  + ${orders.length - show.length} more between them: recollector orders`] : [])];
-}
 export function cmdOrders(root, cfg) {
   const orders = unheldOrders(root, cfg);
-  if (!orders.length) { console.log('Every order of the person in the window is held by an item, a decision or a note.'); return; }
+  if (!orders.length) { console.log('No open order found: every message that reads like one is held by an item, a decision or a note.'); return; }
   console.log(`ORDERS NOBODY HOLDS (${orders.length}, oldest first ${holdHow}):`);
   for (const w of orders) console.log(orderLine(w));
 }
@@ -367,17 +121,13 @@ export function owedRules(decisions, product = '') {
 }
 export const owedHow = id => `recollector decide --name ${id} --test <the test that checks it>`;
 const owedRow = d => `- ${String(d.updated || '').slice(0, 10)} ${d.specs.join(',')}: ${d.title}`;
-export function owedLines(decisions, {max = 3} = {}) {
-  const owed = owedRules(decisions);
-  return owed.length ? [`OWED (${owed.length} product rules no test checks yet, oldest first: recollector owed):`, ...owed.slice(0, max).map(d => clip(owedRow(d), 160))] : [];
-}
 export function cmdOwed(root, cfg, flags, rest) {
   const product = rest.join(' ').trim(), owed = owedRules(loadDecisions(root, cfg).items, product);
   if (!owed.length) { console.log(`No product rule is owed${product ? ` on ${slugify(product)}` : ''}: a test checks every one.`); return; }
   console.log(`OWED (${owed.length} product rules no test checks yet, oldest first. Make each true, write the test that checks it, then: ${owedHow('<id>')}):`);
   const cap = flags.full ? owed.length : 20;
   for (const d of owed.slice(0, cap)) console.log(`${clip(owedRow(d), 200)} [${d.id}]`);
-  if (owed.length > cap) console.log(`  + ${owed.length - cap} more: recollector owed${product ? ` ${product}` : ''} --full`);
+  if (owed.length > cap) console.log(`  + ${owed.length - cap} more: recollector about --owed${product ? ` ${product}` : ''} --full`);
 }
 
 
@@ -528,7 +278,7 @@ export function scanGates(targetPath, {patterns = DEFAULT_GATE_PATTERNS, maxByte
 }
 
 export function deployNotes(root, cfg, {product, targetPath = '', procedureId = '', full = false} = {}) {
-  if (!product) fail('usage: recollector deploy-notes <product> [path]');
+  if (!product) fail('usage: recollector ship --notes <product> [path]');
   const spec = readRecords(root, cfg, 'specs', {product}), procs = readRecords(root, cfg, 'procedures').items;
   const deployProc = procedureId ? procs.find(p => p.id === procedureId) : procs.find(p => /\bdeploy\b/i.test(`${p.id} ${p.title} ${p.when}`));
   const procedureText = deployProc ? printProcedure(deployProc, root, cfg) : '';
@@ -557,4 +307,13 @@ export function cmdDeployNotes(root, cfg, flags, pos) {
   const product = pos[0] || '', targetPath = flags.path || pos[1] || '';
   const res = deployNotes(root, cfg, {product, targetPath, procedureId: typeof flags.procedure === 'string' ? flags.procedure : '', full: Boolean(flags.full)});
   for (const line of res.lines) console.log(line);
+}
+
+export function decisionsBehind(root, cfg) {
+  const now = nowInZone(cfg), {allEntries, byCite} = loadWords(root, cfg), {items} = loadDecisions(root, cfg), at = w => stampMs(w?.time || w?.date, cfg, now), behind = new Map();
+  const newest = allEntries.filter(w => isPersonWords(w) && !w.supersededBy && now.epochMs - at(w) < 7 * DAY).sort((a, b) => at(b) - at(a));
+  for (const w of newest) for (const d of strongDecisions(cfg, w.quote, items)) {
+    if (!behind.has(d.id) && !d.words.includes(w.cite) && !d.words.some(c => at(byCite.get(c)) >= at(w))) behind.set(d.id, `decision ${d.id}: they spoke of it again and it does not cite it (${w.cite}). Read the words, then decide again with --words`);
+  }
+  return [...behind.values()];
 }

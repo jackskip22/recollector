@@ -1,0 +1,115 @@
+{
+ "theirs": {
+  "line": "Ask the person only about what is theirs alone, and name which in the question: what a release contains, what comes first or waits, what they made or chose and what people see, or what bills them. Everything else is ours to decide, do and tell them after.",
+  "about": {
+   "release": [
+    "release",
+    "releases",
+    "released",
+    "ship",
+    "ships",
+    "shipped",
+    "shipping",
+    "version",
+    "scope",
+    "launch",
+    "live",
+    "store",
+    "submit",
+    "submission",
+    "publish",
+    "deploy"
+   ],
+   "order": [
+    "first",
+    "later",
+    "wait",
+    "waits",
+    "park",
+    "parked",
+    "priority",
+    "order",
+    "mission",
+    "focus",
+    "next"
+   ],
+   "made": [
+    "logo",
+    "logos",
+    "icon",
+    "icons",
+    "wording",
+    "words",
+    "name",
+    "screen",
+    "screens",
+    "picture",
+    "pictures",
+    "design",
+    "color",
+    "colour",
+    "yours",
+    "you made",
+    "you chose",
+    "your word"
+   ],
+   "bills": [
+    "bill",
+    "bills",
+    "billing",
+    "cost",
+    "costs",
+    "pay",
+    "paid",
+    "price",
+    "pricing",
+    "spend",
+    "subscription",
+    "money",
+    "charge",
+    "card",
+    "$"
+   ]
+  }
+ },
+ "unbuilt": {
+  "match": "[^.\\n]*\\b(?:not built(?: yet)?|worth (?:doing|building|exploring|trying)|could (?:also )?(?:add|build|try)|nice to have|left for later|for a later (?:version|release))\\b[^.\\n]*",
+  "line": "Every idea the draft names as not built or worth doing is built now or opened as an item this turn (item open, or item idea for what needs their yes). Open each, then rerun with --ok \"held: <item ids>\"."
+ },
+ "platforms": [
+  {
+   "spec": "ios",
+   "names": [
+    "iOS apps"
+   ],
+   "match": "(^|[^a-z0-9])(ios|iphones?|ipads?|app store)(?![a-z0-9])",
+   "stems": [
+    "ios",
+    "iphon",
+    "ipad"
+   ]
+  },
+  {
+   "spec": "android",
+   "names": [
+    "Android apps"
+   ],
+   "match": "(^|[^a-z0-9])(android|google play|play store|play console)(?![a-z0-9])",
+   "stems": [
+    "android",
+    "play"
+   ]
+  },
+  {
+   "spec": "windows",
+   "names": [
+    "Windows apps"
+   ],
+   "match": "(^|[^a-z0-9])(windows|msix|microsoft store)(?![a-z0-9])",
+   "stems": [
+    "window",
+    "msix"
+   ]
+  }
+ ]
+}

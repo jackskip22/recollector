@@ -52,7 +52,7 @@ describe('Item 5: recollector run and runs', () => {
 
   beforeEach(() => {
     root = mkdtempSync(join(tmpdir(), 'recollector2-run-test-'));
-    runCli(root, ['init', '--no-billing-guard']);
+    runCli(root, ['init']);
     writeFileSync(join(root, 'records', 'config.json'), JSON.stringify({timezone: 'UTC', tzLabel: 'UTC'}, null, 2));
   });
 
@@ -154,7 +154,7 @@ describe('Item 5: recollector run and runs', () => {
     assert.equal(rowsAfter[0].status, 'started');
     assert.equal(rowsAfter[0].end, null);
 
-    const ssOut = runCli(root, ['session-start']).stdout;
+    const ssOut = runCli(root, ['watch', 'start']).stdout;
     assert.match(ssOut, /interrupted/i);
     assert.match(ssOut, /long-build/);
     assert.match(ssOut, /recollector run long-build --/);

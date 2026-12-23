@@ -43,7 +43,7 @@ describe('Recollector 2.0 item 2: a choice closes the question', () => {
 
   beforeEach(() => {
     root = mkdtempSync(join(tmpdir(), 'recollector2-choice-test-'));
-    runCli(root, ['init', '--no-billing-guard']);
+    runCli(root, ['init']);
     writeFileSync(join(root, 'records', 'config.json'), JSON.stringify({
       timezone: 'UTC',
       tzLabel: 'UTC',
@@ -57,7 +57,7 @@ describe('Recollector 2.0 item 2: a choice closes the question', () => {
   it('1. --ask writes question, options and stamped asked; board lists under WAITING ON THE PERSON; before --kind owner reminds ASK when unrecorded', () => {
     runCli(root, ['item', 'open', 'Plugin release scope', '--name', 'plugin-scope', '--status', 'running']);
 
-    const beforeAsk = runCli(root, ['before', '--kind', 'owner', 'Should the release ship Alpha, Beta or Gamma?'], 0);
+    const beforeAsk = runCli(root, ['check', '--kind', 'owner', 'Should the release ship Alpha, Beta or Gamma?'], 0);
     assert.match(beforeAsk.stdout, /ASK: record it with item update <id> --ask/);
     assert.match(beforeAsk.stdout, /PASS/);
 
@@ -75,12 +75,12 @@ describe('Recollector 2.0 item 2: a choice closes the question', () => {
     assert.match(boardOut, /ago\) \[plugin-scope\]/);
     assert.doesNotMatch(boardOut, /\b(?:his|him|he)\b/i);
 
-    const afterAsk = runCli(root, ['before', '--kind', 'owner', 'Should the release ship Alpha, Beta or Gamma?'], 0);
+    const afterAsk = runCli(root, ['check', '--kind', 'owner', 'Should the release ship Alpha, Beta or Gamma?'], 0);
     assert.doesNotMatch(afterAsk.stdout, /ASK: record it with item update/);
   });
 
   it('2. decide --chose A --not "B|C" --words <cite> --question <id> writes three decisions, clears question, writes answered, and removes from WAITING ON THE PERSON', () => {
-    const cite = /recorded (\S+)/.exec(runCli(root, ['word', 'Go with A, not B or C.']).stdout)[1];
+    const cite = /recorded (\S+)/.exec(runCli(root, ['save', 'Go with A, not B or C.']).stdout)[1];
     runCli(root, ['item', 'open', 'Pick route', '--name', 'pick-route', '--status', 'running']);
     runCli(root, ['item', 'update', 'pick-route', '--ask', 'Pick route A, B or C?', '--options', 'A|B|C']);
 
@@ -110,7 +110,7 @@ describe('Recollector 2.0 item 2: a choice closes the question', () => {
     const boardOut = runCli(root, ['board']).stdout;
     assert.doesNotMatch(boardOut, /WAITING ON THE PERSON/);
 
-    const declineCite = /recorded (\S+)/.exec(runCli(root, ['word', 'Skip both X and Y.']).stdout)[1];
+    const declineCite = /recorded (\S+)/.exec(runCli(root, ['save', 'Skip both X and Y.']).stdout)[1];
     runCli(root, ['item', 'open', 'Decline check', '--name', 'decline-check', '--status', 'running']);
     runCli(root, ['item', 'update', 'decline-check', '--ask', 'Want X or Y?', '--options', 'X|Y']);
     runCli(root, ['decide', '--not', 'X|Y', '--words', declineCite, '--question', 'decline-check', '--done']);
@@ -121,7 +121,7 @@ describe('Recollector 2.0 item 2: a choice closes the question', () => {
   });
 
   it('3. options A|B|C|D with no D refuses naming D; adding --open D with their words succeeds', () => {
-    const cite = /recorded (\S+)/.exec(runCli(root, ['word', 'Choose A, skip B and C, leave D open for now.']).stdout)[1];
+    const cite = /recorded (\S+)/.exec(runCli(root, ['save', 'Choose A, skip B and C, leave D open for now.']).stdout)[1];
     runCli(root, ['item', 'open', 'Four choices', '--name', 'four-choices', '--status', 'running']);
     runCli(root, ['item', 'update', 'four-choices', '--ask', 'Choose between A, B, C, or D?', '--options', 'A|B|C|D']);
 
@@ -139,46 +139,46 @@ describe('Recollector 2.0 item 2: a choice closes the question', () => {
   });
 
   it('4. a later before draft that proposes B prints No: B (the person chose A instead) among its decided lines', () => {
-    const cite = /recorded (\S+)/.exec(runCli(root, ['word', 'Go with A, not B or C.']).stdout)[1];
+    const cite = /recorded (\S+)/.exec(runCli(root, ['save', 'Go with A, not B or C.']).stdout)[1];
     runCli(root, ['item', 'open', 'Pick route', '--name', 'pick-route', '--status', 'running']);
     runCli(root, ['item', 'update', 'pick-route', '--ask', 'Pick route A, B or C?', '--options', 'A|B|C']);
     runCli(root, ['decide', '--chose', 'A', '--not', 'B|C', '--words', cite, '--question', 'pick-route']);
 
-    const beforeOut = runCli(root, ['before', 'We are building B next for the release.'], 0).stdout;
+    const beforeOut = runCli(root, ['check', 'We are building B next for the release.'], 0).stdout;
     assert.match(beforeOut, /DECIDED/);
     assert.match(beforeOut, /No: B \(the person chose A instead\)/);
 
-    const showOut = runCli(root, ['before', '--show', 'We are building B next for the release.'], 0).stdout;
+    const showOut = runCli(root, ['check', '--show', 'We are building B next for the release.'], 0).stdout;
     assert.match(showOut, /No: B \(the person chose A instead\)/);
   });
 
   it('5. without --question, one matching asked item is found and named; two matching asked items refuse and list both', () => {
-    const cite = /recorded (\S+)/.exec(runCli(root, ['word', 'Ship the acme converter plugin first, skip the audio plugin.']).stdout)[1];
     runCli(root, ['item', 'open', 'Acme plugin choice', '--name', 'acme-choice', '--status', 'running']);
     runCli(root, ['item', 'update', 'acme-choice', '--ask', 'Which acme plugin should we build?', '--options', 'Converter|Audio']);
+    const cite = /recorded (\S+)/.exec(runCli(root, ['save', 'Ship the acme converter plugin first, skip the audio plugin.']).stdout)[1];
 
     const oneOut = runCli(root, ['decide', '--chose', 'Converter', '--not', 'Audio', '--words', cite], 0).stdout;
     assert.match(oneOut, /acme-choice/);
     const p1 = parseFrontMatter(readFileSync(join(root, 'records', 'work', 'acme-choice.md'), 'utf8'));
     assert.equal(p1.meta.answered, cite);
 
-    const cite2 = /recorded (\S+)/.exec(runCli(root, ['word', 'Use desktop sync for markdown vaults.']).stdout)[1];
     runCli(root, ['item', 'open', 'Markdown vault sync mode', '--name', 'vault-sync-mode', '--status', 'running']);
     runCli(root, ['item', 'update', 'vault-sync-mode', '--ask', 'Which markdown vault sync mode?']);
     runCli(root, ['item', 'open', 'Markdown vault storage', '--name', 'vault-storage', '--status', 'running']);
     runCli(root, ['item', 'update', 'vault-storage', '--ask', 'Where should markdown vault sync store backups?']);
 
+    const cite2 = /recorded (\S+)/.exec(runCli(root, ['save', 'Use desktop sync for markdown vaults.']).stdout)[1];
     const twoBad = runCli(root, ['decide', '--chose', 'Desktop sync', '--words', cite2], 'fail');
     assert.match(twoBad.stderr, /vault-sync-mode/);
     assert.match(twoBad.stderr, /vault-storage/);
 
-    const cite3 = /recorded (\S+)/.exec(runCli(root, ['word', 'Paint the spacecraft chartreuse.']).stdout)[1];
+    const cite3 = /recorded (\S+)/.exec(runCli(root, ['save', 'Paint the spacecraft chartreuse.']).stdout)[1];
     const zeroOut = runCli(root, ['decide', '--chose', 'Chartreuse spacecraft', '--words', cite3], 0).stdout;
     assert.match(zeroOut, /no item was closed/i);
 
     runCli(root, ['item', 'open', 'Arrow rule', '--name', 'arrow-rule', '--status', 'running']);
     runCli(root, ['item', 'update', 'arrow-rule', '--ask', 'Should touch screens show the scroll arrows?', '--options', 'Yes|No']);
-    const cite4 = /recorded (\S+)/.exec(runCli(root, ['word', 'Signing notices should never touch email.']).stdout)[1];
+    const cite4 = /recorded (\S+)/.exec(runCli(root, ['save', 'Signing notices should never touch email.']).stdout)[1];
     const looseOut = runCli(root, ['decide', '--chose', 'Notices through the apps', '--words', cite4], 0).stdout;
     assert.match(looseOut, /no item was closed/i);
 
@@ -186,7 +186,7 @@ describe('Recollector 2.0 item 2: a choice closes the question', () => {
     const earlyOut = runCli(root, ['decide', '--chose', 'Arrows shown', '--words', '2026-01-01#w-20260101-0900'], 0).stdout;
     assert.match(earlyOut, /no item was closed/i);
 
-    const cite5 = /recorded (\S+)/.exec(runCli(root, ['word', 'The scroll arrows on touch screens must not jump.']).stdout)[1];
+    const cite5 = /recorded (\S+)/.exec(runCli(root, ['save', 'The scroll arrows on touch screens must not jump.']).stdout)[1];
     const noneOut = runCli(root, ['decide', '--chose', 'Arrows never jump', '--words', cite5, '--question', 'none'], 0).stdout;
     assert.match(noneOut, /no item was closed/i);
   });
@@ -203,11 +203,11 @@ describe('Recollector 2.0 item 2: a choice closes the question', () => {
     const boardRej = runCli(root, ['board']).stdout;
     assert.match(boardRej, /Cloud backup[^\n]*NOTE \(the agent's, not the person's\): waits after 9\.0\.0/);
 
-    const nonWaitCite = /recorded (\S+)/.exec(runCli(root, ['word', 'Cloud backup looks interesting.']).stdout)[1];
+    const nonWaitCite = /recorded (\S+)/.exec(runCli(root, ['save', 'Cloud backup looks interesting.']).stdout)[1];
     runCli(root, ['item', 'update', 'cloud-backup', '--status', 'parked', '--words', nonWaitCite, '--next', 'waits after 9.0.0'], 0);
     assert.equal(parseFrontMatter(readFileSync(join(root, 'records', 'work', 'cloud-backup.md'), 'utf8')).meta.status, 'running');
 
-    const waitCite = /recorded (\S+)/.exec(runCli(root, ['word', 'Leave cloud backup until after 9.0.0 ships.']).stdout)[1];
+    const waitCite = /recorded (\S+)/.exec(runCli(root, ['save', 'Leave cloud backup until after 9.0.0 ships.']).stdout)[1];
     runCli(root, ['item', 'update', 'cloud-backup', '--status', 'parked', '--words', waitCite, '--next', 'after 9.0.0'], 0);
     const afterPark = parseFrontMatter(readFileSync(join(root, 'records', 'work', 'cloud-backup.md'), 'utf8'));
     assert.equal(afterPark.meta.status, 'parked');
@@ -319,7 +319,7 @@ describe('Recollector 2.0 item 2: a choice closes the question', () => {
       '## Bar',
       '- Plugin loads in Acme.',
     ].join('\n');
-    const beforeOut = runCli(root, ['before', '--kind', 'packet', packetDraft], 0).stdout;
+    const beforeOut = runCli(root, ['check', '--kind', 'packet', packetDraft], 0).stdout;
     assert.match(beforeOut, /No: Tag Finder for Acme \(the person chose Note Sorter for Acme instead\)/);
   });
 

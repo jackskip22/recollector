@@ -128,8 +128,9 @@ describe('Recollector 2.0 item 6a: recollector return', () => {
     root = mkdtempSync(join(tmpdir(), 'recollector2-return-test-'));
     bare = mkdtempSync(join(tmpdir(), 'recollector2-return-bare-'));
     workDir = mkdtempSync(join(tmpdir(), 'recollector2-return-zips-'));
-    runCli(root, ['init', '--no-billing-guard']);
+    runCli(root, ['init']);
     writeFileSync(join(root, 'records', 'config.json'), JSON.stringify({
+      plugins: ['deliver'],
       timezone: 'UTC',
       tzLabel: 'UTC',
       mainBranches: ['main'],
@@ -211,6 +212,7 @@ describe('Recollector 2.0 item 6a: recollector return', () => {
     const pkgBase = git(root, ['rev-parse', 'HEAD']).trim();
 
     writeFileSync(join(root, 'records', 'config.json'), JSON.stringify({
+      plugins: ['deliver'],
       timezone: 'UTC',
       tzLabel: 'UTC',
       mainBranches: ['main'],
@@ -247,7 +249,7 @@ describe('Recollector 2.0 item 6a: recollector return', () => {
 
   it('3. checks changed public files for decided exact wording and prints DECIDED LINE NOT USED when missing', () => {
     const base = git(root, ['rev-parse', 'HEAD']).trim();
-    const cite = runCli(root, ['word', 'For Widget Studio write Edit offline in one tiny file and Nothing ever leaves your device.']).stdout.match(/recorded (\S+)/)[1];
+    const cite = runCli(root, ['save', 'For Widget Studio write Edit offline in one tiny file and Nothing ever leaves your device.']).stdout.match(/recorded (\S+)/)[1];
 
     runCli(root, ['decide', 'Widget Studio tagline: "Edit offline in one tiny file"', '--topics', 'widget-studio', '--words', cite]);
     runCli(root, ['decide', 'Widget Studio exact privacy line', '--spec', 'widget-studio', '--topics', 'exact', '--words', cite, '--body', 'exact: "Nothing ever leaves your device."']);
@@ -313,6 +315,7 @@ describe('Recollector 2.0 item 6a: recollector return', () => {
     assert.ok(git(bare, ['rev-parse', '--verify', `refs/heads/${br1}-2`]).trim());
 
     writeFileSync(join(root, 'records', 'config.json'), JSON.stringify({
+      plugins: ['deliver'],
       timezone: 'UTC',
       tzLabel: 'UTC',
       mainBranches: ['main'],

@@ -2,10 +2,7 @@ import {execFileSync} from 'node:child_process';
 import {existsSync, mkdtempSync, readFileSync, rmSync} from 'node:fs';
 import {tmpdir} from 'node:os';
 import {join} from 'node:path';
-import {
-  fail as coreFail, gitStateFile, gitTry, hasGitRemote, loadConfig, mailConfig,
-  nowInZone, posix, rejectInventedTimeFlags, slugify, writeFileAtomic, writeItem,
-} from './core.mjs';
+import {fail as coreFail, gitStateFile, hasGitRemote, loadConfig, mailConfig, nowInZone, posix, rejectInventedTimeFlags, slugify, writeFileAtomic, writeItem} from '../core.mjs';
 
 export {mailConfig};
 
@@ -218,32 +215,6 @@ export function checkMailAlerts(root, mailCfg, opts = {}) {
   return {checked: commits.length, alerts, ref};
 }
 
-export function teamBoxes(root, mailCfg, {nowMs = Date.now(), fetch = false} = {}) {
-  const s = mailSettings(mailCfg), inbox = mailCfg.inbox || 'lead', activeHours = mailCfg.activeHours ?? 48;
-  const ref = fetch ? fetchMailRef(root, s.remote, s.branch) : localMailRef(root, s.remote, s.branch);
-  if (!ref) return [];
-  const listed = tryGit(root, ['ls-tree', '-r', '--name-only', ref, '--', `${s.folder}/`]);
-  if (!listed.ok) return [];
-  const files = [];
-  for (const p of listed.out.split('\n')) {
-    if (!isMailMessagePath(p, s.folder)) continue;
-    const parts = p.slice(s.folder.length + 1).split('/'), ms = parts.length === 2 ? parseMailStampMs(parts[1]) : null;
-    if (ms !== null) files.push({box: parts[0], from: parts[1].replace(/^\d{8}T\d{4,6}Z-/, ''), ms});
-  }
-  const team = Array.isArray(mailCfg.team) ? new Set(mailCfg.team) : null;
-  const boxes = [...new Set(files.map(f => f.box))].filter(b => b !== inbox && b !== 'all' && (!team || team.has(b)));
-  const rows = [];
-  for (const box of boxes) {
-    const lastIn = Math.max(-Infinity, ...files.filter(f => f.box === box && !f.from.startsWith(`${box}-`)).map(f => f.ms));
-    const lastOut = Math.max(-Infinity, ...files.filter(f => f.box === inbox && f.from.startsWith(`${box}-`)).map(f => f.ms));
-    const last = Math.max(lastIn, lastOut);
-    if (!Number.isFinite(last) || nowMs - last > activeHours * 3600000) continue;
-    rows.push({box, lastIn: Number.isFinite(lastIn) ? lastIn : null, lastOut: Number.isFinite(lastOut) ? lastOut : null,
-      waitingHours: lastOut !== -Infinity && lastOut > lastIn ? (nowMs - lastOut) / 3600000 : 0});
-  }
-  return rows.sort((a, b) => b.waitingHours - a.waitingHours || a.box.localeCompare(b.box));
-}
-
 export function formatMailAlerts(alerts) {
   const lines = [];
   for (const a of alerts) {
@@ -261,27 +232,6 @@ export function mailAlertLines(root, cfg, {fetch = false, refs = null, hasRemote
   if (refs && !refs.has(`refs/heads/${mb}`) && !refs.has(`refs/remotes/${mr}/${mb}`) && !hasRemote) return [];
   try { return formatMailAlerts(checkMailAlerts(root, mail, {fetch}).alerts); }
   catch { return []; }
-}
-
-export function teamLines(root, cfg, {fetch = false, nowMs = Date.now(), rosterLines = null} = {}) {
-  const fromRoster = typeof rosterLines === 'function' ? rosterLines() : null;
-  if (fromRoster) return fromRoster;
-  const mail = mailConfig(cfg);
-  if (!mail?.enabled) return [];
-  try {
-    let roster = null;
-    try { roster = JSON.parse(readFileSync(join(root, cfg.recordsDir || 'records', 'workers.json'), 'utf8')).workers.flatMap(w => [w.mail || w.id, ...(w.slots || [])].map(id => String(id).toLowerCase())); } catch {}
-    const team = mail.team || roster;
-    const rows = teamBoxes(root, team ? {...mail, team} : mail, {nowMs, fetch});
-    if (!rows.length) return [];
-    const idle = mail.idleHours ?? 2, tz = cfg.timezone || cfg.raw?.timezone || 'UTC';
-    const at = ms => ms === null ? 'never' : new Intl.DateTimeFormat('en-GB', {timeZone: tz, day: 'numeric', month: 'short', hour: '2-digit', minute: '2-digit', hour12: false}).format(ms);
-    const lines = [`TEAM (${rows.length} on the mail branch, last 48h${team ? '' : ', list the workers in records/workers.json'}): ${rows.map(r => r.box).join(', ')}`];
-    for (const r of rows.filter(r => r.waitingHours >= idle)) {
-      lines.push(`- IDLE ${r.box}: reported ${at(r.lastOut)}, no mail to it since ${at(r.lastIn)} (${Math.floor(r.waitingHours)}h). Answer it or give it work: recollector mail send ${r.box}`);
-    }
-    return lines;
-  } catch { return []; }
 }
 
 function parseMailArgs(argv) {
@@ -580,6 +530,6 @@ export function runMail(root, mailCfg, argv, cfg = null) {
 
 export async function cmdMail(root, cfg, mailArgs = []) {
   const mail = mailConfig(cfg);
-  if (!mail?.enabled) coreFail('mail is disabled in records/config.json.');
+  if (!mail?.enabled) coreFail('mail is off. Turn it on: npx recollector init --with mail');
   return runMail(root, mail, mailArgs, cfg);
 }

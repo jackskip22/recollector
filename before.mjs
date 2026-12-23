@@ -10,8 +10,7 @@ import {
   standingWords, stemOf, topicTokens, touches, unwrapProcedureSteps,
 } from './core.mjs';
 import {checkDraftCites} from './cite.mjs';
-import {formatNoDecided, unrecordedAskReminders} from './choice.mjs';
-import {sharedZipStatuses} from './deliver.mjs';
+import {answeredAlready, answeredLines, formatNoDecided, unrecordedAskReminders} from './choice.mjs';
 
 const BEFORE_HIT = 5.5;
 const QUERY_FILLER = new Set(['a', 'an', 'are', 'for', 'from', 'how', 'in', 'is', 'of', 'on', 'the', 'to', 'with']);
@@ -21,15 +20,6 @@ const RESTRICTIVE_CLAUSE_RE = /^only\s+(?:the\s+|our\s+|his\s+|her\s+|their\s+|a
 const HISTORICAL_ACTOR_RE = /^(?:the\s+)?(?:old|previous|former|earlier)\s+(?:lead|agent|session|worker|version|script|run)\b/i;
 const SEMICOLON_RULE_RE = /\b(?:no|never\s+(?:use|write))\s+semicolons?\b/i;
 const KEY_RULE_RE = /\b(?:never\s+(?:print|paste|send|commit|include|share)\b[^.\n]*\bkeys?\b|no\s+keys?\s+in\s+(?:chat|mail|records|repo))\b/i;
-const THEIRS_ALONE_LINE = 'Ask the person only about what is theirs alone, and name which in the question: what a release contains, what comes first or waits, what they made or chose and what people see, or what bills them. Everything else is ours to decide, do and tell them after.';
-export const UNBUILT_RE = /[^.\n]*\b(?:not built(?: yet)?|worth (?:doing|building|exploring|trying)|could (?:also )?(?:add|build|try)|nice to have|left for later|for a later (?:version|release))\b[^.\n]*/gi;
-const UNBUILT_LINE = 'Every idea the draft names as not built or worth doing is built now or opened as an item this turn (item open, or item idea for what needs their yes). Open each, then rerun with --ok "held: <item ids>".';
-const THEIRS_ALONE = {
-  release: ['release', 'releases', 'released', 'ship', 'ships', 'shipped', 'shipping', 'version', 'scope', 'launch', 'live', 'store', 'submit', 'submission', 'publish', 'deploy'],
-  order: ['first', 'later', 'wait', 'waits', 'park', 'parked', 'priority', 'order', 'mission', 'focus', 'next'],
-  made: ['logo', 'logos', 'icon', 'icons', 'wording', 'words', 'name', 'screen', 'screens', 'picture', 'pictures', 'design', 'color', 'colour', 'yours', 'you made', 'you chose', 'your word'],
-  bills: ['bill', 'bills', 'billing', 'cost', 'costs', 'pay', 'paid', 'price', 'pricing', 'spend', 'subscription', 'money', 'charge', 'card', '$'],
-};
 
 
 function stemSet(text) {
@@ -134,7 +124,7 @@ export function sharedZipReminders({root = '', cfg = null, rawText = '', sharedS
   return out;
 }
 
-export function formatFocusedReminders({root = '', cfg = null, rawText = '', draftKind = 'general', procs = [], reminders = [], decidedMeta = [], extraLines = [], sharedStatusFn = sharedZipStatuses}) {
+export function formatFocusedReminders({root = '', cfg = null, rawText = '', draftKind = 'general', procs = [], reminders = [], decidedMeta = [], extraLines = [], sharedStatusFn = null}) {
   const stepLines = (reminders || []).map(h => `  ${h.likely ? 'MAY BREAK ' : ''}[${h.p.id}] ${focusStepSnippet(h.line, h.distinct, rawText, h.likely ? 300 : 200)}${h.likely ? `   (on: ${h.distinct.join(', ')})` : ''}`);
   return [...sharedZipReminders({root, cfg, rawText, sharedStatusFn}), ...stepLines, ...publicScopeReminders(procs, reminders, draftKind), ...topDecidedReminders(decidedMeta, {max: 3}), ...(extraLines || [])];
 }
@@ -451,7 +441,7 @@ export const defaultBeforeHooks = {
     }
     return answered;
   },
-  formatReminders: ctx => formatFocusedReminders({...ctx, sharedStatusFn: sharedZipStatuses}),
+  formatReminders: ctx => formatFocusedReminders(ctx),
 };
 
 
@@ -591,12 +581,18 @@ export function beforeReport(root, cfg, text, opts = {}) {
     if (semiProc && body.replace(/```[\s\S]*?```/g, ' ').replace(/`[^`]*`/g, ' ').replace(/https?:\/\/\S+/g, ' ').replace(/&(?:#\d+|#x[0-9a-f]+|[a-z]+);/gi, ' ').includes(';')) hits.push({p: semiProc, line: semiLine, distinct: ['semicolon'], rule: true, score: 20, hard: true});
   }
   const answeredDecisions = hooks?.beforeQuestions?.({proseBody, draftKind, decisions, wordsByCite, cfg, procs, hits}) || [];
+  if (['message', 'owner', 'general'].includes(draftKind)) for (const line of [...answeredLines(answeredAlready(root, cfg, body)), ...(hooks?.handedAlready?.(root, cfg, body) || [])]) hits.push({p: {id: 'already-answered', file: ''}, line, distinct: ['the question'], rule: true, score: 20, hard: true});
   if (draftKind === 'message' || draftKind === 'owner' || draftKind === 'general') {
-    const topics = Object.entries(cfg?.raw?.before?.theirs || THEIRS_ALONE).map(([, words]) => new RegExp([].concat(words).map(w => (/^\w/.test(w) ? `\\b${escRegex(w)}\\b` : escRegex(w))).join('|'), 'i'));
-    const bare = draftQuestions(proseBody).filter(q => !topics.some(re => re.test(q.context)));
-    if (bare.length) hits.push({p: {id: 'theirs-alone', file: ''}, line: THEIRS_ALONE_LINE, distinct: bare.slice(0, 2).map(q => clip(q.text, 90)), rule: true, score: 19, hard: true});
-    const unbuilt = proseBody.match(UNBUILT_RE) || [];
-    if (unbuilt.length) hits.push({p: {id: 'unbuilt-ideas', file: ''}, line: UNBUILT_LINE, distinct: unbuilt.slice(0, 2).map(t => clip(t.trim(), 90)), rule: true, score: 18});
+    const {theirs, unbuilt} = cfg?.raw?.before || {};
+    if (theirs?.line) {
+      const topics = Object.values(theirs.about || {}).map(words => new RegExp([].concat(words).map(w => (/^\w/.test(w) ? `\\b${escRegex(w)}\\b` : escRegex(w))).join('|'), 'i'));
+      const bare = draftQuestions(proseBody).filter(q => !topics.some(re => re.test(q.context)));
+      if (bare.length) hits.push({p: {id: 'theirs-alone', file: ''}, line: theirs.line, distinct: bare.slice(0, 2).map(q => clip(q.text, 90)), rule: true, score: 19, hard: true});
+    }
+    if (unbuilt?.line) {
+      const named = proseBody.match(new RegExp(unbuilt.match, 'gi')) || [];
+      if (named.length) hits.push({p: {id: 'unbuilt-ideas', file: ''}, line: unbuilt.line, distinct: named.slice(0, 2).map(t => clip(t.trim(), 90)), rule: true, score: 18});
+    }
     for (const r of cfg?.raw?.before?.never || []) {
       const said = (proseBody.match(new RegExp(`[^.\\n]*(?:${r.match})[^.\\n]*`, 'gi')) || []).filter(s => !r.except || !new RegExp(r.except, 'i').test(s));
       if (said.length) hits.push({p: {id: r.id, file: ''}, line: r.line, distinct: said.slice(0, 2).map(t => clip(t.trim(), 90)), rule: true, score: 19});
@@ -674,7 +670,7 @@ export function beforeReport(root, cfg, text, opts = {}) {
   }
   const reminderOut = hooks?.formatReminders ? hooks.formatReminders({root, cfg, rawText, draftKind, procs, reminders, decidedMeta, wordsByCite}) : reminders.map(h => `  ${h.likely ? 'MAY BREAK ' : ''}[${h.p.id}] ${clip(h.line, h.likely ? 300 : 160)}${h.likely ? `   (on: ${h.distinct.join(', ')})` : ''}`);
   const parkedOut = hits.filter(h => String(h.p.id).startsWith('parked:')).slice(0, 3).map(h => `  ${clip(h.line, 220)}`);
-  return {out, rules, hits, decided, ruleOut, reminderOut, parkedOut, draftKind, citeStops, paraphrases, askReminders: unrecordedAskReminders(allWork, proseBody, draftKind), noDecidedOut: formatNoDecided(decided)};
+  return {out, rules, hits, decided, ruleOut, reminderOut, parkedOut, draftKind, citeStops, paraphrases, askReminders: hits.some(h => h.p.id === 'already-answered') ? [] : unrecordedAskReminders(allWork, proseBody, draftKind), noDecidedOut: formatNoDecided(decided)};
 }
 
 function readDraftWithPaths(root, rest) {
@@ -687,25 +683,27 @@ export function cmdBefore(root, cfg, flags, rest, hooks = defaultBeforeHooks) {
   if (flags.stamped !== undefined) {
     const text = readDraftWithPaths(root, flags.stamped === true ? rest : [flags.stamped, ...rest]).text;
     if (isStamped(root, text)) { console.log('checked'); return; }
-    console.log('not checked: run `recollector before <this file>` and obey what it prints, then send it'); process.exitCode = 4; return;
+    console.log('not checked: run `recollector check <this file>` and obey what it prints, then send it'); process.exitCode = 4; return;
   }
-  for (const l of hooks?.beforeTopLines?.(root, cfg) || []) console.log(l);
   const {text, paths} = readDraftWithPaths(root, rest);
-  if (!text.trim()) fail('usage: recollector before <draft file...|-|text> [--kind KIND] [--ok "<why it obeys the rules it prints>"] [--show]');
+  if (!text.trim()) fail('usage: recollector check <draft file...|-|text> [--kind KIND] [--ok "<why it obeys the rules it prints>"] [--show]');
   const {out, rules, ruleOut, reminderOut, parkedOut, citeStops, paraphrases, askReminders, noDecidedOut} = beforeReport(root, cfg, text, {paths, kind: optionText(flags.kind), hooks});
-  const hardRules = rules.filter(r => r.noOk), softRules = rules.filter(r => !r.noOk);
-  for (const p of proceduresOn(root, cfg, text)) console.log(printProcedure(p, root, cfg) + '\n');
-  if (flags.show) { console.log(out.join('\n')); for (const s of citeStops) console.log(s.message); if (flags.ok === undefined) for (const l of [...paraphrases, ...askReminders]) console.log(l); }
+  const hardRules = rules.filter(r => r.noOk), softRules = rules.filter(r => !r.noOk), waivedAll = flags.ok !== undefined;
+  const stopped = hardRules.length ? `STOP: fix the ${hardRules.length} stop(s) below (--ok does not clear them).`
+    : softRules.length && !waivedAll ? `STOP: the draft breaks ${softRules.length} RULE line(s) below. Change the draft to obey each one. If it already obeys them, rerun with --ok "<why>".` : '';
+  if (stopped) { logStop(root, hardRules.length ? rules : softRules); console.log(stopped); process.exitCode = 3; }
+  if (flags.show) { console.log(out.join('\n')); for (const s of citeStops) console.log(s.message); if (!waivedAll) for (const l of [...paraphrases, ...askReminders]) console.log(l); }
   else {
-    if (flags.ok === undefined && ruleOut.length) console.log(ruleOut.join('\n')); else if (hardRules.length) console.log(ruleOut.filter(l => citeStops.some(s => s.message === l) || l.startsWith('  RULE [') && hardRules.some(h => l.includes(`[${h.p.id}]`))).join('\n'));
-    if (flags.ok === undefined) for (const l of [...paraphrases, ...askReminders]) console.log(l);
+    const hardOut = () => ruleOut.filter(l => citeStops.some(s => s.message === l) || l.startsWith('  RULE [') && hardRules.some(h => l.includes(`[${h.p.id}]`)));
+    if (!waivedAll && ruleOut.length) console.log(ruleOut.join('\n')); else if (hardRules.length) console.log(hardOut().join('\n'));
+    if (!waivedAll) for (const l of [...paraphrases, ...askReminders]) console.log(l);
     if (noDecidedOut.length) console.log(noDecidedOut.join('\n'));
-    if (reminderOut.length && (!rules.length || flags.ok !== undefined)) console.log(`REMINDERS (non-blocking):\n${reminderOut.join('\n')}`);
+    if (reminderOut.length && (!rules.length || waivedAll)) console.log(`REMINDERS (non-blocking):\n${reminderOut.join('\n')}`);
     if (parkedOut.length) console.log(`PARKED (this draft starts work that waits):\n${parkedOut.join('\n')}`);
   }
-  if (hardRules.length) { logStop(root, rules); console.log(`STOP: fix the ${hardRules.length} stop(s) above (--ok does not clear them).`); process.exitCode = 3; return; }
-  if (softRules.length && flags.ok === undefined) { logStop(root, softRules); console.log(`STOP: the draft breaks ${softRules.length} RULE line(s) above. Change the draft to obey each one. If it already obeys them, rerun with --ok "<why>".`); process.exitCode = 3; return; }
-  const waived = flags.ok !== undefined && softRules.length ? ` [rules: ${[...new Set(softRules.map(h => h.p.id))].join(',')}]` : '';
-  stampDraft(root, text, flags.ok === undefined ? '' : `ok: ${flags.ok}${waived}`);
+  for (const p of proceduresOn(root, cfg, text)) console.log(printProcedure(p, root, cfg) + '\n');
+  if (stopped) return;
+  const waived = waivedAll && softRules.length ? ` [rules: ${[...new Set(softRules.map(h => h.p.id))].join(',')}]` : '';
+  stampDraft(root, text, waivedAll ? `ok: ${flags.ok}${waived}` : '');
   console.log(`PASS (stamped ${draftHash(text).slice(0, 10)}): send it as checked. Anything you change after this goes through before again.`);
 }

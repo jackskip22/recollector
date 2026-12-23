@@ -13,4 +13,4 @@ A return left without an outcome becomes work the team pays to discover again.
 4. Account for every finding and idea with a delivered change, open work or a reasoned decline. The person's settled scope outranks a worker's advice to delay it, so caution does not silently shrink the goal.
 5. Announce a new shared tip and what changed to active workers, so their next work uses the current source and evidence.
 6. Put useful lessons in the procedure they improve, with enough reason to guide the next agent. This preserves what the team learned without prescribing how a capable worker must think.
-7. Check the return message with `recollector before <return message>` and send the checked text. Close delivered work and keep unreceived promises open, so the records reflect what the person actually has.
+7. Check the return message with `recollector check <return message>` and send the checked text. Close delivered work and keep unreceived promises open, so the records reflect what the person actually has.

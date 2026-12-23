@@ -1,11 +1,5 @@
 import {existsSync, readFileSync} from 'node:fs';
-import {
-  CLOSED_STATUSES, COMMON, DECISION_KEY_ORDER, RULE_STOP, WORK_KEY_ORDER,
-  citedWords, clip, draftQuestions, escRegex, fail, findRecord, formatAge,
-  formatList, getClockParts, gitStateFile, isRelayPrompt, loadDecisions, loadWords,
-  loadWork, nowInZone, optionBody, optionText, parseList, parseTimestamp,
-  serializeFrontMatter, slugify, stampMs, withRecordsLock, writeFileAtomic, writeItem,
-} from './core.mjs';
+import {CLOSED_STATUSES, COMMON, RULE_STOP, WORK_KEY_ORDER, citedWords, clip, draftQuestions, escRegex, fail, findRecord, formatAge, formatList, getClockParts, gitStateFile, isRelayPrompt, loadDecisions, loadWords, loadWork, nowInZone, optionBody, optionText, parseList, parseTimestamp, serializeFrontMatter, slugify, stampMs, withRecordsLock, writeFileAtomic, writeItem, withLog} from './core.mjs';
 import {assertCites} from './cite.mjs';
 
 const WAIT_RE = /\b(?:after|later|once|waits?|waiting|park(?:ed|ing)?|defer(?:red|ring)?|hold(?:ing)?|postpone[ds]?|pause[ds]?|until|put\s+off|not\s+yet|not\s+now|next\s+release|for\s+now|back\s*burner|save\s+for|leave\s+[\w\s]{0,20}for\s+later|come\s+back\s+to)\b/i;
@@ -237,7 +231,7 @@ export function cmdDecideChoice(root, cfg, flags, pos, writeSingleDecision) {
     meta.updated = now.stamp;
     const logLine = `- ${now.stamp}: answered (${answerCite}): ${summaryParts}`;
     const rawBody = (item.body || '').trim();
-    const body = /^## Log\b/m.test(rawBody) ? `${rawBody}\n${logLine}` : `${rawBody ? `${rawBody}\n\n` : ''}## Log\n\n${logLine}`;
+    const body = withLog(rawBody, logLine);
     writeFileAtomic(item.absPath, serializeFrontMatter(meta, body, WORK_KEY_ORDER));
     console.log(`closed question on ${meta.id}${matchedByTopic ? ' (matched by topic)' : ''} (answered ${answerCite})`);
   });
@@ -347,3 +341,28 @@ export function choiceBoardLines(root, cfg, workItems, wordsData, decisions, lan
 export function markLeftOpenShown(root, cfg, workItems, decisions, lane) {
   choiceBoardLines(root, cfg, workItems, null, decisions, lane, nowInZone(cfg), true, null, true);
 }
+
+const ASK_STOP = new Set('a an and any are as at be been but by can could did do does for from had has have he her his how i if in into is it its just me my not now of on one or our out quick she should so still that the their them then there these they thing this those to too up us was we were what when where which who why will with would yes yet you your'.split(' '));
+export const askTokens = text => [...new Set((String(text).toLowerCase().replace(/['’]s\b/g, '').match(/[a-z0-9]{2,}/g) || []).filter(t => !ASK_STOP.has(t)).map(t => t.replace(/(?:ing|ed|es|s)$/, m => (t.length - m.length >= 3 ? '' : m))))];
+
+export function questionsIn(text) {
+  const flat = String(text || '').replace(/```[\s\S]*?```/g, ' ').replace(/^>.*$/gm, ' ').replace(/https?:\/\/\S+/g, ' ').replace(/[*_`]/g, '');
+  return flat.split(/(?<=[.!?:])\s+|\n+/).map(s => s.trim()).filter(s => /\?["')\]]*$/.test(s));
+}
+
+export function answeredAlready(root, cfg, text, {days = 14, today = new Date().toISOString().slice(0, 10)} = {}) {
+  const asked = questionsIn(text).map(question => ({question, have: askTokens(question)})).filter(q => q.have.length >= 3);
+  if (!asked.length) return [];
+  const since = new Date(Date.parse(today) - days * 86400000).toISOString().slice(0, 10), found = [];
+  const words = loadWords(root, cfg).allEntries.filter(w => w.date >= since && w.quote && w.context.startsWith('answering:')).reverse();
+  for (const {question, have} of asked) for (const word of words) {
+    const before = questionsIn(word.context.slice(10)).find(c => {
+      const theirs = askTokens(c), both = have.filter(t => theirs.includes(t)).length;
+      return both >= 3 && both / Math.min(have.length, theirs.length) >= 0.75;
+    });
+    if (before) { found.push({question, asked: before, word}); break; }
+  }
+  return found;
+}
+
+export const answeredLines = found => found.map(({question, word}) => `ALREADY ANSWERED "${question.slice(-160)}": ${word.time || word.date}, "${word.quote.replace(/\s+/g, ' ').slice(0, 260)}" [${word.cite}]`);

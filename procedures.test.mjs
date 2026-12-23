@@ -4,7 +4,7 @@ import {mkdirSync, mkdtempSync, readFileSync, writeFileSync} from 'node:fs';
 import {join} from 'node:path';
 import {tmpdir} from 'node:os';
 import {execFileSync} from 'node:child_process';
-import {lostCites, procedureFaultLines, procedureFaults, procedureMatches, putStep, saysTerm} from './core.mjs';
+import {lostCites, procedureMatches, putStep, saysTerm} from './core.mjs';
 
 const cfg = {recordsDir: 'records', timezone: 'UTC', views: [], areas: ['team'], raw: {}};
 function repo() {
@@ -33,18 +33,6 @@ test('the procedure whose tool a command runs ranks first, then the one whose te
   assert.deepEqual(procedureMatches(procs, {text: 'nothing here'}), []);
 });
 
-test('one procedure per job, one owner: pairs that own one tool or share most terms, and those with no owner', () => {
-  const procs = [p('a', {on: 'land.sh', when: 'land, fold'}), p('b', {on: 'land.sh, other.sh'}), p('c', {when: 'sync, providers, plain files, notes sync'}),
-    p('d', {when: 'sync, providers, plain files'}), p('e', {owner: ''}), p('spec', {spec: 'x', on: 'land.sh'})];
-  const {overlaps, noOwner} = procedureFaults(procs);
-  assert.deepEqual(overlaps.map(o => [o.a.id, o.b.id]), [['a', 'b'], ['c', 'd']]);
-  assert.deepEqual(noOwner.map(x => x.id), ['e']);
-  const lines = procedureFaultLines(procs).join('\n');
-  assert.match(lines, /PROCEDURES WRITTEN TWICE \(2; one per job/);
-  assert.match(lines, /- a and b: both own land\.sh/);
-  assert.match(lines, /PROCEDURES WITH NO OWNER \(1; one owner each: set owner: in its file\): e/);
-  assert.deepEqual(procedureFaultLines([p('x')]), []);
-});
 
 test('a rule is a step ending with its cites, a rule said again rewrites its own step, and a replaced step keeps its words in replaced:', () => {
   const r = repo(), file = join(r, 'records/procedures/neon.md');
@@ -75,10 +63,5 @@ test('words a procedure carried and none carries now are lost, unless replaced o
   execFileSync('git', ['add', '-A'], {cwd: r}); commit(r);
   const procs = ['neon', 'product-x', 'carbon'].map(id => { const t = readFileSync(at(`${id}.md`), 'utf8'); const meta = Object.fromEntries([...t.matchAll(/^(\w+): (.*)$/gm)].map(m => [m[1], m[2]])); return {id, meta, spec: meta.spec || '', body: t.split('---\n')[2]}; });
   assert.deepEqual(lostCites(r, cfg, procs), [{cite: '2026-12-14#w-a', id: 'neon'}]);
-  assert.match(procedureFaultLines(procs.map(p => ({...p, title: p.id, owner: 'x', when: '', on: '', tags: []})), {root: r, cfg}).join('\n'), /RULES LOST FROM PROCEDURES \(1;[^\n]*\n- 2026-12-14#w-a \(was in neon\)/);
 });
 
-test('a procedure longer than a page is named', () => {
-  const long = Array.from({length: 41}, (_, i) => `${i + 1}. Step.`).join('\n');
-  assert.match(procedureFaultLines([{id: 'big', title: 'big', owner: 'x', when: '', on: '', spec: '', tags: [], body: long}]).join('\n'), /PROCEDURES LONGER THAN A PAGE \(1;[^)]*\): big/);
-});

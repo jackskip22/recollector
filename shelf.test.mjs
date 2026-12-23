@@ -67,14 +67,6 @@ test('his words in an archived decision bring it back', async () => {
   assert.match(readFileSync(join(r, 'records/shelf.tsv'), 'utf8'), /release-room\t/);
 });
 
-test('his words count only when code can check them: his typing or his copied intent', async () => {
-  const r = root([]);
-  const {hasPersonCite, isHisWords, loadWords} = await import('./core.mjs');
-  const byCite = loadWords(r, cfg).byCite, his = id => isHisWords(byCite.get(`2026-12-10#${id}`));
-  assert.deepEqual(['w-his', 'w-copied', 'w-bare', 'w-doc', 'w-paste', 'w-missing'].map(his), [true, true, false, false, false, false]);
-  assert.equal(hasPersonCite({words: ['2026-12-10#w-doc', '2026-12-10#w-missing']}, byCite), false);
-  assert.equal(hasPersonCite({words: ['2026-12-10#w-doc', '2026-12-10#w-copied']}, byCite), true);
-});
 
 test("an agent's rule lapses 14 days after the shelf first saw it, shown or not; his words and product contracts stay", () => {
   const r = root([['agent', ''], ['backed', HIS], ['contract', 'test: tests/x.test.mjs\n']], '# since 2026-12-28\nagent\t2026-12-31\nbacked\t2026-12-31\n');

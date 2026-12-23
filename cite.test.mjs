@@ -46,7 +46,7 @@ describe('Recollector 2.0 item 1: person words checked, not trusted (tool/cite.m
 
   beforeEach(() => {
     root = mkdtempSync(join(tmpdir(), 'recollector2-cite-test-'));
-    runCli(root, ['init', '--no-billing-guard']);
+    runCli(root, ['init']);
     writeFileSync(join(root, 'records', 'config.json'), JSON.stringify({
       timezone: 'Australia/Perth',
       tzLabel: 'AWST',
@@ -102,7 +102,7 @@ describe('Recollector 2.0 item 1: person words checked, not trusted (tool/cite.m
     assert.match(misses[0].message, /2026-03-07#w-20260307-15505445/);
     assert.match(misses[0].message, /work with the lead on a second draft/);
 
-    const stopRes = runCli(root, ['before', 'See 2026-03-07#w-20260307-15501640 for the goal.'], 3);
+    const stopRes = runCli(root, ['check', 'See 2026-03-07#w-20260307-15501640 for the goal.'], 3);
     assert.match(stopRes.stdout, /no recorded words have the cite 2026-03-07#w-20260307-15501640/);
     assert.match(stopRes.stdout, /2026-03-07#w-20260307-15505445/);
   });
@@ -128,7 +128,7 @@ describe('Recollector 2.0 item 1: person words checked, not trusted (tool/cite.m
 
     const cfgPath = join(root, 'records', 'config.json');
     const beforeCfg = readFileSync(cfgPath, 'utf8');
-    const laneBad = runCli(root, ['lane', 'lead', '--goal', badCite], 'fail');
+    const laneBad = runCli(root, ['board', 'lead', '--goal', badCite], 'fail');
     assert.match(laneBad.stderr, /no recorded words have the cite/);
     assert.match(laneBad.stderr, /2026-03-07#w-20260307-15505445/);
     assert.equal(readFileSync(cfgPath, 'utf8'), beforeCfg, 'lane --goal must write nothing on bad cite');
@@ -143,11 +143,11 @@ describe('Recollector 2.0 item 1: person words checked, not trusted (tool/cite.m
 
     const wordsPath = join(root, 'records', 'words', '2026-03-07.md');
     const beforeWords = readFileSync(wordsPath, 'utf8');
-    const noteBad = runCli(root, ['note', '2026-03-07#w-20260307-15505445', `see ${badCite}`], 'fail');
+    const noteBad = runCli(root, ['save', '--note', '2026-03-07#w-20260307-15505445', `see ${badCite}`], 'fail');
     assert.match(noteBad.stderr, /no recorded words have the cite/);
     assert.equal(readFileSync(wordsPath, 'utf8'), beforeWords);
 
-    const wordCtxBad = runCli(root, ['word', '--context', `replying to ${badCite}`, 'Keep the build green.'], 'fail');
+    const wordCtxBad = runCli(root, ['save', '--context', `replying to ${badCite}`, 'Keep the build green.'], 'fail');
     assert.match(wordCtxBad.stderr, /no recorded words have the cite/);
   });
 
@@ -155,10 +155,10 @@ describe('Recollector 2.0 item 1: person words checked, not trusted (tool/cite.m
     const right = '2026-03-07#w-20260307-15505445';
     const wrong = '2026-03-07#w-20260307-1545287e';
 
-    const okRes = runCli(root, ['before', `His words (${right}): "work with the lead on a second draft of the handbook".`], 0);
+    const okRes = runCli(root, ['check', `His words (${right}): "work with the lead on a second draft of the handbook".`], 0);
     assert.match(okRes.stdout, /PASS/);
 
-    const badRes = runCli(root, ['before', `His words (${wrong}): "work with the lead on a second draft of the handbook".`], 3);
+    const badRes = runCli(root, ['check', `His words (${wrong}): "work with the lead on a second draft of the handbook".`], 3);
     assert.match(badRes.stdout, /STOP: "work with the lead on a second draft of the handbook" is in 2026-03-07#w-20260307-15505445/);
     assert.match(badRes.stdout, new RegExp(`not ${wrong}`));
   });
@@ -175,44 +175,44 @@ describe('Recollector 2.0 item 1: person words checked, not trusted (tool/cite.m
     assert.equal(outOrder.found, false);
 
     const okDraft = `His words (${cite}): "maybe we could look at ... tag finder plugins ... if nobody else already covers it".`;
-    assert.match(runCli(root, ['before', okDraft], 0).stdout, /PASS/);
+    assert.match(runCli(root, ['check', okDraft], 0).stdout, /PASS/);
 
     const badDraft = `His words (${cite}): "if nobody else already covers it ... maybe we could look at".`;
-    const stopRes = runCli(root, ['before', badDraft], 3);
+    const stopRes = runCli(root, ['check', badDraft], 3);
     assert.match(stopRes.stdout, /STOP:.*not in the person's recorded words/);
   });
 
   it('5. curly quotes, a trailing period, case and doubled spaces in the draft still match', () => {
     const draft = 'His words (2026-03-07#w-20260307-15505445): \u201cWORK  with   the lead on a second draft of the handbook.\u201d';
-    const res = runCli(root, ['before', draft], 0);
+    const res = runCli(root, ['check', draft], 0);
     assert.match(res.stdout, /PASS/);
 
     const apostropheDraft = 'He said (2026-03-07#w-20260307-1545287e): \u201cI said sorter only because we found there\u2019s already plenty.\u201d';
-    assert.match(runCli(root, ['before', apostropheDraft], 0).stdout, /PASS/);
+    assert.match(runCli(root, ['check', apostropheDraft], 0).stdout, /PASS/);
   });
 
   it('6. a quote whose only match is a source: relay entry stops with the relay line', () => {
     const draft = 'He said "ship the experimental flux capacitor immediately".';
-    const res = runCli(root, ['before', draft], 3);
+    const res = runCli(root, ['check', draft], 3);
     assert.match(res.stdout, /STOP: "ship the experimental flux capacitor immediately" is a relay \(2026-03-07#w-20260307-155210cc: an upload or a worker's report\), not the person's words/);
   });
 
   it('7. paraphrase with no quote prints reminder cleared by --ok; made-up quote stops and --ok does not clear it', () => {
     const paraphraseDraft = 'His word asked for Tag Finder for Acme (5 Mar 18:55).';
-    const remRes = runCli(root, ['before', paraphraseDraft], 0);
+    const remRes = runCli(root, ['check', paraphraseDraft], 0);
     assert.match(remRes.stdout, /PARAPHRASE:.*puts words in the person's mouth\. Quote them, or write it as the lead's aim/);
     assert.match(remRes.stdout, /PASS/);
 
-    const clearedRes = runCli(root, ['before', paraphraseDraft, '--ok', 'summarizing the 5 Mar discussion'], 0);
+    const clearedRes = runCli(root, ['check', paraphraseDraft, '--ok', 'summarizing the 5 Mar discussion'], 0);
     assert.doesNotMatch(clearedRes.stdout, /PARAPHRASE:/);
     assert.match(clearedRes.stdout, /PASS/);
 
     const fakeQuoteDraft = 'His word asked for "build Tag Finder for Acme right now" (5 Mar 18:55).';
-    const stopRes = runCli(root, ['before', fakeQuoteDraft], 3);
+    const stopRes = runCli(root, ['check', fakeQuoteDraft], 3);
     assert.match(stopRes.stdout, /STOP: "build Tag Finder for Acme right now" is not in the person's recorded words/);
     assert.match(stopRes.stdout, /grep -n "/);
 
-    const stillStopped = runCli(root, ['before', fakeQuoteDraft, '--ok', 'trying to waive a fake quote'], 3);
+    const stillStopped = runCli(root, ['check', fakeQuoteDraft, '--ok', 'trying to waive a fake quote'], 3);
     assert.match(stillStopped.stdout, /STOP: "build Tag Finder for Acme right now" is not in the person's recorded words/);
     assert.doesNotMatch(stillStopped.stdout, /PASS/);
   });
@@ -222,15 +222,15 @@ describe('Recollector 2.0 item 1: person words checked, not trusted (tool/cite.m
     const heFake = 'He said "build the warp drive by friday".';
 
     for (const kind of ['general', 'mail', 'packet', 'brief', 'message']) {
-      assert.match(runCli(root, ['before', '--kind', kind, youFake], 0).stdout, /PASS/, `you said should pass in --kind ${kind}`);
-      const heRes = runCli(root, ['before', '--kind', kind, heFake], 3);
+      assert.match(runCli(root, ['check', '--kind', kind, youFake], 0).stdout, /PASS/, `you said should pass in --kind ${kind}`);
+      const heRes = runCli(root, ['check', '--kind', kind, heFake], 3);
       assert.match(heRes.stdout, /STOP: "build the warp drive by friday" is not in the person's recorded words/, `he said must stop in --kind ${kind}`);
     }
 
-    const ownerBad = runCli(root, ['before', '--kind', 'owner', youFake], 3);
+    const ownerBad = runCli(root, ['check', '--kind', 'owner', youFake], 3);
     assert.match(ownerBad.stdout, /STOP: "build the warp drive by friday" is not in the person's recorded words/);
 
-    const ownerGood = runCli(root, ['before', '--kind', 'owner', 'You said "work with the lead on a second draft of the handbook".'], 0);
+    const ownerGood = runCli(root, ['check', '--kind', 'owner', 'You said "work with the lead on a second draft of the handbook".'], 0);
     assert.match(ownerGood.stdout, /PASS/);
   });
 
@@ -244,7 +244,7 @@ describe('Recollector 2.0 item 1: person words checked, not trusted (tool/cite.m
     ];
     for (const line of lines) {
       assert.equal(attributions(line, cfg).length, 0, `expected no attribution for: ${line}`);
-      const res = runCli(root, ['before', line], 0);
+      const res = runCli(root, ['check', line], 0);
       assert.doesNotMatch(res.stdout, /STOP:|PARAPHRASE:/, line);
       assert.match(res.stdout, /PASS/, line);
     }
@@ -252,17 +252,17 @@ describe('Recollector 2.0 item 1: person words checked, not trusted (tool/cite.m
 
   it('10. short cite resolves on draft date or named day, and a minute with no entry stops with nearest entries', () => {
     const onDraftDate = 'Date: 2026-03-07\n\nHis 15:50 words "work with the lead on a second draft of the handbook" set the plan.';
-    assert.match(runCli(root, ['before', onDraftDate], 0).stdout, /PASS/);
+    assert.match(runCli(root, ['check', onDraftDate], 0).stdout, /PASS/);
 
     const onNamedDay = 'His 5 Mar 18:55 words "maybe we could look at" were conditional.';
-    assert.match(runCli(root, ['before', onNamedDay], 0).stdout, /PASS/);
+    assert.match(runCli(root, ['check', onNamedDay], 0).stdout, /PASS/);
 
     const wrongMinute = 'Date: 2026-03-07\n\nHis 15:45 words "work with the lead on a second draft of the handbook" set the plan.';
-    const wrongRes = runCli(root, ['before', wrongMinute], 3);
+    const wrongRes = runCli(root, ['check', wrongMinute], 3);
     assert.match(wrongRes.stdout, /STOP: "work with the lead on a second draft of the handbook" is in 2026-03-07#w-20260307-15505445/);
 
     const emptyMinute = 'Date: 2026-03-07\n\nHis 15:49 words "work with the lead on a second draft of the handbook" set the plan.';
-    const emptyRes = runCli(root, ['before', emptyMinute], 3);
+    const emptyRes = runCli(root, ['check', emptyMinute], 3);
     assert.match(emptyRes.stdout, /STOP: the person wrote nothing at 7 Mar 15:49\. The nearest:/);
     assert.match(emptyRes.stdout, /2026-03-07#w-20260307-15505445/);
   });
@@ -276,21 +276,21 @@ describe('Recollector 2.0 item 1: person words checked, not trusted (tool/cite.m
     const cfg = loadConfig(root);
 
     assert.equal(attributions('He said "something completely invented".', cfg).length, 0);
-    assert.match(runCli(root, ['before', 'He said "something completely invented".'], 0).stdout, /PASS/);
+    assert.match(runCli(root, ['check', 'He said "something completely invented".'], 0).stdout, /PASS/);
 
     assert.equal(attributions('She said "something completely invented".', cfg).length, 1);
-    assert.match(runCli(root, ['before', 'She said "something completely invented".'], 3).stdout, /STOP: "something completely invented" is not in the person's recorded words/);
+    assert.match(runCli(root, ['check', 'She said "something completely invented".'], 3).stdout, /STOP: "something completely invented" is not in the person's recorded words/);
 
     assert.equal(attributions('Ana\'s words "something completely invented" are clear.', cfg).length, 1);
-    assert.match(runCli(root, ['before', 'Ana\'s words "something completely invented" are clear.'], 3).stdout, /STOP: "something completely invented" is not in the person's recorded words/);
+    assert.match(runCli(root, ['check', 'Ana\'s words "something completely invented" are clear.'], 3).stdout, /STOP: "something completely invented" is not in the person's recorded words/);
 
-    assert.match(runCli(root, ['before', 'She said "work with the lead on a second draft of the handbook".'], 0).stdout, /PASS/);
+    assert.match(runCli(root, ['check', 'She said "work with the lead on a second draft of the handbook".'], 0).stdout, /PASS/);
   });
 
   it('12. draft with no attribution and no cite costs under 5 ms extra on ~3,900 word entries, and trigram index makes lookups fast', () => {
     const benchRoot = existsSync(join(LIVE_RECORDS_ROOT, 'records', 'words')) ? LIVE_RECORDS_ROOT : (() => {
       const synth = mkdtempSync(join(tmpdir(), 'recollector2-cite-bench-'));
-      runCli(synth, ['init', '--no-billing-guard']);
+      runCli(synth, ['init']);
       const entries = [];
       for (let i = 0; i < 3870; i++) {
         const hh = String(Math.floor(i / 200) % 24).padStart(2, '0');
@@ -338,18 +338,18 @@ describe('Recollector 2.0 item 1: person words checked, not trusted (tool/cite.m
 
   it('13. shadow regressions: ignores negated verbs, tool meta references, self-owned mail times, agent quotes, and reads Sent: header date', () => {
     const negVerb = 'Date: 2026-03-07\n\nHe wrote nothing between 00:52 and 08:23, so every packet waited.';
-    const negRes = runCli(root, ['before', negVerb], 0);
+    const negRes = runCli(root, ['check', negVerb], 0);
     assert.doesNotMatch(negRes.stdout, /STOP:|PARAPHRASE:/);
 
     const selfTime = 'Date: 2026-03-07\n\nRelease name: 9.0.0 (his 15:50 word, my 15:57 mail): "work with the lead on a second draft of the handbook".';
-    const selfRes = runCli(root, ['before', selfTime], 0);
+    const selfRes = runCli(root, ['check', selfTime], 0);
     assert.doesNotMatch(selfRes.stdout, /STOP:/);
 
     const metaDraft = [
       'decide --chose A --not "B|C" writes a "No: B" decision (--open needs the person\'s words).',
       'Parking needs the person\'s words too: an agent\'s "waits after X" prints as the agent\'s note.',
     ].join('\n');
-    const metaRes = runCli(root, ['before', metaDraft], 0);
+    const metaRes = runCli(root, ['check', metaDraft], 0);
     assert.doesNotMatch(metaRes.stdout, /STOP:|PARAPHRASE:/);
 
     const mailDraft = [
@@ -362,47 +362,47 @@ describe('Recollector 2.0 item 1: person words checked, not trusted (tool/cite.m
       '',
       'Per his 18:55 words "maybe we could look at", this stays optional.',
     ].join('\n');
-    const mailRes = runCli(root, ['before', mailDraft], 0);
+    const mailRes = runCli(root, ['check', mailDraft], 0);
     assert.match(mailRes.stdout, /PASS/);
     assert.doesNotMatch(mailRes.stdout, /STOP:/);
   });
 
   it('14. a quoted label written by a worker is not attributed to the person even when the sentence mentions their words', () => {
     const labelDraft = 'If a rule from his words is about process rather than the product, list it as "not a product rule" so the lead moves it.';
-    const labelRes = runCli(root, ['before', labelDraft], 0);
+    const labelRes = runCli(root, ['check', labelDraft], 0);
     assert.match(labelRes.stdout, /PASS/);
     assert.doesNotMatch(labelRes.stdout, /STOP:|not a product rule/);
 
     const againstDraft = 'Check every rule against his words and mark any non-product rule as "not a product rule" in the report.';
-    const againstRes = runCli(root, ['before', againstDraft], 0);
+    const againstRes = runCli(root, ['check', againstDraft], 0);
     assert.match(againstRes.stdout, /PASS/);
     assert.doesNotMatch(againstRes.stdout, /STOP:|PARAPHRASE:/);
 
     const mixedOk = 'He said "work with the lead on a second draft of the handbook", so list any process rule as "not a product rule" so the lead moves it.';
-    const mixedOkRes = runCli(root, ['before', mixedOk], 0);
+    const mixedOkRes = runCli(root, ['check', mixedOk], 0);
     assert.match(mixedOkRes.stdout, /PASS/);
     assert.doesNotMatch(mixedOkRes.stdout, /STOP:/);
 
     const mixedBad = 'He said "invented promise never spoken", so list any process rule as "not a product rule" so the lead moves it.';
-    const mixedBadRes = runCli(root, ['before', mixedBad], 3);
+    const mixedBadRes = runCli(root, ['check', mixedBad], 3);
     assert.match(mixedBadRes.stdout, /STOP: "invented promise never spoken" is not in the person's recorded words/);
     assert.doesNotMatch(mixedBadRes.stdout, /not a product rule/);
 
     const afterBad = '"invented promise never spoken", he said.';
-    const afterBadRes = runCli(root, ['before', afterBad], 3);
+    const afterBadRes = runCli(root, ['check', afterBad], 3);
     assert.match(afterBadRes.stdout, /STOP: "invented promise never spoken" is not in the person's recorded words/);
   });
 
   it('15. decide --words warns when title adds an unquoted numeric figure, and --supersedes rewrites the step it held', () => {
-    const cite = /recorded (\S+)/.exec(runCli(root, ['word', 'focus on visual quality rather than gaming one metric']).stdout)[1];
+    const cite = /recorded (\S+)/.exec(runCli(root, ['save', 'focus on visual quality rather than gaming one metric']).stdout)[1];
     const warnRes = runCli(root, ['decide', 'Metric gap must stay within +0.25% of reference', '--name', 'metric-gap', '--words', cite], 0);
     assert.match(warnRes.stderr, /Warning: title includes figure\(s\) not in the cited words \(\+0\.25%\)/);
 
-    const citeWithFig = /recorded (\S+)/.exec(runCli(root, ['word', 'spend the quota from 100% down to 0%']).stdout)[1];
+    const citeWithFig = /recorded (\S+)/.exec(runCli(root, ['save', 'spend the quota from 100% down to 0%']).stdout)[1];
     const cleanRes = runCli(root, ['decide', 'Quota runs from 100% to 0%', '--name', 'quota-zero', '--words', citeWithFig], 0);
     assert.doesNotMatch(cleanRes.stderr, /title includes figure/);
 
-    runCli(root, ['procedure', '--title', 'Runners', '--when', 'runner, quota', '--owner', 'the lead', '--body', '1. Check runner status.\n']);
+    runCli(root, ['decide', '--procedure', '--title', 'Runners', '--when', 'runner, quota', '--owner', 'the lead', '--body', '1. Check runner status.\n']);
     runCli(root, ['decide', 'Hold a 10% runner reserve before reset', '--name', 'old-reserve', '--into', 'runners'], 0);
     assert.match(readFileSync(join(root, 'records', 'procedures', 'runners.md'), 'utf8'), /^2\. Hold a 10% runner reserve before reset\.$/m);
     runCli(root, ['decide', 'Quota runs from 100% to 0% with no reserve', '--name', 'new-zero', '--words', citeWithFig, '--supersedes', 'old-reserve'], 0);
@@ -410,17 +410,27 @@ describe('Recollector 2.0 item 1: person words checked, not trusted (tool/cite.m
     assert.equal(runners.includes('10% runner reserve'), false);
     assert.match(runners, new RegExp(`^2\\. Quota runs from 100% to 0% with no reserve\\. \\(${citeWithFig}\\)$`, 'm'));
     assert.match(runners, new RegExp(`^words: ${citeWithFig}$`, 'm'));
+
+    runCli(root, ['decide', '--procedure', '--title', 'Records', '--when', 'quality record', '--owner', 'the lead', '--body', `1. A quality record names its picture and its date. (${citeWithFig})\n2. Quality choices are low, high and lossless. (${citeWithFig})\n`]);
+    runCli(root, ['decide', 'Quality choices are low, high and lossless', '--name', 'choices-old', '--words', citeWithFig, '--pin'], 0);
+    runCli(root, ['decide', 'Quality choices are small, sharp and exact', '--name', 'choices-new', '--words', citeWithFig, '--supersedes', 'choices-old'], 0);
+    const records = readFileSync(join(root, 'records', 'procedures', 'records.md'), 'utf8');
+    assert.match(records, /^1\. A quality record names its picture and its date\./m);
+    assert.match(records, /^2\. Quality choices are small, sharp and exact\./m);
+    runCli(root, ['decide', 'The gallery opens on Mondays', '--name', 'gallery-old', '--words', citeWithFig, '--pin'], 0);
+    runCli(root, ['decide', 'The gallery opens on Tuesdays', '--name', 'gallery-new', '--words', citeWithFig, '--supersedes', 'gallery-old'], 0);
+    assert.equal(readFileSync(join(root, 'records', 'procedures', 'records.md'), 'utf8'), records, 'a decision no step says changes no step');
   });
   it('16. a quoted commit subject the records hook writes (config hookSubjects) is not a quote of the person', () => {
     const cfgPath = join(root, 'records', 'config.json');
     const raw = JSON.parse(readFileSync(cfgPath, 'utf8'));
     const draft = 'Have the hook commit and push that line the way it commits his words ("Records: kept as written"), one commit.';
-    let res = runCli(root, ['before', draft], null);
+    let res = runCli(root, ['check', draft], null);
     assert.match(res.stdout, /Records: kept as written. is not in the person/, 'without hookSubjects the subject reads as his words');
     writeFileSync(cfgPath, JSON.stringify({...raw, hookSubjects: ['Records: kept as written', 'Words: his message']}, null, 2) + '\n');
     const cfg = loadConfig(root);
     assert.deepEqual(attributions(draft, cfg), []);
-    res = runCli(root, ['before', draft], null);
+    res = runCli(root, ['check', draft], null);
     assert.doesNotMatch(res.stdout, /kept as written. is not in the person|PARAPHRASE/, res.stdout);
     const mixed = 'He said "ship the flux capacitor tonight" and the hook wrote "Records: kept as written".';
     assert.deepEqual(attributions(mixed, cfg).flatMap(a => a.quotes), ['ship the flux capacitor tonight']);

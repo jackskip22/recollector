@@ -45,7 +45,7 @@ function project() {
   writeFileSync(join(root, 'records/work/jxl-converter-msix.md'), OTHER('jxl-converter-msix', 'JPEG XL Converter for Windows 1.3.0 MSIX'));
   writeFileSync(join(root, 'records/work/watercolor-play-kit.md'), OTHER('watercolor-play-kit', 'Watercolor for Android Play release kit'));
   writeFileSync(join(root, 'records/work/old-save-done.md'), OTHER('old-save-done', 'Rapier Save as on the web writes nothing (fixed in October)', 'done').replace('2026-12-11 01:00 UTC', '2026-10-01 01:00 UTC'));
-  run(root, ['lane', 'sync', '--mine']);
+  run(root, ['board', 'sync', '--mine']);
   return root;
 }
 

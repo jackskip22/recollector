@@ -1,20 +1,12 @@
 import {existsSync, readFileSync} from 'node:fs';
 import {join} from 'node:path';
-import {
-  CLOSED_STATUSES, COMMON, behindLines, briefParkLines, cleanBranchRef, clip, escRegex,
-  extractLatestDateFromText, fail, findDecisions, formatAge, gitOut, gitStateFile, gitTry,
-  isJobItem, isLiveWork, isPersonWords, jobOf, laneGroup, laneLogFile, latestItemTimestamp,
-  loadProcedures, loadWords, loadWork, matchesHolder, nowInZone, oneTool, parseList,
-  parseTimestamp, printDecided, printProcedure, procedureMatches, saysTerm, searchTerms,
-  searchText, shortStamp, specLines, stampMs, textStems, topicGroups, writeFileAtomic,
-} from './core.mjs';
+import {CLOSED_STATUSES, COMMON, behindLines, briefParkLines, cleanBranchRef, clip, escRegex, loadDecisions, extractLatestDateFromText, fail, formatAge, gitOut, gitStateFile, gitTry, isLiveWork, isPersonWords, laneGroup, laneLogFile, latestItemTimestamp, loadProcedures, loadWords, loadWork, nowInZone, oneTool, parseList, parseTimestamp, printDecided, printProcedure, strongDecisions, procedureMatches, saysTerm, searchTerms, searchText, shortStamp, specLines, stampMs, textStems, topicGroups, writeFileAtomic} from './core.mjs';
 import {ownWordsOn} from './cite.mjs';
 import {loadRuns} from './watch.mjs';
 import {matchingOrders, orderLine} from './health.mjs';
-import {readCache} from './reconcile.mjs';
 
 const DAY = 24 * 3600000, STILL = 6 * 3600000, BRIEF_STALE_MS = 6 * 3600000;
-const SHOWN_MS = 10 * 60 * 1000, READ_MS = 2 * 60 * 60 * 1000, OPEN_CAP = 5, SPEC_PROC_BUDGET = 4500;
+const READ_MS = 2 * 60 * 60 * 1000, OPEN_CAP = 5, SPEC_PROC_BUDGET = 4500;
 const KNOWN_RECENT_MS = 72 * 3600e3, KNOWN_LOG_LINES = 6;
 
 
@@ -40,8 +32,8 @@ export function products(root, cfg, procedures = null) {
 
 export const named = (prods, text) => prods.filter(p => p.re.test(String(text || '')));
 
-export function newestOn(prod, wordsData, {limit = 4, nowMs = Date.now()} = {}) {
-  const ms = w => Date.parse(String(w.time || w.date || '').replace(' AWST', '+08:00').replace(' UTC', 'Z').replace(' ', 'T')) || Date.parse(w.date || '') || 0;
+export function newestOn(cfg, prod, wordsData, {limit = 4, nowMs = Date.now()} = {}) {
+  const now = nowInZone(cfg, new Date(nowMs)), ms = w => stampMs(w.time || w.date, cfg, now) || 0;
   const recent = w => isStatus(w.quote) && nowMs - ms(w) < 14 * DAY;
   return wordsData.allEntries.filter(w => isPersonWords(w) && !w.supersededBy && prod.re.test(w.quote))
     .sort((a, b) => Number(recent(b)) - Number(recent(a)) || ms(b) - ms(a)).slice(0, limit);
@@ -52,7 +44,7 @@ export function newestLines(root, cfg, query, {wordsData = null, procedures = nu
   if (!prods.length) return [];
   const data = wordsData || loadWords(root, cfg), out = [];
   for (const prod of prods) {
-    const found = newestOn(prod, data);
+    const found = newestOn(cfg, prod, data);
     if (!found.length) continue;
     out.push(`OWNER NEWEST WORDS ON ${prod.names[0].toUpperCase()} (newest first, status first; they outrank anything older below):`);
     for (const w of found) out.push(`- ${shortStamp(w.time || w.date)}${isStatus(w.quote) ? ' STATUS' : ''}: "${clip(w.quote.replace(/\s+/g, ' '), 150)}" (${w.cite})`);
@@ -71,7 +63,7 @@ export function statusLines(root, cfg, text, {workItems = null, procedures = nul
     if (!open.length) continue;
     out.push(`OWNER GAVE A STATUS FOR ${prod.names[0].toUpperCase()}: close or update its open items this turn, so nobody keeps working past their words:`);
     for (const w of open.slice(0, 4)) out.push(`- ${w.id}: ${clip(w.title, 100)}${w.next ? ` (next: ${clip(w.next, 60)})` : ''}`);
-    if (open.length > 4) out.push(`- and ${open.length - 4} more (recollector brief ${prod.spec})`);
+    if (open.length > 4) out.push(`- and ${open.length - 4} more (recollector about ${prod.spec})`);
   }
   return out;
 }
@@ -131,16 +123,20 @@ export function knownItemLines(root, cfg, text, {items = null, limit = 3} = {}) 
 }
 
 
-const JOB_PATH = /(?:^|[\s"'/=])(?:briefs?|packets?)\/|\bpacket\.sh\b|\bmail\/(?!lead\/|recollector\/|owner\/|claude-duet\/)[\w.-]+\//i;
-export const PLATFORMS = [
-  {spec: 'ios', names: ['iOS apps'], re: /(^|[^a-z0-9])(ios|iphones?|ipads?|app store)(?![a-z0-9])/i, stems: ['ios', 'iphon', 'ipad']},
-  {spec: 'android', names: ['Android apps'], re: /(^|[^a-z0-9])(android|google play|play store|play console)(?![a-z0-9])/i, stems: ['android', 'play']},
-  {spec: 'windows', names: ['Windows apps'], re: /(^|[^a-z0-9])(windows|msix|microsoft store)(?![a-z0-9])/i, stems: ['window', 'msix']},
-];
+const JOB_PATH = /(?:^|[\s"'/=])(?:briefs?|packets?)\/|\bpacket\.sh\b|\bmail\/(?!lead\/|recollector\/|owner\/)[\w.-]+\//i;
+const platforms = cfg => (cfg?.raw?.platforms || []).map(p => ({...p, platform: true, re: new RegExp(p.match, 'i'), stems: p.stems || []}));
 const PROBLEM = /\b(?:fail(?:ed|s|ure)?|did not|didn't|not open|timed out|hang|stall(?:ed)?|crash(?:ed|es)?|broken|rejected|lost|covers? it)\b/i;
 export const about = w => [w.title, ...(w.tags || []), w.where || ''].join(' ');
-export const topics = (root, cfg, procedures = null) => [...products(root, cfg, procedures), ...PLATFORMS];
+export const topics = (root, cfg, procedures = null) => [...products(root, cfg, procedures), ...platforms(cfg)];
 export const runOnly = command => command.replace(/<<-?\s*(['"]?)(\w+)\1[^\n]*\n[^]*?\n\s*\2(?=\s|$)/g, '<<$2');
+
+const LOOKS = /^(?:cd|cat|head|tail|grep|rg|ls|wc|cut|sort|uniq|stat|du|df|which|echo|printf|test|pwd|date|sleep|diff|jq|tr|sed|awk|find|for|done|fi|git(?:\s+-C\s+\S+)?\s+(?:log|show|diff|status|grep|ls-files|ls-tree|ls-remote|rev-parse|cat-file|blame))(?![\w-])/;
+const CHANGES = /^sed\b.*\s-\w*i|^find\b.*\s-(?:exec|delete)\b|>(?!\s*(?:\/dev\/null\b|&\d))/;
+export function acts(command) {
+  const held = [], bare = command.replace(/'[^']*'|"(?:\\.|[^"\\])*"/g, q => `\0${held.push(q) - 1}\0`);
+  return bare.split(/&&|\|\||(?<!>)&(?!\d)|[;|\n]/).map(s => s.trim().replace(/^(?:(?:then|do|else)\s+|\w+=\$\(|[({]\s*)+/, ''))
+    .filter(s => s && (!LOOKS.test(s) || CHANGES.test(s))).join('\n').replace(/\0(\d+)\0/g, (_, i) => held[i]);
+}
 
 export function jobText(input) {
   const name = String(input?.tool_name || ''), ti = input?.tool_input || {};
@@ -196,7 +192,7 @@ function formatOpenWork(open, label, topicArg, full) {
     const problem = i < 3 && w.body.split('\n').filter(l => /^- \d{4}-\d\d-\d\d/.test(l) && PROBLEM.test(l)).at(-1);
     if (problem) lines.push(`  newest problem in its log: ${clip(problem.slice(2), 280)}`);
   });
-  if (open.length > shown.length) lines.push(`  + ${open.length - shown.length} more: recollector history ${topicArg}`);
+  if (open.length > shown.length) lines.push(`  + ${open.length - shown.length} more: recollector about ${topicArg}`);
   return lines;
 }
 
@@ -214,9 +210,9 @@ export function historyLines(root, cfg, text, {nowMs = Date.now(), only = null, 
   const words = loadWords(root, cfg), rec = join(root, cfg.recordsDir);
   const landed = tsvRows(join(rec, 'lanes', 'landed.tsv'), ['stamp', 'lane', 'what', 'result']);
   const shipped = tsvRows(join(rec, 'shipped.tsv'), ['stamp', 'what', 'commit', 'home']);
-  const printed = new Set(), plats = PLATFORMS.filter(p => found.includes(p)), out = [];
+  const printed = new Set(), plats = found.filter(p => p.platform), out = [];
   for (const t of found) {
-    const all = newestOn(t, words, {limit: 12, nowMs}), said = [...all.filter(w => isStatus(w.quote)).slice(0, 1), ...all.filter(w => !isStatus(w.quote)).slice(0, 2)];
+    const all = newestOn(cfg, t, words, {limit: 12, nowMs}), said = [...all.filter(w => isStatus(w.quote)).slice(0, 1), ...all.filter(w => !isStatus(w.quote)).slice(0, 2)];
     const procs = topicProcedures(t, text, procedures).filter(p => !printed.has(p.id));
     const done = landed.filter(r => t.re.test(r.what)).slice(-3), out2 = shipped.filter(r => t.re.test(r.what)).slice(-2);
     const open = openForTopic(work, t, text, plats, cfg, nowZ);
@@ -227,7 +223,7 @@ export function historyLines(root, cfg, text, {nowMs = Date.now(), only = null, 
         const kept = [];
         let used = 0;
         for (const l of procText.split('\n')) { if (used + l.length + 1 > SPEC_PROC_BUDGET) break; kept.push(l); used += l.length + 1; }
-        procText = `${kept.join('\n')}\n(all of it: recollector spec ${procs[0].spec})`;
+        procText = `${kept.join('\n')}\n(all of it: recollector about --spec ${procs[0].spec})`;
       }
       out.push(`HOW ${t.names[0].toUpperCase()} WORK IS DONE: ${procText}`);
       if (procs.length > 1) out.push(`Also for ${t.names[0]}: ${procs.slice(1, 4).map(p => `${p.title} (records/procedures/${p.id}.md)`).join('; ')}`);
@@ -246,7 +242,7 @@ function readsOf(root, cfg, input) {
   const ti = input?.tool_input || {}, name = String(input?.tool_name || ''), keys = [];
   const said = name === 'Read' ? String(ti.file_path || '') : name === 'Bash' ? String(ti.command || '') : '';
   for (const m of said.matchAll(/procedures\/([\w.-]+)\.md\b/g)) keys.push(`proc:${m[1]}`);
-  const run = name === 'Bash' && /\brecollector(?:\.mjs)?\s+(?:brief|history|spec)\s+([^\n|;&>]*)/.exec(said);
+  const run = name === 'Bash' && /\brecollector(?:\.mjs)?\s+about\s+(?:--spec\s+)?([^\n|;&>]*)/.exec(said);
   if (run) {
     for (const x of procedureMatches(loadProcedures(root, cfg).items.filter(p => !p.spec), {text: run[1]}).slice(0, 1)) keys.push(`proc:${x.p.id}`);
     for (const t of named(topics(root, cfg), run[1])) keys.push(`spec:${t.spec}`);
@@ -255,140 +251,66 @@ function readsOf(root, cfg, input) {
 }
 
 export function forgetReads(root) {
-  try { writeFileAtomic(gitStateFile(root, 'recollector-history-shown.json'), '{}'); } catch {}
+  const file = gitStateFile(root, 'recollector-history-shown.json');
+  try { writeFileAtomic(file, JSON.stringify(Object.fromEntries(Object.entries(JSON.parse(readFileSync(file, 'utf8'))).filter(([k]) => /^(?:session$|said:|decided:)/.test(k))))); } catch {}
 }
 
-function reminderLines(root, cfg, {text, command}, {nowMs, shown}) {
-  const quiet = key => nowMs - (shown[`read:${key}`] || 0) < READ_MS || nowMs - (shown[`named:${key}`] || 0) < SHOWN_MS;
-  const procs = procedureMatches(loadProcedures(root, cfg).items.filter(p => !p.spec), {text, command}).filter(x => text || x.on).map(x => x.p).filter(p => !quiet(`proc:${p.id}`)).slice(0, 3);
+function reminderLines(root, cfg, {text, command, tool}, {nowMs, shown}) {
+  if (/send_message$/.test(tool)) return [];
+  const quiet = key => nowMs - (shown[`read:${key}`] || 0) < READ_MS || Boolean(shown[`named:${key}`]);
+  const procs = procedureMatches(loadProcedures(root, cfg).items.filter(p => !p.spec), {text, command}).filter(x => x.on || (text && x.hits >= Math.min(tool ? 2 : 1, parseList(x.p.when).length))).map(x => x.p).filter(p => !quiet(`proc:${p.id}`)).slice(0, 3);
   const prods = text ? named(topics(root, cfg), text).filter(t => !quiet(`spec:${t.spec}`)).slice(0, 3) : [];
   for (const p of procs) shown[`named:proc:${p.id}`] = nowMs;
   for (const t of prods) shown[`named:spec:${t.spec}`] = nowMs;
   return [
     ...(procs.length ? [`PROCEDURE FOR THIS (read it before the work unless you have this session): ${procs.map(p => `${p.title} (records/procedures/${p.id}.md${p.owner ? `, owner ${p.owner}` : ''})`).join('; ')}`] : []),
-    ...(prods.length ? [`PRODUCT RULES AND HISTORY FOR THIS (read before the work unless you have this session): ${prods.map(t => `recollector history ${t.spec}`).join('; ')}`] : []),
+    ...(prods.length ? [`PRODUCT RULES AND HISTORY FOR THIS (read before the work unless you have this session): ${prods.map(t => `recollector about ${t.spec}`).join('; ')}`] : []),
   ];
+}
+
+function strongNew(root, cfg, text, shown, kind, keep = () => true) {
+  const found = strongDecisions(cfg, text, loadDecisions(root, cfg).items).filter(d => keep(d) && !shown[`${kind}:${d.id}`]).slice(0, 2);
+  for (const d of found) shown[`${kind}:${d.id}`] = true;
+  return found;
 }
 
 export function saidBeforeLines(root, cfg, text, {nowMs = Date.now(), shown = {}} = {}) {
   const today = nowInZone(cfg, new Date(nowMs)).dateStr, days = d => d.words.map(c => String(c).slice(0, 10)).filter(x => /^\d{4}-\d\d-\d\d$/.test(x)).sort();
-  const found = findDecisions(root, cfg, text, {narrow: true, narrowLimit: 5, withMeta: true})
-    .filter(x => x.d.status === 'live' && x.headHits >= 5 && days(x.d).some(day => day < today))
-    .filter(x => !(nowMs - (shown[`said:${x.d.id}`] || 0) < SHOWN_MS)).slice(0, 2);
-  if (!found.length) return [];
-  for (const x of found) shown[`said:${x.d.id}`] = nowMs;
-  return ['SAID BEFORE (the record holds it: find why it did not reach this work, and fix that path in the tool or procedure that should have shown it, the turn you answer them):',
-    ...found.map(({d}) => { const ds = days(d); return `- ${clip(d.title, 160)} [${d.id}, owner words ${ds.length} time${ds.length === 1 ? '' : 's'}, ${ds[0]} to ${ds.at(-1)}]`; })];
+  return strongNew(root, cfg, text, shown, 'said', d => days(d).some(day => day < today))
+    .map(d => `SAID BEFORE (the record holds it, so find why it did not reach this work): ${clip(d.title, 140)} [${d.id}, owner words ${days(d).length}x since ${days(d)[0]}]`);
 }
 
-export function decidedBeforeLines(root, cfg, text, {nowMs = Date.now(), shown = {}} = {}) {
-  if (!text) return [];
-  const found = findDecisions(root, cfg, text, {narrow: true, narrowLimit: 5, withMeta: true})
-    .filter(x => x.d.status === 'live' && x.headHits >= 5)
-    .filter(x => !(nowMs - (shown[`decided:${x.d.id}`] || 0) < SHOWN_MS)).slice(0, 2);
-  if (!found.length) return [];
-  for (const x of found) shown[`decided:${x.d.id}`] = nowMs;
-  return ['DECIDED BEFORE (read it before this goes: a settled question is not raised again):',
-    ...found.map(({d}) => `- ${clip(d.title, 160)} [${d.id}]`)];
+export function decidedBeforeLines(root, cfg, text, {shown = {}} = {}) {
+  return text ? strongNew(root, cfg, text, shown, 'decided').map(d => `DECIDED BEFORE: ${clip(d.title, 160)} [${d.id}]`) : [];
 }
 
 export function historyFor(root, cfg, input, {nowMs = Date.now()} = {}) {
   const isPrompt = typeof input?.prompt === 'string', file = gitStateFile(root, 'recollector-history-shown.json');
   let shown = {};
   try { shown = JSON.parse(readFileSync(file, 'utf8')); } catch {}
+  if (input?.session_id && shown.session !== input.session_id) shown = {session: input.session_id};
   const reads = isPrompt ? [] : readsOf(root, cfg, input);
   for (const key of reads) shown[`read:${key}`] = nowMs;
   const save = () => { try { writeFileAtomic(file, JSON.stringify(shown)); } catch {} };
-  const text = isPrompt ? input.prompt : jobText(input);
-  const command = !isPrompt && input?.tool_name === 'Bash' ? runOnly(String(input?.tool_input?.command || '')) : '';
+  const command = !isPrompt && input?.tool_name === 'Bash' ? acts(runOnly(String(input?.tool_input?.command || ''))) : '';
+  const text = isPrompt ? input.prompt : input?.tool_name === 'Bash' && !command ? '' : jobText(input);
   if ((!text && !command) || (isPrompt && /^\s*<task-notification>/.test(text))) { if (reads.length) save(); return ''; }
   const upload = isPrompt && /^\s*@"/.test(text);
-  const lines = upload ? [] : [...(isPrompt ? saidBeforeLines(root, cfg, text, {nowMs, shown}) : decidedBeforeLines(root, cfg, text, {nowMs, shown})), ...reminderLines(root, cfg, {text, command}, {nowMs, shown})];
+  const lines = upload ? [] : [...(isPrompt ? saidBeforeLines(root, cfg, text, {nowMs, shown}) : decidedBeforeLines(root, cfg, text, {nowMs, shown})), ...reminderLines(root, cfg, {text, command, tool: String(input?.tool_name || '')}, {nowMs, shown})];
   if (lines.length || reads.length) save();
   return lines.join('\n');
 }
 export const historyForPre = historyFor;
 
-export function cmdHistory(root, cfg, flags, rest) {
-  const text = rest.join(' ').trim();
-  if (!text) { console.log('usage: recollector history <product, platform or the work you are about to start>'); return; }
-  const lines = historyLines(root, cfg, text, {full: true});
-  console.log(lines.length ? lines.join('\n') : `"${clip(text, 60)}" matches no product, platform or open work: recollector spec lists the products`);
-}
-
-
-const READY_RE = /\b(?:returned|filed|proved|ready|landing|in review|reviewed|PR \d+)\b/i;
-const quietItem = w => ['idea', 'parked'].includes(laneGroup(w)) || ['parked', 'idea'].includes(w.status);
-const unownedItem = w => !w.holder || /^(?:the )?lead\b/i.test(w.holder);
 
 export function progressMs(w, cfg, now) {
   const lines = String(w.body || '').split('\n');
   for (let i = lines.length - 1; i >= 0; i--) {
     const m = /^- (\d{4}-\d{2}-\d{2} \d{2}:\d{2}(?: [A-Za-z]+)?): (.*)$/.exec(lines[i]);
-    if (!m || (/^holder\b/.test(m[2]) && !/;\s*(?:next|status|outcome)\b/.test(m[2]))) continue;
+    if (!m || m[2] === 'updated' || (/^(?:holder|words|tags|lane|order|section|view|priority|area)\b/.test(m[2]) && !/;\s*(?:next|status|outcome)\b/.test(m[2]))) continue;
     return stampMs(m[1], cfg, now) || 0;
   }
   return stampMs(w.updated, cfg, now) || 0;
-}
-
-export function heldBranches(root, cfg) {
-  const file = join(root, cfg.raw?.dispositions || 'handover/dispositions.tsv');
-  if (!existsSync(file)) return [];
-  const last = new Map();
-  for (const row of readFileSync(file, 'utf8').split('\n')) { const c = row.split('\t'); if (c.length >= 3 && /^[^\s]+$/.test(c[0])) last.set(c[0], {branch: c[0], kind: c[2], why: c[3] || '', when: c[1] || ''}); }
-  return [...last.values()].filter(d => d.kind === 'held');
-}
-
-export function briefJobs(matches, items) {
-  const open = items.filter(w => !CLOSED_STATUSES.has(w.status)), count = new Map();
-  for (const m of matches) {
-    const c = m.candidate;
-    if (c.kind !== 'work') continue;
-    const j = isJobItem(c, open) ? c.id : jobOf(c);
-    if (j) count.set(j, (count.get(j) || 0) + m.matched * m.matched * (j === c.id ? 4 : 1));
-  }
-  return [...count.entries()].sort((a, b) => b[1] - a[1]).map(([id]) => open.find(w => w.id === id)).filter(Boolean);
-}
-
-export function recallLines(root, cfg, {matches, items, terms, now, match, max = 6}) {
-  const out = [], open = items.filter(w => !CLOSED_STATUSES.has(w.status)), age = w => now.epochMs - (progressMs(w, cfg, now) || now.epochMs);
-  const jobs = briefJobs(matches, items).slice(0, 2);
-  for (const j of jobs) {
-    const pieces = open.filter(w => jobOf(w) === j.id && !quietItem(w) && (unownedItem(w) || age(w) > DAY)).sort((a, b) => age(b) - age(a));
-    if (!pieces.length) continue;
-    out.push(`UNFINISHED ON ${clip(j.title.replace(/^Job:\s*/i, ''), 70)} (${pieces.length} with no owner or unmoved a day, oldest first; move or hand on each before new work):`);
-    for (const w of pieces.slice(0, max)) out.push(`- ${clip(w.title, 100)} [${w.holder || 'NO OWNER'}] (${formatAge(age(w))} ago) [${w.id.slice(0, 40)}]`);
-    if (pieces.length > max) out.push(`  + ${pieces.length - max} more: recollector jobs ${j.id}`);
-  }
-  const held = heldBranches(root, cfg).map(d => ({d, m: match({id: d.branch, title: d.branch, body: d.why, tags: []}, terms)})).filter(x => x.m.matched >= Math.min(2, terms.length));
-  if (held.length) {
-    out.push(`HELD BRANCHES ON THIS (${held.length}; held is no fate: each needs an open item with an owner, or lands, or is dropped by name):`);
-    for (const {d} of held.slice(0, max)) out.push(`- ${d.branch}: ${clip(d.why, 110)}`);
-  }
-  const top = jobs[0];
-  if (top) {
-    const above = open.filter(w => isJobItem(w, open) && w.order < top.order).sort((a, b) => a.order - b.order).map(j => ({j, n: open.filter(w => jobOf(w) === j.id && !quietItem(w) && (unownedItem(w) || age(w) > STILL)).length})).filter(x => x.n);
-    if (above.length) out.unshift(`HIGHER-RANKED WORK WAITS: ${above.map(({j, n}) => `${j.id} (${n} with no owner or unmoved 6 hours)`).join(', ')}. Do it first unless the person's newest words ask for this.`);
-  }
-  return out;
-}
-
-export function landedIds(root) {
-  const r = readCache(root);
-  return new Set((r?.done || []).map(d => d.id));
-}
-
-export function leadStillLines(work, cfg, now, L = null, landed = new Set(), {lane = null, holder = ''} = {}) {
-  const lead = new RegExp(`^(?:the )?${cfg.raw?.lead || 'lead'}\\b`, 'i'), age = w => now.epochMs - (progressMs(w, cfg, now) || now.epochMs);
-  const inScope = w => (!lane || (w.meta?.lane || '') === lane.id) && (!holder || matchesHolder(w, holder));
-  const allReady = work.filter(w => !w.id.startsWith('job-') && !CLOSED_STATUSES.has(w.status) && !quietItem(w) && !landed.has(w.id) && READY_RE.test(`${w.status} ${w.next}`) && age(w) > DAY).sort((a, b) => age(b) - age(a));
-  const allStill = work.filter(w => !w.id.startsWith('job-') && !CLOSED_STATUSES.has(w.status) && !quietItem(w) && lead.test(w.holder || '') && age(w) > STILL).sort((a, b) => age(b) - age(a));
-  const ready = [...allReady.filter(inScope), ...allReady.filter(w => !inScope(w))];
-  const still = lane || holder ? allStill.filter(inScope) : allStill;
-  const n = L ? 4 : 10, out = [];
-  if (ready.length) out.push(`READY BUT NOT LANDED ${ready.length} (every lane, finished and not parked, no real progress for a day; land it or say what stops it; this lane first): ${ready.slice(0, n).map(w => `${w.id.slice(0, 40)} [${clip(w.holder || 'NO OWNER', 12)}] (${formatAge(age(w))})`).join(', ')}${ready.length > n ? `, + ${ready.length - n} more` : ''}`);
-  if (still.length) out.push(`THE LEAD HOLDS ${still.length} ITEMS UNMOVED 6 HOURS (move, hand on or drop each; oldest first): ${still.slice(0, n).map(w => `${w.id.slice(0, 40)} (${formatAge(age(w))})`).join(', ')}${still.length > n ? `, + ${still.length - n} more` : ''}`);
-  return out;
 }
 
 export function yourMoves(workItems, cfg, nowZ, lane = null) {
@@ -419,21 +341,6 @@ export function unpushedLines(root, cfg, nowMs = Date.now()) {
   if (minutes < (cfg.raw?.unpushedMinutes ?? 30)) return [];
   const how = cfg.raw?.recordsPush ? `: ${cfg.raw.recordsPush}` : '';
   return [`RECORDS NOT PUSHED: ${times.length} commit${times.length === 1 ? '' : 's'} here that ${up} lacks, the oldest ${minutes} minutes old. No other session sees them until they are pushed${how}`];
-}
-
-export function orphanLines(root, cfg, work, L = null, {lane = null} = {}) {
-  let raw;
-  try { raw = JSON.parse(readFileSync(join(root, cfg.recordsDir || 'records', 'workers.json'), 'utf8')); } catch { return []; }
-  const r = {workers: (raw.workers || []).filter(w => w && w.id), others: (raw.others || []).map(o => String(o).toLowerCase())};
-  if (!r.workers.length) return [];
-  const known = new Set([...r.workers.flatMap(w => [w.id, ...(w.slots || [])]).map(x => String(x).toLowerCase()), ...r.others]);
-  const gone = (work || []).filter(w => (!lane || (w.meta?.lane || '') === lane.id) && !/^(done|closed|declined|archived)/i.test(String(w.status || ''))).filter(w => {
-    const id = String(w.holder || '').trim().split(/[\s(]/)[0], low = id.toLowerCase();
-    return /^[A-Z]{1,5}\d+$/.test(id) && !known.has(low) && !r.others.some(o => o.endsWith('*') && low.startsWith(o.slice(0, -1)));
-  });
-  if (!gone.length) return [];
-  const show = gone.slice(0, 8).map(w => `${w.id} [${String(w.holder).split(/[\s(]/)[0]}]`).join(', ');
-  return [`HELD BY GONE WORKERS ${gone.length} (not on ${cfg.recordsDir}/workers.json; move each now): ${show}${gone.length > 8 ? `, + ${gone.length - 8} more` : ''}`];
 }
 
 
@@ -631,7 +538,7 @@ export function prepareBriefWork(root, cfg, {query = '', matches = null, ranked,
   return {cfg, now, workCandidates, doneHits, waiting, unheld: query ? matchingOrders(root, cfg, query, {wordsData, now, limit: 3}) : [], doNext: actionable[0] || null};
 }
 
-export const formatUnheldOrderLines = ctx => (ctx?.unheld?.length ? [`ORDERS NOBODY HOLDS ON THIS (${ctx.unheld.length}; hold with item open|update --words <cite>, decide --words <cite>, or note <cite>):`, ...ctx.unheld.map(orderLine)] : []);
+export const formatUnheldOrderLines = ctx => (ctx?.unheld?.length ? [`ORDERS NOBODY HOLDS ON THIS (${ctx.unheld.length}; hold with item open|update --words <cite>, decide --words <cite>, or save --note <cite>):`, ...ctx.unheld.map(orderLine)] : []);
 export function formatWaitingLines(ctx) {
   if (!ctx?.waiting?.length) return [];
   const {now, waiting} = ctx;
@@ -677,7 +584,7 @@ function matchRecord(c, terms, phrase) {
 
 export function cmdBrief(root, cfg, flags, pos, hooks = briefWorkHooks()) {
   const query = pos.join(' ').trim(), phrase = searchText(query), terms = searchTerms(phrase);
-  if (!terms.length) fail('usage: recollector brief <words...>');
+  if (!terms.length) fail('usage: recollector about <words...>');
   const includeAll = Boolean(flags.all), full = Boolean(flags.full), limit = flags.limit === undefined ? 24 : Number(flags.limit);
   if (!Number.isInteger(limit) || limit < 1) fail('--limit must be a positive integer');
   for (const l of briefParkLines(root, cfg, query)) console.log(l);
@@ -699,8 +606,7 @@ export function cmdBrief(root, cfg, flags, pos, hooks = briefWorkHooks()) {
   for (const l of ownWordsOn(matches, full)) console.log(l);
   printDecided(root, cfg, query, {limit: full ? 24 : 8, all: includeAll, wordsByCite: wordsData.byCite});
   for (const l of unpushedLines(root, cfg)) console.log(l);
-  for (const l of recallLines(root, cfg, {matches, items: allWork, terms, now, match: (c, t) => matchRecord(c, t, phrase), max: full ? 20 : 6})) console.log(l);
-  console.log(`brief "${query}" (${ranked.length} ${includeAll ? 'all' : 'live'} matches${!exactCount && ranked.length ? ' (partial)' : ''}; showing ${shown.length})`);
+  console.log(`about "${query}" (${ranked.length} ${includeAll ? 'all' : 'live'} matches${!exactCount && ranked.length ? ' (partial)' : ''}; showing ${shown.length})`);
   for (const c of shown) {
     if (c.kind === 'work' && hooks?.formatWork) { hooks.formatWork(c, {full, ctx: briefCtx}); continue; }
     const {kind, label, id, date, title, when, file, body, quote, holder, next} = c, heading = `[${label}] ${id}${date ? ` (${date})` : ''}`;
@@ -714,7 +620,7 @@ export function cmdBrief(root, cfg, flags, pos, hooks = briefWorkHooks()) {
     if (kind === 'procedure' && c.spec && (full || c === firstProc)) {
       const {rules, tagged} = specLines(root, cfg, c.spec, {wordsData});
       console.log('  ' + [...rules, ...tagged].join('\n').split('\n').slice(0, full ? undefined : 24).join('\n  '));
-      console.log(`  (all of it: recollector spec ${c.spec})`);
+      console.log(`  (all of it: recollector about --spec ${c.spec})`);
     } else if ((full || c === firstProc) && body.trim() && body.trim() !== summary) console.log('  ' + body.trim().split('\n').join('\n  '));
     if (kind === 'procedure') for (const line of behindLines(body, wordsData)) console.log(line);
   }

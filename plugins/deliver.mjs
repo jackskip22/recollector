@@ -4,117 +4,12 @@ import {appendFileSync, existsSync, mkdirSync, mkdtempSync, readdirSync, readFil
 import {tmpdir} from 'node:os';
 import {basename, dirname, join, relative, resolve, sep} from 'node:path';
 import {inflateRawSync} from 'node:zlib';
-import {
-  CLOSED_STATUSES, COMMON, RULE_STOP, cleanBranchRef, clip, detectDraftKind, escRegex, fail,
-  findRecord, gitOut, gitTry, hasGitRemote, latestItemTimestamp, loadDecisions, loadProcedures,
-  loadWork, nowInZone, optionBody, optionText, parseFrontMatter, parseTimestamp, posix,
-  printProcedure, readMyLane, readRecords, redactKeys, settledKeys, shortStamp, slugify,
-  standingWords, touches, withRecordsLock, writeFileAtomic, writeItem,
-} from './core.mjs';
-import {isPidAlive, loadRuns, packetCodeOf, parseRunOutput, runsDir, upsertRunRecord} from './watch.mjs';
+import {cmdSettled, inspectFindingsSection, keepAssessed, CLOSED_STATUSES, COMMON, RULE_STOP, cleanBranchRef, clip, detectDraftKind, escRegex, fail, findRecord, gitTry, hasGitRemote, latestItemTimestamp, loadDecisions, loadProcedures, loadWork, nowInZone, optionBody, optionText, parseTimestamp, posix, printProcedure, readMyLane, readRecords, redactKeys, shortStamp, slugify, standingWords, withRecordsLock, writeFileAtomic, writeItem} from '../core.mjs';
+import {isPidAlive, loadRuns, packetCodeOf, parseRunOutput, runsDir, upsertRunRecord} from '../watch.mjs';
 
 
 export const PACKET_LAUNCH_DELAY_MS = 5 * 60 * 1000;
 export const PACKET_RETURN_WINDOW_MS = 6 * 3600 * 1000;
-
-export function inspectFindingsSection(body, workById) {
-  if (!body) return null;
-  const lines = String(body).replace(/\r\n/g, '\n').split('\n');
-  const headIdx = lines.findIndex(l => /^(?:#{1,6}\s+Findings\b.*|(?:\*\*|__)?Findings(?:\*\*|__)?\s*:)$/i.test(l.trim()));
-  if (headIdx < 0) return null;
-  const items = [];
-  for (let i = headIdx + 1; i < lines.length; i++) {
-    const line = lines[i];
-    if (/^#{1,6}\s+\S/.test(line)) break;
-    const m = /^\s*[-*]\s*\[([ xX])\]\s+(.*)$/.exec(line);
-    if (!m) continue;
-    const checked = m[1].toLowerCase() === 'x', text = m[2].trim();
-    const hasBuilt = /\bbuilt(?::|\s+in|\s+on|\s+at)?\s+\S+/i.test(text);
-    const hasDeclined = /\bdeclined\s*:\s*\S+/i.test(text);
-    let hasItem = false;
-    if (workById) for (const tok of text.matchAll(/[a-z0-9][a-z0-9-]*/gi)) if (workById.has(tok[0].toLowerCase()) || workById.has(tok[0])) { hasItem = true; break; }
-    const valid = checked && (hasBuilt || hasDeclined || hasItem);
-    items.push({checked, valid, invalidTick: checked && !valid, text});
-  }
-  return {total: items.length, openCount: items.length === 0 ? 1 : items.filter(f => !f.valid).length, items};
-}
-
-export function keepAssessed(root, cfg, texts) {
-  const inputs = Array.isArray(cfg.raw?.inputs) ? cfg.raw.inputs.filter(i => i && (typeof i === 'string' || i.dir)) : [];
-  const found = new Set();
-  for (const input of inputs) {
-    const dir = String(input.dir || input).replace(/\/+$/, ''), re = new RegExp(escRegex(dir) + '/([A-Za-z0-9._-]+)', 'g');
-    for (const t of texts) for (const m of t.matchAll(re)) found.add(`${dir}/${m[1]}`);
-  }
-  if (!found.size) return;
-  withRecordsLock(root, () => {
-    const path = join(root, cfg.recordsDir, 'assessed.txt');
-    const have = existsSync(path) ? new Set(readFileSync(path, 'utf8').split('\n').map(l => l.trim()).filter(Boolean)) : new Set();
-    for (const f of found) have.add(f);
-    writeFileAtomic(path, [...have].sort().join('\n') + '\n');
-  });
-}
-
-export function checkPacketInputs(root, cfg, now, allRecordTexts, workById, gitState) {
-  const inputs = Array.isArray(cfg.raw?.inputs) ? cfg.raw.inputs.filter(i => i && (typeof i === 'string' || i.dir)) : [];
-  if (!inputs.length) return [];
-  const out = [], days = Number(cfg.raw?.inputsWithinDays ?? 3);
-  const dayNumber = s => Date.UTC(Number(s.slice(0, 4)), Number(s.slice(4, 6)) - 1, Number(s.slice(6, 8))) / 86400000;
-  const today = dayNumber(now.compactDate), gitInputNames = new Map();
-  if (gitState?.isRepo) {
-    const dirs = inputs.map(i => `${String(i.dir || i).replace(/\/+$/, '')}/`);
-    for (const line of gitOut(root, ['ls-tree', '--name-only', 'HEAD', '--', ...dirs], 10000).split('\n')) {
-      const clean = line.trim(), idx = clean.lastIndexOf('/');
-      if (idx > 0) { const dKey = clean.slice(0, idx); if (!gitInputNames.has(dKey)) gitInputNames.set(dKey, new Set()); gitInputNames.get(dKey).add(clean.slice(idx + 1)); }
-    }
-  }
-  const assessedPath = join(root, cfg.recordsDir, 'assessed.txt');
-  const assessed = existsSync(assessedPath) ? new Set(readFileSync(assessedPath, 'utf8').split('\n').map(l => l.trim()).filter(Boolean)) : new Set();
-  for (const input of inputs) {
-    const dir = String(input.dir || input).replace(/\/+$/, ''), label = input.label || 'input';
-    const names = new Set([...(gitInputNames.get(dir) || [])].filter(n => !assessed.has(`${dir}/${n}`)));
-    if (existsSync(join(root, dir))) for (const d of readdirSync(join(root, dir), {withFileTypes: true})) if (d.isDirectory()) names.add(d.name);
-    for (const name of [...names].sort()) {
-      if (assessed.has(`${dir}/${name}`)) continue;
-      const m = /(20\d{6})(?!.*20\d{6})/.exec(name);
-      if (!m || today - dayNumber(m[1]) > days) continue;
-      const epochMs = dayNumber(m[1]) * 86400000;
-      const citing = allRecordTexts.filter(r => r.kind === 'work' && r.fullText.includes(name));
-      if (!citing.length) { out.push({kind: 'unassessed', epochMs, returnPath: `${dir}/${name}`, text: `unassessed ${label}: ${dir}/${name}: recollector item open "<title>" --note "from ${dir}/${name}"`}); continue; }
-      const withFindings = citing.map(c => ({...c, findings: inspectFindingsSection(c.record.body || parseFrontMatter(c.fullText).body, workById)})).filter(c => c.findings !== null);
-      if (withFindings.length) {
-        const incomplete = withFindings.find(c => c.findings.openCount > 0);
-        if (incomplete && !withFindings.some(c => c.findings.openCount === 0 && c.findings.total > 0)) {
-          const f = incomplete.findings, detail = f.total === 0 ? 'empty Findings list' : `${f.openCount}/${f.total} finding(s) unticked`;
-          out.push({kind: 'unassessed', epochMs, citingRecord: incomplete.record, citingKind: incomplete.kind, returnPath: `${dir}/${name}`, text: `open ${label}: ${dir}/${name} (${detail} in ${incomplete.record.id}): recollector item update ${incomplete.record.id} --body -`});
-        }
-      }
-    }
-  }
-  return out;
-}
-
-export function cmdSettled(root, cfg, flags, rest = []) {
-  const decisions = readRecords(root, cfg, 'decisions').items, wordsData = readRecords(root, cfg, 'words');
-  const facts = standingWords(root, cfg, decisions, wordsData);
-  const check = flags.check === true && rest[0] ? rest[0] : flags.check;
-  if (check === undefined) {
-    const fundamentals = readRecords(root, cfg, 'fundamentals');
-    if (fundamentals.length) { console.log('FUNDAMENTALS (this project):'); fundamentals.forEach((line, i) => console.log(`${i + 1}. ${line}`)); }
-    console.log('SETTLED (state as facts, never doubt):');
-    if (!facts.length) console.log('  (none: settle one with decide "<the fact>" --words <cite> --pin)');
-    for (const f of facts) console.log(`- ${f.title}`);
-    return;
-  }
-  const text = check === true || check === '-' ? readFileSync(0, 'utf8') : readFileSync(resolve(root, check), 'utf8');
-  const keyed = facts.map(f => ({f, keys: settledKeys(f.title)}));
-  let hits = 0;
-  text.split('\n').forEach((line, i) => {
-    const have = new Set(settledKeys(line));
-    for (const {f, keys} of keyed) if (touches(keys, have)) { hits++; console.log(`line ${i + 1} touches settled "${f.title}": ${clip(line.trim(), 140)}`); }
-  });
-  console.log(hits ? `${hits} line(s) touch settled facts: state each as settled or drop it, never relay a doubt.` : 'no line touches a settled fact.');
-}
 
 export function buildPacket(root, cfg, {name, title = '', product = '', body = '', base = '', outFile = '', holder = 'outside-worker', lane = '', procedureId = '', openItem = true, job = ''} = {}) {
   if (!name) fail('packet name is required');

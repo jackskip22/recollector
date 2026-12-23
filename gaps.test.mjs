@@ -43,7 +43,7 @@ test('the tool hook says NO PROCEDURE for a job nothing covers, logs it once, an
   assert.equal(pre(root, APK), '', 'the same job is not repeated within ten minutes');
   assert.equal(readFileSync(join(root, 'records/lanes/gaps.tsv'), 'utf8').trim().split('\n').length, 1, 'one gap row');
   assert.equal(pre(root, 'ls dist/release'), '', 'a read is no job');
-  run(root, ['procedure', '--title', 'Test APK', '--when', 'test apk', '--tool', 'bash tools/alpha-apk.sh video', '--body', '1. Build it with the tool.']);
+  run(root, ['decide', '--procedure', '--title', 'Test APK', '--when', 'test apk', '--tool', 'bash tools/alpha-apk.sh video', '--body', '1. Build it with the tool.']);
   assert.doesNotMatch(pre(root, 'OUT=/tmp/b bash tools/alpha-apk.sh opus'), /NO PROCEDURE/, 'its tool: covers the job');
 });
 
@@ -51,13 +51,13 @@ test('the board lists jobs without a procedure until a procedure covers them', (
   const root = project();
   pre(root, APK);
   assert.match(run(root, ['board']).stdout, /JOBS WITHOUT A PROCEDURE \(1[^\n]*\n- [^\n]*apk: OUT=\/tmp\/a ALPHA=1 bash tools\/alpha-apk\.sh/);
-  run(root, ['procedure', '--title', 'Test APK', '--when', 'test apk', '--on', 'alpha-apk.sh', '--body', '1. Build it with the tool.']);
+  run(root, ['decide', '--procedure', '--title', 'Test APK', '--when', 'test apk', '--on', 'alpha-apk.sh', '--body', '1. Build it with the tool.']);
   assert.doesNotMatch(run(root, ['board']).stdout, /JOBS WITHOUT A PROCEDURE/, 'its on: covers the logged job');
 });
 
 test('a correction opens no procedure rewrite and puts nothing owed on the board', () => {
   const root = project();
-  run(root, ['procedure', '--title', 'Phone tests', '--when', 'phone test, phone page', '--body', 'Run only the cells the question needs.']);
+  run(root, ['decide', '--procedure', '--title', 'Phone tests', '--when', 'phone test, phone page', '--body', 'Run only the cells the question needs.']);
   git(root, ['add', '-A']); git(root, ['commit', '-qm', 'start']);
   const out = run(root, ['hook', 'prompt'], JSON.stringify({prompt: 'why is the phone test so long, you made it tie up my phone'})).stdout;
   assert.doesNotMatch(out, /PROCEDURE REWRITE OPEN/);
@@ -68,5 +68,5 @@ test('before passes a message that delivers what a job with no procedure built',
   const root = project();
   pre(root, APK);
   for (const text of ['The test APK is ready: it installs beside the Play app.', 'The bundle is signed. The apk is ready.', 'The colors look right now.'])
-    assert.equal(run(root, ['before', '--kind', 'message', text]).status, 0, text);
+    assert.equal(run(root, ['check', '--kind', 'message', text]).status, 0, text);
 });

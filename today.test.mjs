@@ -5,8 +5,8 @@ import {mkdirSync, mkdtempSync, rmSync, writeFileSync} from 'node:fs';
 import {tmpdir} from 'node:os';
 import {dirname, join, resolve} from 'node:path';
 import {fileURLToPath} from 'node:url';
-import {loadLines, todayLines, unmovedLines} from './board.mjs';
-import {cachePath} from './reconcile.mjs';
+import {unmovedLines} from './board.mjs';
+import {cachePath} from './core.mjs';
 import {gitStateFile} from './core.mjs';
 
 const RECOLLECTOR = resolve(dirname(fileURLToPath(import.meta.url)), 'recollector.mjs');
@@ -51,30 +51,6 @@ function fixture() {
   return {root, cfg};
 }
 
-test('today places a 5-line UNMOVED block right under HE ASKED across all lanes and unlaned', () => {
-  const {root, cfg} = fixture();
-  const prevNow = process.env.RECOLLECTOR_NOW;
-  process.env.RECOLLECTOR_NOW = NOW_ISO;
-  try {
-    const lines = todayLines(root, cfg);
-    const iAsked = lines.findIndex(l => l.startsWith('OWNER ASKED'));
-    const iUnmoved = lines.findIndex(l => l.startsWith('UNMOVED'));
-    const iStatus = lines.findIndex(l => l.startsWith('OWNER STATUS WORDS'));
-    assert.ok(iAsked >= 0 && iUnmoved > iAsked && iStatus > iUnmoved, lines.join('\n'));
-    const block = lines.slice(iUnmoved, iStatus);
-    assert.equal(block.length, 6, `header + 5 concrete lines:\n${block.join('\n')}`);
-    assert.match(block[1], /^- carbon\/zzz-newest-20261213 \(19h ago, nobody\) \| next: fold or record why not \("newest unlanded fix"\)$/);
-    assert.match(block[2], /^- carbon\/heic-decode-return-20261213 \(25h ago, lead \(heic-decode\)\) \| next: bundle libheif$/);
-    assert.match(block[3], /^- unlaned-oldest \(13d 4h ago, alice\) \| next: ship unlaned fix$/);
-    assert.match(block[4], /^- sync-second \(9d 4h ago, bob\) \| next: check sync lock$/);
-    assert.match(block[5], /^- heic-decode \(4d 4h ago, lead\) \| next: bundle libheif$/);
-    const text = block.join('\n');
-    assert.doesNotMatch(text, /aaa-old|oldest-parked|oldest-idea|oldest-queued|fresh-fourth/);
-  } finally {
-    if (prevNow === undefined) delete process.env.RECOLLECTOR_NOW; else process.env.RECOLLECTOR_NOW = prevNow;
-    rmSync(root, {recursive: true, force: true});
-  }
-});
 
 test('hook prompt prints UNMOVED in place of the BOARD and RECONCILE count lines', () => {
   const {root} = fixture();
@@ -114,11 +90,3 @@ test('unmovedLines returns empty when there are no unfolded branches or active i
   }
 });
 
-test('more work opened than landed is PILING UP, with who holds the most, so the owner hears it (17 Dec 21:30)', () => {
-  const {root, cfg} = fixture();
-  const nowZ = {epochMs: Date.parse(NOW_ISO), dateStr: '2026-12-14'};
-  for (let i = 0; i < 20; i++) writeFileSync(join(root, `records/work/w${i}.md`), `---\nid: w${i}\ntitle: Return ${i}\nstatus: open\nholder: ZLH1 (session_x)\n---\n## Log\n\n- 2026-12-14 10:00 UTC: Opened (open, holder: ZLH1)\n`);
-  const [line] = loadLines(root, cfg, {now: nowZ});
-  assert.match(line, /^PILING UP: 20 opened and \d+ landed in 24h, 20 and \d+ in 3 days, \d+ active \(most held: ZLH1 20/);
-  assert.match(line, /tell the owner this turn/);
-});

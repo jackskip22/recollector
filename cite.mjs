@@ -1,4 +1,4 @@
-import {clip, escRegex, fail, isValidYmd, loadWords, nowInZone, shortStamp} from './core.mjs';
+import {clip, escRegex, fail, isValidYmd, loadWords, nowInZone, shortStamp, unsureWhy} from './core.mjs';
 
 const FULL_CITE_RE = /\b(\d{4}-\d{2}-\d{2})#(w-[0-9a-z]+(?:-[0-9a-z]+)*)/gi;
 const DAY_MONTH_TIME_RE = /\b(\d{1,2})\s+(Jan(?:uary)?|Feb(?:ruary)?|Mar(?:ch)?|Apr(?:il)?|May|Jun(?:e)?|Jul(?:y)?|Aug(?:ust)?|Sep(?:t(?:ember)?)?|Oct(?:ober)?|Nov(?:ember)?|Dec(?:ember)?)(?:\s+(20\d{2}))?\s+(?:at\s+)?([01]?\d|2[0-3]):([0-5]\d)\b/gi;
@@ -521,6 +521,12 @@ export function checkDraftCites(root, cfg, text, {kind = 'general', date = '', w
   for (const m of misses) {
     missingSet.add(m.cite);
     stops.push({kind: 'missing-cite', cite: m.cite, message: `STOP: ${m.message}`});
+  }
+
+  const recorded = wordsData || loadWords(root, cfg);
+  for (const cite of new Set(String(text || '').match(/\b\d{4}-\d{2}-\d{2}#w-[A-Za-z0-9-]+/g) || [])) {
+    const w = recorded.byCite.get(cite);
+    if (w?.unsure) stops.push({kind: 'unsure-cite', cite, message: `STOP: ${unsureWhy(w)}`});
   }
 
   const atts = attributions(text, cfg, {kind, date});

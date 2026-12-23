@@ -48,7 +48,7 @@ describe('Item 4: built-in watch, session-start recovery, and board SILENT', () 
 
   beforeEach(() => {
     root = mkdtempSync(join(tmpdir(), 'recollector2-watch-test-'));
-    runCli(root, ['init', '--no-billing-guard']);
+    runCli(root, ['init']);
     writeFileSync(join(root, 'records', 'config.json'), JSON.stringify({
       timezone: 'UTC',
       tzLabel: 'UTC',
@@ -87,6 +87,17 @@ describe('Item 4: built-in watch, session-start recovery, and board SILENT', () 
     assert.match(runCli(root, ['watch', '--once']).stdout, /^DUE other: /m);
     runCli(root, ['watch', 'nobody', '--once'], {expectFail: true});
     runCli(root, ['watch', 'add', 'bad', '--at', '25:00', '--do', 'x'], {expectFail: true});
+    const day = new Date(Date.now() + 26 * 86400000).toISOString().slice(0, 10);
+    assert.match(runCli(root, ['watch', 'add', 'check-in', '--on', day, '--at', '08:39', '--do', 'read the trial\'s result']).stdout, new RegExp(`next ${day} 08:39`));
+    assert.match(runCli(root, ['watch', 'list', '--all']).stdout, new RegExp(`check-in: time ${day} 08:39 once, ${day} 08:39 .*: read the trial`));
+    const wrong = runCli(root, ['watch', 'add', 'typo', '--day', day, '--at', '08:39', '--do', 'x'], {expectFail: true});
+    assert.match(`${wrong.stdout}${wrong.stderr}`, /watch add does not know --day\. Nothing was written/);
+    runCli(root, ['watch', 'add', 'past', '--on', '2020-01-01', '--at', '08:39', '--do', 'x'], {expectFail: true});
+    const kept = JSON.parse(readFileSync(file, 'utf8'));
+    assert.ok(!kept.watches.some(w => ['typo', 'past'].includes(w.name)));
+    kept.watches.find(w => w.name === 'check-in').baseline = Date.now() - 1000; writeFileSync(file, JSON.stringify(kept));
+    assert.match(runCli(root, ['watch', 'check-in', '--once']).stdout, /^DUE check-in: .*read the trial's result/m);
+    assert.doesNotMatch(readFileSync(file, 'utf8'), /check-in/, 'a duty for one day is over once it was said');
     runCli(root, ['watch', 'add', 'bad', '--at', '08:00'], {expectFail: true});
   });
 
@@ -135,7 +146,7 @@ describe('Item 4: built-in watch, session-start recovery, and board SILENT', () 
     runCli(root, ['watch', 'remove', 'lead-mail']);
     assert.doesNotMatch(runCli(root, ['watch', 'list']).stdout, /lead-mail/);
 
-    runCli(root, ['init', '--with', 'mail', '--no-billing-guard']);
+    runCli(root, ['init', '--with', 'mail']);
     runCli(root, ['watch', 'add', 'git-mail', '--mail', 'mail/sync-lead']);
     runCli(root, ['mail', 'send', 'sync-lead', 'Release ready', '--from', 'lead', '--body', 'All green.']);
     const gitMailOut = runCli(root, ['watch', '--once']).stdout;
@@ -229,128 +240,19 @@ describe('Item 4: built-in watch, session-start recovery, and board SILENT', () 
     runCli(root, ['watch', 'add', 'watch-zip', '--run', `${today}/build-zip`]);
     runCli(root, ['watch', 'add', 'watch-main', '--branch', 'app/next']);
 
-    const out = runCli(root, ['session-start']).stdout;
+    const out = runCli(root, ['watch', 'start']).stdout;
     const shortLanded = landedSha.slice(0, 11);
     const shortUnlanded = unlandedSha.slice(0, 11);
     assert.match(out, new RegExp(`${shortLanded}[\\s\\S]*app/next is ${shortLanded}[^\\n]*it landed`));
     assert.match(out, new RegExp(`${shortUnlanded}[^\\n]*not landed, run it again`));
     assert.match(out, /dist\/release\.zip[^\n]*not landed, run it again/);
-    assert.match(out, /watch-main[^\n]*re-armed/i);
+    assert.match(out, /re-armed \(\d+\): [^\n]*watch-main/i);
     assert.doesNotMatch(out, /\brapier|\bjxl\b|\bCarbon\b|\b(?:his|him|he)\b/i);
 
     mkdirSync(join(root, 'dist'), {recursive: true});
     writeFileSync(join(root, 'dist', 'release.zip'), 'zip-bytes');
-    const out2 = runCli(root, ['session-start']).stdout;
+    const out2 = runCli(root, ['watch', 'start']).stdout;
     assert.match(out2, /dist\/release\.zip[^\n]*it landed/);
-  });
-
-  it('board prints SILENT with last event time for a packet item with no return and no mail for 7 hours, and stays quiet when heard from', () => {
-    git(root, ['init', '-q', '-b', 'main']);
-    git(root, ['-c', 'user.name=t', '-c', 'user.email=t@t', 'commit', '-q', '--allow-empty', '-m', 'base']);
-
-    const cfg = loadConfig(root);
-
-    runCli(root, ['item', 'open', 'Packet PKT-QUIET: Fix parser', '--status', 'running', '--holder', 'PKT-QUIET', '--tags', 'packet,pkt-quiet', '--next', 'Sent; waiting for return']);
-    const quietStamp = backdateItem(root, cfg, 'packet-pkt-quiet-fix-parser', 7);
-
-    runCli(root, ['item', 'open', 'Packet PKT-MAIL: Fix cache', '--status', 'running', '--holder', 'PKT-MAIL', '--tags', 'packet,pkt-mail', '--next', 'Sent; waiting for return']);
-    backdateItem(root, cfg, 'packet-pkt-mail-fix-cache', 7);
-    const oneHourAgo = new Date(Date.now() - 3600000);
-    const pad = n => String(n).padStart(2, '0');
-    const mailTs = `${oneHourAgo.getUTCFullYear()}${pad(oneHourAgo.getUTCMonth() + 1)}${pad(oneHourAgo.getUTCDate())}T${pad(oneHourAgo.getUTCHours())}${pad(oneHourAgo.getUTCMinutes())}${pad(oneHourAgo.getUTCSeconds())}Z`;
-    mkdirSync(join(root, 'mail', 'lead'), {recursive: true});
-    writeFileSync(join(root, 'mail', 'lead', `${mailTs}-pkt-mail-status.md`), 'Subject: PKT-MAIL progress\n\nHalfway done.\n');
-
-    runCli(root, ['item', 'open', 'Packet PKT-RET: Fix icons', '--status', 'running', '--holder', 'PKT-RET', '--tags', 'packet,pkt-ret', '--next', 'Sent; waiting for return']);
-    backdateItem(root, cfg, 'packet-pkt-ret-fix-icons', 7);
-    mkdirSync(join(root, 'returns', `PKT-RET-${new Date().toISOString().slice(0, 10).replaceAll('-', '')}`), {recursive: true});
-
-    runCli(root, ['item', 'open', 'Verify runner output', '--status', 'running', '--holder', 'runner-one', '--next', 'Run checks']);
-    backdateItem(root, cfg, 'verify-runner-output', 7);
-    runCli(root, ['run', 'runner-one-verify', '--', process.execPath, '-e', 'console.log("PASS ok");']);
-
-    const pastDue = nowInZone(cfg, new Date(Date.now() - 2 * 3600000)).stamp;
-    runCli(root, ['item', 'open', 'Integrate release branch', '--status', 'running', '--holder', 'integrator-2', '--due', pastDue, '--next', 'Merge and push']);
-    backdateItem(root, cfg, 'integrate-release-branch', 3);
-
-    runCli(root, ['item', 'open', 'Fresh worker task', '--status', 'running', '--holder', 'worker-fresh', '--next', 'Building']);
-    backdateItem(root, cfg, 'fresh-worker-task', 2);
-
-    git(root, ['checkout', '-q', '-b', 'lane/worker-git']);
-    git(root, ['-c', 'user.name=t', '-c', 'user.email=t@t', 'commit', '-q', '--allow-empty', '-m', 'progress commit']);
-    git(root, ['checkout', '-q', 'main']);
-    runCli(root, ['item', 'open', 'Branch worker task', '--status', 'running', '--holder', 'worker-git', '--branch', 'lane/worker-git', '--next', 'Finish']);
-    backdateItem(root, cfg, 'branch-worker-task', 7);
-
-    const boardOut = runCli(root, ['board']).stdout;
-    const quietHHMM = quietStamp.slice(11, 16);
-    assert.match(boardOut, new RegExp(`SILENT PKT-QUIET[^\\n]*${quietHHMM}`), `expected SILENT PKT-QUIET with time ${quietHHMM}:\n${boardOut}`);
-    assert.match(boardOut, /SILENT integrator-2/, `expected SILENT integrator-2:\n${boardOut}`);
-    assert.doesNotMatch(boardOut, /SILENT PKT-MAIL/);
-    assert.doesNotMatch(boardOut, /SILENT PKT-RET/);
-    assert.doesNotMatch(boardOut, /SILENT runner-one/);
-    assert.doesNotMatch(boardOut, /SILENT worker-fresh/);
-    assert.doesNotMatch(boardOut, /SILENT worker-git/);
-    assert.doesNotMatch(boardOut, /\brapier|\bjxl\b|\bCarbon\b|\b(?:his|him|he)\b/i);
-  });
-
-  it('uses git commit time (not clone mtime) for tracked returns, avoids double "return return", and skips broad/version tags', () => {
-    git(root, ['init', '-q', '-b', 'main']);
-    git(root, ['-c', 'user.name=t', '-c', 'user.email=t@t', 'commit', '-q', '--allow-empty', '-m', 'base']);
-
-    const oldRetDir = join(root, 'returns', 'PKT-OLD-20261124');
-    mkdirSync(oldRetDir, {recursive: true});
-    writeFileSync(join(oldRetDir, 'REPORT.md'), 'old report\n');
-    const oldDateIso = new Date(Date.now() - 12 * 3600000).toISOString();
-    git(root, ['add', 'returns/PKT-OLD-20261124']);
-    execFileSync('git', ['-c', 'user.name=t', '-c', 'user.email=t@t', 'commit', '-q', '-m', 'old return'], {
-      cwd: root,
-      env: {...TEST_ENV, GIT_AUTHOR_DATE: oldDateIso, GIT_COMMITTER_DATE: oldDateIso},
-      timeout: 5000,
-    });
-
-    const cfg = loadConfig(root);
-    runCli(root, ['item', 'open', 'Packet PKT-OLD: Legacy task', '--status', 'running', '--holder', 'PKT-OLD', '--tags', 'packet,pkt-old,8.6.0', '--next', 'Check old return']);
-    backdateItem(root, cfg, 'packet-pkt-old-legacy-task', 8);
-
-    runCli(root, ['item', 'open', 'Packet PKT-JRN: Journal task', '--status', 'running', '--holder', 'PKT-JRN', '--tags', 'packet,pkt-jrn,8.6.0', '--next', 'Port journal return']);
-    backdateItem(root, cfg, 'packet-pkt-jrn-journal-task', 9);
-    const jStamp = nowInZone(cfg, new Date(Date.now() - 7 * 3600000)).stamp;
-    mkdirSync(join(root, 'records', 'lanes'), {recursive: true});
-    writeFileSync(join(root, 'records', 'lanes', 'journal.tsv'), `${jStamp}\t\treturn filed: PKT-JRN\n`);
-
-    const boardOut = runCli(root, ['board']).stdout;
-    assert.match(boardOut, /SILENT PKT-OLD/, `tracked return from 12h ago must not silence 8h-old item via clone mtime:\n${boardOut}`);
-    assert.match(boardOut, /SILENT PKT-JRN[^\n]*last: return PKT-JRN\b/, `journal return must not duplicate "return":\n${boardOut}`);
-    assert.doesNotMatch(boardOut, /return return\b/i);
-  });
-
-  it('flags an active branch worker silent after 1 hour and resolves non-standard mail branch filenames in one batch', () => {
-    git(root, ['init', '-q', '-b', 'main']);
-    git(root, ['-c', 'user.name=t', '-c', 'user.email=t@t', 'commit', '-q', '--allow-empty', '-m', 'base']);
-
-    git(root, ['checkout', '-q', '--orphan', 'mail']);
-    const mailSub = join(root, 'mail', 'inbox');
-    mkdirSync(mailSub, {recursive: true});
-    for (let i = 0; i < 40; i++) writeFileSync(join(mailSub, `note-${i}-20261201.md`), `Subject: Note ${i}\n\nBody.\n`);
-    git(root, ['add', 'mail']);
-    git(root, ['-c', 'user.name=t', '-c', 'user.email=t@t', 'commit', '-q', '-m', 'mail batch']);
-    git(root, ['checkout', '-q', 'main']);
-    rmSync(join(root, 'mail'), {recursive: true, force: true});
-
-    const cfg = loadConfig(root);
-    runCli(root, ['item', 'open', 'Worker lane alpha (feat/alpha-run)', '--status', 'running', '--holder', 'worker-host-2', '--next', 'Running']);
-    backdateItem(root, cfg, 'worker-lane-alpha-feat-alpha-run', 1.25);
-
-    runCli(root, ['item', 'open', 'Async review task', '--status', 'running', '--holder', 'reviewer-1', '--next', 'Waiting']);
-    backdateItem(root, cfg, 'async-review-task', 1.25);
-
-    const t0 = Date.now();
-    const boardOut = runCli(root, ['board']).stdout;
-    const elapsed = Date.now() - t0;
-    assert.ok(elapsed < 3000, `board with 40 non-standard mail files took ${elapsed}ms`);
-    assert.match(boardOut, /SILENT worker-host-2[^\n]*Worker lane alpha/, `expected branch worker SILENT after 75m:\n${boardOut}`);
-    assert.doesNotMatch(boardOut, /SILENT reviewer-1/, `non-branch item should stay quiet at 75m:\n${boardOut}`);
   });
 
   it('keeps hook start, hook prompt, hook pre, hook tool, board, now, and health --quick within a strict latency budget on a large synthetic mail branch', () => {
@@ -376,7 +278,7 @@ describe('Item 4: built-in watch, session-start recovery, and board SILENT', () 
     git(root, ['-c', 'user.name=t', '-c', 'user.email=t@t', 'commit', '-q', '-m', 'tracked returns']);
 
     const cfg = loadConfig(root);
-    runCli(root, ['lane', 'main-lane', '--name', 'Main work', '--match', 'main|widget', '--mine']);
+    runCli(root, ['board', 'main-lane', '--name', 'Main work', '--match', 'main|widget', '--mine']);
     runCli(root, ['item', 'open', 'Packet PKT-99: Widget pass', '--lane', 'main-lane', '--status', 'running', '--holder', 'PKT-99', '--tags', 'packet,pkt-99', '--next', 'Waiting']);
     backdateItem(root, cfg, 'packet-pkt-99-widget-pass', 8);
 
@@ -387,8 +289,7 @@ describe('Item 4: built-in watch, session-start recovery, and board SILENT', () 
       ['hook pre', ['hook', 'pre'], JSON.stringify({tool_name: 'mcp__remote__send_message', tool_input: {message: 'Keep the widget switch.'}})],
       ['hook tool', ['hook', 'tool'], JSON.stringify({tool_name: 'Bash', tool_input: {command: 'git status'}})],
       ['board', ['board', 'main-lane'], ''],
-      ['now', ['now'], ''],
-      ['health --quick', ['health', '--quick'], ''],
+      ['board --full', ['board', '--full'], ''],
     ];
     for (const [label, args, input] of checks) {
       const t0 = Date.now();

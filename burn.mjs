@@ -1,165 +1,22 @@
-import {existsSync, mkdirSync, readFileSync, readdirSync, renameSync} from 'node:fs';
+import {existsSync, mkdirSync, readFileSync, renameSync} from 'node:fs';
 import {join} from 'node:path';
-import {
-  archiveDecisions, carriedWhole, clip, decisionCitedMs, decisionsShown, decisionUpdatedMs,
-  findDecisions, hasPersonCite, isPersonWords, loadDecisions, loadFundamentals, loadProcedures,
-  loadWords, nowInZone, productContract, rulingsLogs, saysIt, withRecordsLock, writeFileAtomic,
-} from './core.mjs';
+import {archiveDecisions, carriedWhole, decisionCitedMs, decisionsShown, decisionUpdatedMs, findDecisions, hasPersonCite, loadDecisions, loadProcedures, loadWords, nowInZone, productContract, rulingsLogs, saysIt, withRecordsLock, writeFileAtomic} from './core.mjs';
 
 export {archiveDecisions, carriedWhole, productContract, rulingsLogs, saysIt};
 
-const ONE_OFF = /\b(?:tonight|today|this (?:morning|evening|afternoon|week)|tomorrow(?: night| morning)?|right now)\b/i;
-const RESTRICT = /\b(never|always|must|do not|don't|refuse[sd]?|forbid\w*)\b/i;
-const STORY = /\b\d{1,2} (?:Nov|Dec|Jan)\b|\b\d{1,2}:\d{2}\b|"[^"]{12,}"/;
 const STOP = new Set(('the and for with that this are was its into from they them their each when then than there what which while will would '
   + 'have has had not but any one it a an of to in on at by or as be is if so do no all every never always must only you your our we '
   + 'lead item step steps job jobs run runs file files tool tools use used make made say says said gets goes keep kept stays stay').split(' '));
-const SUBJECT_SKIP = new Set('about after agent agents always before every never other their there these which while with without would'.split(' '));
 const wordsOf = s => new Set(String(s || '').toLowerCase().replace(/[^a-z0-9 ]/g, ' ').split(/\s+/).filter(w => w.length >= 4 && !STOP.has(w)));
 const sentences = text => String(text || '').split(/(?<=[.!?])\s+(?=[A-Z`(])/).map(s => s.trim()).filter(Boolean);
 
 
-export const SIZE_DEFAULTS = {decisions: 150};
 
-export function recordsSize(root, cfg) {
-  const lim = {...SIZE_DEFAULTS, ...(cfg.raw?.size || {})};
-  const live = (loadDecisions(root, cfg).items || []).filter(d => d.status === 'live');
-  const procs = (loadProcedures(root, cfg).items || []).filter(p => !/^Retired:/i.test(p.title || ''));
-  const inSteps = carriedWhole(live, procs).length;
-  return {lim, decisions: live.length, leadCalls: live.filter(d => !d.words?.length).length, inSteps, procedures: procs.length};
-}
-
-export function sizeLines(root, cfg) {
-  try {
-    const s = recordsSize(root, cfg);
-    if (s.decisions <= s.lim.decisions) return [];
-    return [`RECORDS TOO BIG: ${s.decisions} live decisions (keep under ${s.lim.decisions}: ${s.leadCalls} have no words of the person, ${s.inSteps} are already carried whole by procedure steps). Burn those first: recollector burn --full names each. A new rule replaces an old one.`];
-  } catch { return []; }
-}
-
-
-function grounds(root, cfg) {
-  const decided = (loadDecisions(root, cfg).items || []).filter(d => d.status === 'live' && d.words?.length)
-    .map(d => ({id: d.id, w: wordsOf(`${d.title} ${d.body || ''}`.slice(0, 1200))}));
-  return [...decided, ...loadFundamentals(root, cfg).map((f, i) => ({id: `fundamental-${i + 1}`, w: wordsOf(f)}))];
-}
 function covered(rule, ground) {
   const w = wordsOf(rule);
   if (w.size < 3) return true;
   for (const g of ground) { let n = 0; for (const x of w) if (g.w.has(x)) n++; if (n / w.size >= 0.35) return true; }
   return false;
-}
-function procedureRules(root, cfg) {
-  const dir = join(root, cfg.recordsDir || 'records', 'procedures'), out = [];
-  if (!existsSync(dir)) return out;
-  for (const f of readdirSync(dir).filter(f => f.endsWith('.md')).sort()) {
-    const text = readFileSync(join(dir, f), 'utf8');
-    if (/^title:\s*"?Retired:/m.test(text)) continue;
-    for (const m of text.matchAll(/^(\d+)\.\s+(.+)$/gm)) out.push({where: `records/procedures/${f} step ${m[1]}`, text: m[2], step: true});
-  }
-  return out;
-}
-function fileRules(root, paths) {
-  const out = [];
-  for (const p of paths || []) {
-    const abs = join(root, p);
-    if (!existsSync(abs)) continue;
-    readFileSync(abs, 'utf8').split('\n').forEach((l, i) => {
-      for (const s of sentences(l.replace(/^\s*[-*]\s+/, ''))) if (RESTRICT.test(s)) out.push({where: `${p}:${i + 1}`, text: s});
-    });
-  }
-  return out;
-}
-
-export function subjectWords(d, byCite) {
-  if (!byCite) return null;
-  for (const c of d.words || []) { const w = byCite.get(c); if (w && !w.source && w.quote) return {cite: c, quote: w.quote}; }
-  const toks = [...new Set(String(d.title || '').toLowerCase().match(/[a-z0-9.]{4,}/g) || [])].filter(x => !SUBJECT_SKIP.has(x));
-  if (toks.length < 2) return null;
-  const need = Math.max(2, Math.ceil(toks.length * 0.6));
-  for (const [c, w] of byCite) {
-    if (!w?.quote || w.source === 'relay' || !(isPersonWords(w) || !w.source)) continue;
-    const q = w.quote.toLowerCase();
-    if (toks.filter(x => q.includes(x)).length >= need) return {cite: c, quote: w.quote};
-  }
-  return null;
-}
-
-export function burn(root, cfg) {
-  const ground = grounds(root, cfg), found = [];
-  let byCite = null;
-  try { byCite = loadWords(root, cfg).byCite; } catch {}
-  const cites = t => [...String(t).matchAll(/\d{4}-\d{2}-\d{2}#w-[\w-]+/g)].map(m => m[0]);
-  const ownWords = t => Boolean(byCite && cites(t).some(c => isPersonWords(byCite.get(c))));
-  const saidBy = (sentence, t) => {
-    const q = cites(t).map(c => byCite?.get(c)).filter(w => isPersonWords(w) && w.quote).map(w => w.quote.toLowerCase()).join(' ');
-    const plain = sentence.replace(/\d{4}-\d{2}-\d{2}#w-[\w-]+/g, ' ').toLowerCase();
-    const toks = [...new Set((plain.match(/[a-z][a-z0-9.]{3,}/g) || []).map(x => x.replace(/\.+$/, '')))].filter(x => x.length > 3 && !SUBJECT_SKIP.has(x));
-    return toks.length < 2 || toks.filter(x => q.includes(x.slice(0, 5))).length >= Math.max(2, Math.ceil(toks.length * 0.3));
-  };
-  for (const r of procedureRules(root, cfg)) {
-    const why = [], prose = r.text.replace(/`[^`]*`/g, '');
-    if (STORY.test(prose)) why.push('tells a story (a date, a time or a quote) instead of how the job is done');
-    const restricting = sentences(prose).filter(s => RESTRICT.test(s) && !covered(s, ground));
-    const own = ownWords(r.text), bare = own ? restricting.filter(x => !saidBy(x, r.text)) : restricting;
-    if (bare.length) why.push(own ? `its cited words do not say this: "${clip(bare[0], 110)}"` : `restricts with nothing of the person's behind it: "${clip(bare[0], 110)}"`);
-    if (why.length) found.push({...r, why});
-  }
-  for (const r of fileRules(root, cfg.raw?.burn?.paths)) if (!covered(r.text, ground)) found.push({...r, why: ["restricts with nothing of the person's behind it"]});
-  const rulings = rulingsLogs(cfg), nowMs = nowInZone(cfg).epochMs, allDecisions = loadDecisions(root, cfg).items || [];
-  for (const d of allDecisions) {
-    if (d.status !== 'live' || productContract(d, rulings)) continue;
-    const where = `records/decisions/${d.id}.md`;
-    if (!hasPersonCite(d, byCite)) {
-      const seen = subjectWords(d, byCite);
-      const why = seen ? `may rest on their words: read ${seen.cite} ("${clip(seen.quote, 80)}"); it stands unless newer words or the live product contradict it`
-        : `no cite of their words found${RESTRICT.test(d.title) ? ' for a rule that restricts' : ''}: find their words for it and add the cite; it stands unless newer words or the live product contradict it`;
-      found.push({where, id: d.id, text: d.title, decision: true, why: [why]});
-    } else if (ONE_OFF.test(d.title) && nowMs - Date.parse(String(d.updated || '').slice(0, 10)) > 2 * 86400e3) {
-      found.push({where, id: d.id, text: d.title, decision: true, why: ['about a moment that has passed']});
-    }
-  }
-  const live = allDecisions.filter(d => d.status === 'live' && !productContract(d, rulings));
-  const procs = (loadProcedures(root, cfg).items || []).filter(p => !/^Retired:/i.test(p.title || ''));
-  for (const c of carriedWhole(live, procs)) {
-    const why = `its words are carried by ${c.procs.join(', ')}: once that step says what it decides, archive it --because "carried by ${c.procs[0]}"`;
-    const f = found.find(x => x.id === c.id);
-    if (f) { f.carried = c.procs; f.why.push(why); } else found.push({where: `records/decisions/${c.id}.md`, id: c.id, text: c.title, decision: true, carried: c.procs, why: [why]});
-  }
-  const kept = cfg.raw?.burn?.kept || {};
-  return {at: nowInZone(cfg).stamp, found: found.filter(f => !String(kept[f.where] || '').trim())};
-}
-
-export function burnLines(r, {full = false} = {}) {
-  if (!r.found.length) return ['RULE BURNER: nothing to burn.'];
-  const out = [`RULE BURNER (${r.found.length}, ${r.at}): rules nothing of the person's stands behind. Delete each that does not serve their words, or say in one line why it stays. Fewer rules, deliberately.`];
-  for (const f of r.found.slice(0, full ? undefined : 12)) out.push(f.decision ? `- ${f.id}: ${f.why.join('; ')}` : `- ${f.where}: ${f.why.join('; ')}${f.step ? '' : `\n    "${clip(f.text, 140)}"`}`);
-  if (!full && r.found.length > 12) out.push(`  + ${r.found.length - 12} more: recollector burn --full`);
-  if (r.found.some(f => f.decision)) out.push('No cite found is not a reason to archive. Archive a decision only on a contradiction you can name, one at a time: recollector burn --archive <id> --because "<their newer word or what the live product shows>"');
-  return out;
-}
-
-export function cmdBurn(root, cfg, flags) {
-  if (flags.archive) {
-    const ids = String(flags.archive === true ? '' : flags.archive).split(/[\s,]+/).filter(Boolean);
-    const because = flags.because && flags.because !== true ? String(flags.because) : '';
-    if (ids.length !== 1 || !because.trim()) {
-      console.log('Nothing archived. Archive one decision at a time, with the contradiction that overtook it:');
-      console.log('  recollector burn --archive <decision id> --because "<their newer word (date#w-id) or what the live product shows>"');
-      console.log('No cite of their words found is not a contradiction: find their words, or leave the decision live.');
-      return 1;
-    }
-    const done = archiveDecisions(root, cfg, ids, because);
-    console.log(`Archived ${done.length} decision${done.length === 1 ? '' : 's'} to records/archive/decisions. Commit them with the records.`);
-    return 0;
-  }
-  const r = burn(root, cfg);
-  for (const l of burnLines(r, {full: Boolean(flags.full)})) console.log(l);
-  return 0;
-}
-
-export function burnBoardLine(root, cfg) {
-  try { const r = burn(root, cfg); return r.found.length ? `RULE BURNER (${r.at}): ${r.found.length} rules to burn (recollector burn).` : ''; } catch { return ''; }
 }
 
 
@@ -253,7 +110,7 @@ export function tidyShelf(root, cfg, opts = {}) {
 
 export function shelfLines(plan, moved = []) {
   const out = [], unpinned = plan.movable - moved.length;
-  if (moved.length) out.push(`SHELF: moved ${moved.length} decisions to the archive (${moved[0].why}${moved.length > 1 ? ', oldest first' : ''}). Nothing is lost: recollector brief --all finds them, and the hooks bring one back when their words match the work.${plan.waiting ? ` ${plan.waiting} more go next time.` : ''}`);
+  if (moved.length) out.push(`SHELF: moved ${moved.length} decisions to the archive (${moved[0].why}${moved.length > 1 ? ', oldest first' : ''}). Nothing is lost: recollector about --all finds them, and the hooks bring one back when their words match the work.${plan.waiting ? ` ${plan.waiting} more go next time.` : ''}`);
   const agents = [...(plan.agent?.keys() || [])].filter(id => !moved.some(m => m.id === id)).length;
   if (agents) out.push(`SHELF: ${agents} agent's rules carry no words that code can check are the person's. Each lapses ${plan.agentDays} days after the shelf first saw it${plan.firstLapse ? ` (first on ${plan.firstLapse})` : ''}, unless a cite to their own words is added.`);
   if (plan.warm && unpinned > plan.budget) out.push(`SHELF: ${unpinned} decisions on the shelf, budget ${plan.budget}. From ${plan.since ? addDays(plan.since, plan.warmupDays) : 'next week'} the ones no hook has shown for 14 days move to the archive by themselves.`);

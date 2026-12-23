@@ -1,15 +1,15 @@
-import {spawn, spawnSync} from 'node:child_process';
-import {existsSync, mkdirSync, readFileSync, readdirSync, rmSync, statSync, statfsSync} from 'node:fs';
+import {spawnSync} from 'node:child_process';
+import {existsSync, mkdirSync, readFileSync, readdirSync, rmSync, statSync, statfsSync, writeFileSync} from 'node:fs';
 import {dirname, join} from 'node:path';
 import {tmpdir} from 'node:os';
-import {fileURLToPath} from 'node:url';
 import {
   CLOSED_STATUSES, appendRowAtomic, clip, findRecord, gitOut, gitTry, hasGitRemote, isMissionDecision,
   jobOf, loadDecisions, loadWork, nowInZone, parseList, parseTimestamp, shortStamp, withRecordsLock,
   writeFileAtomic, writeItem,
-} from './core.mjs';
+  cachePath, dispositionsPath, readCache,
+} from '../core.mjs';
 
-const HOUR = 3600000, DAY = 24 * HOUR, FRESH_MS = 15 * 60000;
+const HOUR = 3600000, DAY = 24 * HOUR, SAVED_LIMIT_MS = 4 * 60000;
 const git = (root, args, timeout = 120000) => gitOut(root, args, timeout);
 const BRANCH = /(?<![\w./-])([a-z0-9][a-z0-9_.-]*\/[A-Za-z0-9._-]+(?:\/[A-Za-z0-9._-]+)*)(?![\w/-])/g;
 const STAMP = /^(\d{4})(\d{2})(\d{2})(?:T(\d{2})(\d{2})(\d{2})?Z|-(\d{2})(\d{2}))-(.+?)(?:\.md)?$/i;
@@ -20,15 +20,6 @@ const NOT_WORK = /^(?:Merge |Receipts?\b)|\breceipts\b|\(run \d+\)/i;
 
 const tokens = s => String(s || '').toLowerCase().replace(/[^a-z0-9.\- ]/g, ' ').split(/\s+/).map(w => w.replace(/^[.\-]+|[.\-]+$/g, '')).filter(w => w.length >= 3 && !STOP.has(w));
 const homeList = cfg => [...new Set([...(cfg.raw?.homeBranches || []), ...(cfg.mainBranches || [])])];
-
-export function cachePath(root) {
-  const dir = git(root, ['rev-parse', '--git-common-dir'], 5000).trim();
-  return dir ? join(dir.startsWith('/') ? dir : join(root, dir), 'recollector-reconcile.json') : null;
-}
-export function readCache(root) {
-  const p = cachePath(root);
-  try { return p && existsSync(p) ? JSON.parse(readFileSync(p, 'utf8')) : null; } catch { return null; }
-}
 
 function refScope(root) {
   const hasOriginRefs = Boolean(git(root, ['for-each-ref', '--count=1', '--format=%(refname)', 'refs/remotes/origin'], 5000).trim());
@@ -182,6 +173,7 @@ export function reconcile(root, cfg, opts = {}) {
   const out = {done: [], unfolded: [], ideas: [], replaced: [], links: [], at: now.stamp, atMs: now.epochMs, homes: []};
   const stuckHours = Number(cfg.raw?.reconcile?.stuckHours) || 24;
   const unmoved = w => now.epochMs - (parseTimestamp(w.updated || '', 0, cfg.timezone || '')?.epochMs || 0) >= stuckHours * HOUR;
+  const deadline = opts.limitMs ? Date.now() + opts.limitMs : Infinity, late = () => Date.now() > deadline && (out.partial = true);
   const hs = homes(root, cfg);
   out.homes = hs.map(h => h.name);
   const never = new Set([...(cfg.raw?.reconcile?.ignore || []), 'HEAD', ...hs.map(h => h.name)]);
@@ -201,6 +193,7 @@ export function reconcile(root, cfg, opts = {}) {
   };
   try {
     for (const w of open) {
+      if (late()) break;
       const text = holdsText(w);
       const mentioned = [...text.matchAll(BRANCH)].map(m => m[1].replace(/[.,;:]+$/, '')).filter(b => refs.has(b));
       const candidates = [...new Set([...parseList(w.meta?.branches), ...mentioned, ...namesIn(text, recentBranches)])].filter(n => !never.has(n) && !skip.some(p => n.startsWith(p)));
@@ -215,8 +208,10 @@ export function reconcile(root, cfg, opts = {}) {
     }
     if (idx) {
       const done = dispositions(root, cfg), lastMs = new Map();
+      recentBranches.sort((a, b) => refs.get(b).last - refs.get(a).last);
       for (const name of recentBranches) {
         if (done.has(name)) continue;
+        if (late()) break;
         let s = state(name);
         if (!s || s.home || s.cut || now.epochMs - s.last < idleMs) continue;
         s = state(name, true);
@@ -279,7 +274,7 @@ export const sharedBranches = done => { const n = new Map(); for (const x of don
 
 export function reconcileLines(r, {full = false, cap = full ? Infinity : 6} = {}) {
   const lines = [], more = n => (n > cap ? [`  + ${n - cap} more: recollector reconcile --full`] : []), n = reconcileCount(r);
-  lines.push(`RECONCILE (${n}, ${r.at}, homes: ${r.homes.join(', ') || 'none fetched'}):`);
+  lines.push(`RECONCILE (${n}, ${r.at}, ${r.homes.length ? `homes: ${r.homes.join(', ')}` : 'no main branch to compare with yet'}${r.partial ? ', newest branches only: the time ran out' : ''}):`);
   const shared = sharedBranches(r.done), isBatch = x => x.branches.some(b => shared.has(String(b).split(' ')[0]));
   const closes = r.done.filter(x => !isBatch(x)), batch = r.done.filter(isBatch);
   const doneLine = x => [`- ${x.id}: ${x.branches.join(', ')}`, `  still to do: ${clip(x.next || 'its next is empty: write what is left, or what a person now sees in the app', 200)}`];
@@ -297,18 +292,24 @@ function save(root, r) {
   const p = cachePath(root);
   if (!p) return;
   writeFileAtomic(p, JSON.stringify(r));
-  try { rmSync(`${p}.running`, {force: true}); } catch {}
 }
 
-function fetchAll(root) {
-  const packs = join(git(root, ['rev-parse', '--path-format=absolute', '--git-common-dir'], 5000).trim() || join(root, '.git'), 'objects', 'pack');
-  let free = Infinity;
-  try { const f = statfsSync(packs); free = f.bavail * f.bsize / 2 ** 30; } catch {}
-  if (free < 20) return;
-  const started = Date.now() - 1000;
-  const r = spawnSync('git', ['-C', root, 'fetch', '-q', 'origin', '+refs/heads/*:refs/remotes/origin/*'], {stdio: 'ignore', timeout: 120000, killSignal: 'SIGKILL'});
-  if (r.status === 0) return;
-  try { for (const f of readdirSync(packs)) if (f.startsWith('tmp_pack_') && statSync(join(packs, f)).mtimeMs >= started) rmSync(join(packs, f), {force: true}); } catch {}
+const NAMED_FETCH_LIMIT = 40, FETCH_FREE_GB = 10;
+export function fetchNamed(root, cfg, items, {freeGb = null} = {}) {
+  const common = git(root, ['rev-parse', '--path-format=absolute', '--git-common-dir'], 5000).trim() || join(root, '.git');
+  let free = freeGb ?? 0;
+  if (freeGb === null) try { const f = statfsSync(common); free = f.bavail * f.bsize / 2 ** 30; } catch { return []; }
+  if (free < FETCH_FREE_GB) return [];
+  const tips = new Map();
+  for (const l of git(root, ['ls-remote', '--heads', 'origin'], 60000).split('\n')) { const m = /^(\S+)\trefs\/heads\/(.+)$/.exec(l); if (m) tips.set(m[2], m[1]); }
+  const skip = cfg.raw?.reconcile?.ignorePrefixes || [], at = w => parseTimestamp(w.updated || '', 0, cfg.timezone || '')?.epochMs || 0;
+  const open = items.filter(w => !CLOSED_STATUSES.has(w.status) && w.status !== 'parked' && w.status !== 'idea').sort((a, b) => at(b) - at(a));
+  const named = open.flatMap(w => [...parseList(w.meta?.branches), ...[...holdsText(w).matchAll(BRANCH)].map(m => m[1].replace(/[.,;:]+$/, ''))])
+    .map(n => n.replace(/^origin\//, '')).filter(n => !skip.some(p => n.startsWith(p)));
+  const names = [...new Set([...homeList(cfg), ...named])].filter(n => tips.has(n)).slice(0, NAMED_FETCH_LIMIT);
+  const moved = names.filter(n => git(root, ['rev-parse', '-q', '--verify', `refs/remotes/origin/${n}`], 5000).trim() !== tips.get(n));
+  if (moved.length) gitTry(root, ['fetch', '-q', '--no-tags', 'origin', ...moved.map(n => `+refs/heads/${n}:refs/remotes/origin/${n}`)], 120000, {killSignal: 'SIGKILL'});
+  return moved;
 }
 
 export function settleItems(root, cfg, r, {items = null} = {}) {
@@ -325,9 +326,34 @@ export function settleItems(root, cfg, r, {items = null} = {}) {
   });
 }
 
+function takeLock(root) {
+  const p = cachePath(root);
+  if (!p) return () => {};
+  const lock = `${p}.running`, mine = String(process.pid);
+  mkdirSync(dirname(p), {recursive: true});
+  for (let again = 0; again < 2; again++) {
+    try { writeFileSync(lock, mine, {flag: 'wx'}); return () => { try { if (readFileSync(lock, 'utf8') === mine) rmSync(lock, {force: true}); } catch {} }; }
+    catch (error) { if (error.code !== 'EEXIST') throw error; }
+    let holder = 0;
+    try { holder = Number(readFileSync(lock, 'utf8')); } catch { continue; }
+    let alive = false;
+    try { if (holder > 0) { process.kill(holder, 0); alive = true; } } catch (error) { alive = error.code === 'EPERM'; }
+    if (alive) return null;
+    rmSync(lock, {force: true});
+  }
+  return null;
+}
+
 export function cmdReconcile(root, cfg, flags) {
-  if (flags.fetch && hasGitRemote(root, 'origin')) fetchAll(root);
-  const r = reconcile(root, cfg);
+  if (!flags.write) return runReconcile(root, cfg, flags);
+  const free = takeLock(root);
+  if (!free) { if (!flags.quiet) console.log('another saved reconcile is still running here; this one did nothing'); return; }
+  try { return runReconcile(root, cfg, flags); } finally { free(); }
+}
+
+function runReconcile(root, cfg, flags) {
+  if (flags.fetch && hasGitRemote(root, 'origin')) fetchNamed(root, cfg, loadWork(root, cfg).items);
+  const r = reconcile(root, cfg, flags.write ? {limitMs: SAVED_LIMIT_MS} : {});
   if (flags.write || flags.settle) { const s = settleItems(root, cfg, r); if (!flags.quiet) console.log(`closed as landed: ${s.done.length}`); }
   if (flags.write) save(root, r);
   if (flags.quiet) return;
@@ -337,25 +363,10 @@ export function cmdReconcile(root, cfg, flags) {
 
 export function freshReconcile(root, cfg, {background = false} = {}) {
   const r = readCache(root);
-  if (r && Date.now() - (r.atMs || 0) < FRESH_MS) return r;
-  if (background || r) {
-    const p = cachePath(root);
-    if (!p) return r;
-    const lock = `${p}.running`;
-    try { if (existsSync(lock) && Date.now() - statSync(lock).mtimeMs < FRESH_MS) return r; mkdirSync(dirname(p), {recursive: true}); writeFileAtomic(lock, String(process.pid)); } catch { return r; }
-    const child = spawn(process.execPath, [join(dirname(fileURLToPath(import.meta.url)), 'recollector.mjs'), '--root', root, 'reconcile', '--fetch', '--write', '--quiet'], {detached: true, stdio: 'ignore'});
-    child.on('exit', () => {}); child.unref();
-    return r;
-  }
-  const fresh = reconcile(root, cfg);
+  if (r || background) return r;
+  const fresh = reconcile(root, cfg, {limitMs: SAVED_LIMIT_MS});
   save(root, fresh);
   return fresh;
-}
-
-export function reconcileBoardLine(root, r = readCache(root)) {
-  if (!r) return '';
-  const parts = [['done but open', r.done], ['unfolded', r.unfolded], ['ideas nobody holds', r.ideas], ['may be replaced', r.replaced], ['links to no decision', r.links]].filter(([, a]) => a?.length).map(([k, a]) => `${a.length} ${k}`);
-  return parts.length ? `RECONCILE (${r.at}): ${parts.join(', ')}. Act on them this turn (recollector reconcile).` : '';
 }
 
 
@@ -364,11 +375,11 @@ function recordText(root, cfg) {
   const read = f => { try { parts.push(readFileSync(f, 'utf8')); } catch { parts.push(git(root, ['show', `HEAD:${f.slice(root.length + 1)}`], 4000)); } };
   for (const sub of ['work', 'archive/work']) { const d = join(dir, sub); if (existsSync(d)) for (const f of readdirSync(d)) if (f.endsWith('.md')) read(join(d, f)); }
   for (const f of [join(dir, 'lanes', 'landed.tsv'), join(dir, 'shipped.tsv')]) read(f);
-  const disp = join(root, 'handover', 'dispositions.tsv'), before = parts.length;
+  const disp = join(root, dispositionsPath(cfg)), before = parts.length;
   read(disp);
   const rows = parts.splice(before).join('\n').split('\n'), last = new Map();
-  for (const r of rows) { const c = r.split('\t'); if (c.length >= 3) last.set(c[0], c[2]); }
-  parts.push(rows.filter(r => last.get(r.split('\t')[0]) !== 'held').join('\n'));
+  for (const r of rows) { const c = r.split('\t'); if (c.length >= 3) last.set(c[0], c); }
+  parts.push(rows.filter(r => { const [, , st, why] = last.get(r.split('\t')[0]) || []; return !(st === 'fold' || (st === 'held' && !why?.trim())); }).join('\n'));
   return parts.join('\n');
 }
 
@@ -465,14 +476,14 @@ export function incomingLines(root, cfg, {nowMs = Date.now(), limit = 5, counts 
     const {oldN, shown} = pick(open, limit);
     out.push(`INCOMING WORK NOT ON THE BOARD (${open.length}: sent to the lead, no home holds it, no item or disposition names it; newest first${oldN ? ', then the longest waiting' : ''}):`,
       ...shown.map(n => `- ${n.branch}: from ${n.from}, ${atStamp(cfg, n.epochMs)} (${n.mail})`), ...(open.length > shown.length ? [`- and ${open.length - shown.length} more (recollector incoming)`] : []),
-      'Each stays here until it lands, a work item under its job names it (recollector item open "<title>" --job <job-id> --note "from <mail>"), or handover/dispositions.tsv records its fate.');
+      `Each stays here until it lands, a work item under its job names it (recollector item open "<title>" --job <job-id> --note "from <mail>"), or ${dispositionsPath(cfg)} records its fate.`);
   }
   try { const mailed = new Set(open.map(n => n.branch)); loose = unrecorded(root, cfg, {nowMs}).filter(b => !mailed.has(b.branch)); } catch {}
   if (loose.length) {
     const {oldN, shown} = pick(loose, limit), days = Number(cfg.raw?.incoming?.branchDays ?? 30);
     out.push(`STARTED WORK NO RECORD HOLDS (${loose.length} branch${loose.length === 1 ? '' : 'es'} with commits in ${days} days, any prefix: ${byPrefix(loose)}; no home holds them, no item, landing or disposition names them; newest first${oldN ? ', then the longest waiting' : ''}):`,
       ...shown.map(b => `- ${b.branch}: ${atStamp(cfg, b.epochMs)} "${clip(b.subject, 90)}"`), ...(loose.length > shown.length ? [`- and ${loose.length - shown.length} more (recollector incoming)`] : []),
-      'Each stays here until it lands, a work item names it, or handover/dispositions.tsv records its fate (fold, superseded, evidence, declined, held, out).');
+      `Each stays here until it lands, a work item names it, or ${dispositionsPath(cfg)} records its fate (fold, superseded, evidence, declined, held, out).`);
   }
   if (counts) Object.assign(counts, {incoming: open.length, loose: loose.length});
   out.push(...backlogLines(root, cfg));
@@ -491,7 +502,7 @@ export function contentHome(root, cfg, branch) {
 }
 
 export function sortIncoming(root, cfg, {nowMs = Date.now(), log = console.log} = {}) {
-  const file = join(root, 'handover', 'dispositions.tsv'), day = new Date(nowMs).toISOString().slice(0, 10), scope = refScope(root);
+  const file = join(root, dispositionsPath(cfg)), day = new Date(nowMs).toISOString().slice(0, 10), scope = refScope(root);
   let folded = 0, left = 0;
   withRecordsLock(root, () => {
     for (const b of unrecorded(root, cfg, {nowMs})) {
@@ -502,7 +513,7 @@ export function sortIncoming(root, cfg, {nowMs = Date.now(), log = console.log} 
       folded++;
     }
   });
-  log(`incoming --sort: ${folded} branches folded by content (named in handover/dispositions.tsv), ${left} hold work no home has: put each under its job or drop it by name`);
+  log(`incoming --sort: ${folded} branches folded by content (named in ${dispositionsPath(cfg)}), ${left} hold work no home has: put each under its job or drop it by name`);
   return {folded, left};
 }
 
@@ -512,9 +523,9 @@ export function cmdIncoming(root, cfg, flags = {}) {
   for (const l of lines.length ? lines : ['incoming: every branch started or sent to the lead is home, on the board or has a recorded fate']) console.log(l);
 }
 
-function droppedByName(root) {
+function droppedByName(root, cfg) {
   let text = '';
-  try { text = readFileSync(join(root, 'handover', 'dispositions.tsv'), 'utf8'); } catch { text = git(root, ['show', 'HEAD:handover/dispositions.tsv'], 4000); }
+  try { text = readFileSync(join(root, dispositionsPath(cfg)), 'utf8'); } catch { text = git(root, ['show', `HEAD:${dispositionsPath(cfg)}`], 4000); }
   return names(text);
 }
 
@@ -524,7 +535,7 @@ export function stillOpen(root, cfg, item, items, {nowMs = Date.now()} = {}) {
   if (!own.length) return {pieces, branches: []};
   const scope = refScope(root);
   const tips = new Map(git(root, ['for-each-ref', `--format=%(refname:strip=${scope.strip})%09%(contents:subject)`, ...own.map(b => `${scope.prefix}/${b}`)], 4000).split('\n').filter(Boolean).map(l => l.split('\t')));
-  const home = homesHolding(root, cfg, own.map(branch => ({branch, subject: tips.get(branch) || ''})), landedSince(cfg, nowMs)), gone = droppedByName(root);
+  const home = homesHolding(root, cfg, own.map(branch => ({branch, subject: tips.get(branch) || ''})), landedSince(cfg, nowMs)), gone = droppedByName(root, cfg);
   return {pieces, branches: own.filter(b => !home.has(b) && !gone.has(b)).map(b => (tips.has(b) ? b : `${b} (no such branch)`))};
 }
 
@@ -539,5 +550,10 @@ export function keepOpen(root, cfg, id, {outcome = '', nowMs = Date.now()} = {})
   writeItem(root, cfg, 'update', {id: item.id, status: 'closing', note: `Close asked${outcome ? ` (${clip(outcome, 200)})` : ''}; open until each lands or is dropped by name: ${waits.join(', ')}`});
   return [`kept open ${item.id} as closing: ${waits.length} still open under it`, ...waits.map(w => `- ${w}`),
     ...(item.next ? [`- still to do: ${clip(item.next, 300)}`] : []),
-    'It closes when each is done in the app or dropped by name: a piece with recollector item done or item decline <id> --note "<why>", a branch with a line in handover/dispositions.tsv.'];
+    `It closes when each is done in the app or dropped by name: a piece with recollector item done or item decline <id> --note "<why>", a branch with a line in ${dispositionsPath(cfg)}.`];
+}
+
+export function branchLines(root) {
+  const names = (readCache(root)?.unfolded || []).map(x => x.branch);
+  return names.length ? [`BRANCHES NOBODY MERGED OR ANSWERED (${names.length}): ${names.slice(0, 3).join(', ')}${names.length > 3 ? ` +${names.length - 3}` : ''}. recollector reconcile`] : [];
 }

@@ -1,11 +1,12 @@
 import assert from 'node:assert/strict';
 import {spawnSync} from 'node:child_process';
-import {existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync} from 'node:fs';
+import {existsSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, rmSync, writeFileSync} from 'node:fs';
 import {tmpdir} from 'node:os';
 import {dirname, join, resolve} from 'node:path';
 import {describe, it} from 'node:test';
 import {fileURLToPath} from 'node:url';
-import {cachePath, ownsAll, reconcileBoardLine, reconcileCount, reconcileLines, returnIdeas, sharedBranches, shortName} from './reconcile.mjs';
+import {cachePath} from './core.mjs';
+import {fetchNamed, freshReconcile, ownsAll, reconcile, reconcileCount, reconcileLines, returnIdeas, sharedBranches, shortName} from './plugins/reconcile.mjs';
 
 const HERE = dirname(fileURLToPath(import.meta.url)), RECOLLECTOR = resolve(HERE, 'recollector.mjs');
 const ENV = {...process.env, GIT_TERMINAL_PROMPT: '0', GIT_AUTHOR_NAME: 't', GIT_AUTHOR_EMAIL: 't@t', GIT_COMMITTER_NAME: 't', GIT_COMMITTER_EMAIL: 't@t'};
@@ -19,8 +20,8 @@ function project() {
   git(base, 'init', '-q', '--bare', origin);
   git(base, 'clone', '-q', origin, root);
   git(root, 'checkout', '-q', '-b', 'main');
-  cli(root, 'init', '--no-billing-guard');
-  writeFileSync(join(root, 'records', 'config.json'), JSON.stringify({mainBranches: ['main'], looseAfterHours: 0, reconcile: {paths: ['src/']}}, null, 2));
+  cli(root, 'init');
+  writeFileSync(join(root, 'records', 'config.json'), JSON.stringify({plugins: ['reconcile'], mainBranches: ['main'], looseAfterHours: 0, reconcile: {paths: ['src/']}}, null, 2));
   commit(root, 'src/a.js', 'a\n', 'start');
   git(root, 'push', '-q', 'origin', 'main');
   return {base, root};
@@ -105,70 +106,7 @@ describe('reconcile', () => {
     } finally { rmSync(base, {recursive: true, force: true}); }
   });
 
-  it('drops STUCK, keeps the unmoved-holder flag, keeps DONE BUT OPEN wording, and sorts UNFOLDED unheld-or-unmoved first then newest finished', () => {
-    const {base, root} = project();
-    try {
-      const iso = h => new Date(Date.now() - h * 3600e3).toISOString().replace(/\.\d+Z$/, 'Z');
-      git(root, 'checkout', '-q', '-b', 'carbon/aaa-older-unheld-20261210');
-      commit(root, 'src/old.js', 'old\n', 'older unheld work', iso(72), iso(72));
-      git(root, 'push', '-q', 'origin', 'carbon/aaa-older-unheld-20261210');
-      git(root, 'checkout', '-q', '-b', 'carbon/zzz-moving-20261213', 'main');
-      commit(root, 'src/moving.js', 'moving\n', 'moving work', iso(2), iso(2));
-      git(root, 'push', '-q', 'origin', 'carbon/zzz-moving-20261213');
-      git(root, 'checkout', '-q', '-b', 'carbon/heic-decode-return-20261213', 'main');
-      commit(root, 'src/heic.js', 'heic\n', 'images/heic: decode HEIC', iso(36), iso(36));
-      git(root, 'push', '-q', 'origin', 'carbon/heic-decode-return-20261213');
-      git(root, 'checkout', '-q', '-b', 'carbon/newest-unheld-20261213', 'main');
-      commit(root, 'src/new.js', 'new\n', 'newest unheld work', iso(12), iso(12));
-      git(root, 'push', '-q', 'origin', 'carbon/newest-unheld-20261213');
-      git(root, 'checkout', '-q', 'main');
-      git(root, 'fetch', '-q', 'origin');
 
-      const w = join(root, 'records', 'work');
-      mkdirSync(w, {recursive: true});
-      writeFileSync(join(w, 'heic-decode.md'), '---\nid: heic-decode\ntitle: packet HEIC-DECODE (HEIC on every host)\nstatus: open\nholder: lead\nnext: held from the train until libheif ships from our own site\nupdated: 2026-12-12 00:08 UTC\n---\n');
-      writeFileSync(join(w, 'older.md'), '---\nid: older\ntitle: An older ask\nstatus: waiting\nholder: Carbon\nupdated: 2026-12-11 09:00 UTC\n---\n');
-      cli(root, 'item', 'open', 'Fresh work on zzz-moving', '--holder', 'W5', '--next', 'carbon/zzz-moving-20261213 running');
-
-      const out = cli(root, 'reconcile', '--full');
-      assert.doesNotMatch(out, /^STUCK \(/m, 'reconcile must not print STUCK');
-      assert.match(out, /^RECONCILE \(4,/m, 'count excludes stuck items');
-      assert.match(out, /carbon\/heic-decode-return-20261213: 1 commit[^\n]*held by heic-decode \(unmoved a day or more\)/, out);
-      const unfolded = out.slice(out.indexOf('UNFOLDED (4):'));
-      const order = ['carbon/newest-unheld-20261213', 'carbon/heic-decode-return-20261213', 'carbon/aaa-older-unheld-20261210', 'carbon/zzz-moving-20261213'].map(b => unfolded.indexOf(b));
-      assert.ok(order.every(i => i > 0) && order[0] < order[1] && order[1] < order[2] && order[2] < order[3], `wrong UNFOLDED sort order ${order}:\n${unfolded}`);
-
-      const legacy = {at: '2026-12-14 12:00 UTC', homes: ['main'], done: [{id: 'd1', branches: ['b1'], close: ''}], unfolded: [], stuck: [{id: 's1'}], ideas: [], replaced: [], links: []};
-      assert.equal(reconcileCount(legacy), 1);
-      assert.doesNotMatch(reconcileLines(legacy).join('\n'), /STUCK/);
-      assert.match(reconcileLines(legacy).join('\n'), /LANDED \(1\): every branch each names is home, so the next saved run closes it/);
-      assert.doesNotMatch(reconcileBoardLine(root, legacy), /stuck/);
-      const shared = {...legacy, done: [{id: 'plan-a', branches: ['carbon/batch-return (its commits are home by subject)'], next: 'L2 plan: build it'}, {id: 'plan-b', branches: ['carbon/batch-return (named in a home commit)'], next: 'L3 plan'}, {id: 'own-c', branches: ['carbon/own-c'], next: ''}]};
-      const sharedOut = reconcileLines(shared).join('\n');
-      assert.match(sharedOut, /LANDED \(1\)[^\n]*\n- own-c/, sharedOut);
-      assert.match(sharedOut, /A SHARED BRANCH IS HOME \(2\)[\s\S]*plan-a[\s\S]*plan-b/, sharedOut);
-    } finally { rmSync(base, {recursive: true, force: true}); }
-  });
-
-  it('now shows whole reconcile sections without cutting mid-section at 16 lines', () => {
-    const {base, root} = project();
-    try {
-      const p = cachePath(root);
-      const make = (n, fn) => Array.from({length: n}, (_, i) => fn(i + 1));
-      const rec = {
-        at: '2026-12-14 12:00 UTC', atMs: Date.now(), homes: ['main'],
-        done: make(4, i => ({id: `done-${i}`, branches: [`carbon/done-${i}`], close: `recollector item done done-${i} --outcome 'ok'`})),
-        unfolded: make(4, i => ({branch: `carbon/unfolded-${i}`, commits: 1, last: `2026-12-1${i} 10:00Z`, subject: `work ${i}`, holders: [], stuck: []})),
-        ideas: make(4, i => ({ret: `2026121${i}-ret`, count: 1, idea: `idea number ${i} with enough detail`})),
-        replaced: [], links: [],
-      };
-      writeFileSync(p, JSON.stringify(rec));
-      const out = cli(root, 'now');
-      assert.match(out, /LANDED \(4\)[\s\S]*done-3[\s\S]*\+ 1 more: recollector reconcile --full/, out);
-      assert.match(out, /UNFOLDED \(4\):[\s\S]*carbon\/unfolded-4[\s\S]*carbon\/unfolded-2[\s\S]*\+ 1 more: recollector reconcile --full/, out);
-      assert.match(out, /IDEAS NOBODY HOLDS \(4 returns\):[\s\S]*20261213-ret[\s\S]*\+ 1 more: recollector reconcile --full/, out);
-    } finally { rmSync(base, {recursive: true, force: true}); }
-  });
 
   it('asks about a decision\'s closest older one only: once they are linked, the next closest is not asked about', () => {
     const {base, root} = project();
@@ -189,19 +127,64 @@ describe('reconcile', () => {
     } finally { rmSync(base, {recursive: true, force: true}); }
   });
 
-  it('runs without being asked: now saves a run, and the board line reads it', () => {
+
+  it('saves one run at a time, frees the lock of a run that died, and stops at its time limit', () => {
     const {base, root} = project();
     try {
+      const p = cachePath(root), lock = `${p}.running`;
+      writeFileSync(lock, String(process.pid));
+      assert.match(cli(root, 'reconcile', '--write'), /still running here/);
+      assert.ok(!existsSync(p), 'a second run beside a live one does nothing');
+      writeFileSync(lock, String(spawnSync(process.execPath, ['-e', '']).pid));
+      cli(root, 'reconcile', '--write', '--quiet');
+      assert.ok(existsSync(p) && !existsSync(lock), 'a dead holder is passed over, and the lock goes with the run');
       git(root, 'checkout', '-q', '-b', 'carbon/neon-lost-idea-20261202');
       commit(root, 'src/lost.js', 'lost\n', 'the lost improvement', '2026-12-02T10:00:00Z');
       git(root, 'push', '-q', 'origin', 'carbon/neon-lost-idea-20261202');
-      git(root, 'checkout', '-q', 'main');
-      git(root, 'fetch', '-q', 'origin');
-      const p = cachePath(root);
-      assert.ok(!existsSync(p));
-      assert.match(cli(root, 'now'), /RECONCILE \(1,[\s\S]*UNFOLDED \(1\)/);
-      assert.ok(existsSync(p), 'now saved the run');
-      assert.equal(JSON.parse(readFileSync(p, 'utf8')).unfolded[0].branch, 'carbon/neon-lost-idea-20261202');
+      const cfg = {mainBranches: ['main'], recordsDir: 'records', raw: {looseAfterHours: 0, reconcile: {paths: ['src/']}}};
+      const stopped = reconcile(root, cfg, {items: [], decisions: [], limitMs: -1});
+      assert.equal(stopped.partial, true); assert.deepEqual(stopped.unfolded, []);
+      assert.match(reconcileLines(stopped)[0], /the time ran out/);
+      assert.equal(reconcile(root, cfg, {items: [], decisions: []}).partial, undefined);
+    } finally { rmSync(base, {recursive: true, force: true}); }
+  });
+
+  it('fetches the homes and the branches open work names, by name, and never every branch', () => {
+    const {base, root} = project();
+    try {
+      const other = join(base, 'other');
+      git(base, 'clone', '-q', join(base, 'origin.git'), other);
+      for (const name of ['work/named', 'work/closed', 'work/unnamed']) { git(other, 'checkout', '-q', '-B', name, 'origin/main'); commit(other, 'src/x.js', name, name); git(other, 'push', '-q', 'origin', name); }
+      const cfg = {mainBranches: ['main'], raw: {}}, row = (status, next) => ({title: 't', next, status, meta: {}, updated: ''});
+      const items = [row('running', 'fold work/named'), row('done', 'fold work/closed')];
+      assert.deepEqual(fetchNamed(root, cfg, items, {freeGb: 9}), [], 'too little room: nothing is fetched');
+      assert.deepEqual(fetchNamed(root, cfg, items, {freeGb: 50}), ['work/named']);
+      assert.deepEqual(git(root, 'for-each-ref', '--format=%(refname:strip=3)', 'refs/remotes/origin').split('\n').filter(n => n.startsWith('work/')), ['work/named']);
+      assert.deepEqual(fetchNamed(root, cfg, items, {freeGb: 50}), [], 'an unmoved branch is not fetched again');
+      const many = Array.from({length: 60}, (_, i) => 'many/b' + i);
+      git(other, 'push', '-q', 'origin', ...many.map(n => `HEAD:refs/heads/${n}`));
+      assert.equal(fetchNamed(root, cfg, [row('running', many.join(' '))], {freeGb: 50}).length, 39, 'forty with the home');
+    } finally { rmSync(base, {recursive: true, force: true}); }
+  });
+
+  it('no part of the tool fetches every branch', () => {
+    const walk = dir => readdirSync(dir, {withFileTypes: true}).flatMap(e => e.name === 'node_modules' ? [] : e.isDirectory() ? walk(join(dir, e.name)) : [join(dir, e.name)]);
+    const files = walk(HERE).filter(f => /\.(?:mjs|js|cjs|sh)$/.test(f) && !/\.test\.mjs$/.test(f));
+    assert.ok(files.some(f => f.endsWith('reconcile.mjs')));
+    for (const f of files) {
+      const text = readFileSync(f, 'utf8');
+      assert.doesNotMatch(text, /refs\/heads\/\*:|refs\/\*:|--all['"\s][^\n]*\bfetch\b|\bfetch\b[^\n]*(?:--all\b|--mirror\b|\/\*)/, f);
+      for (const m of text.matchAll(/\['fetch',([^\]]*)\]/g)) assert.match(m[1].replace(/'(?:-[^']*|origin)'/g, ''), /[A-Za-z]/, `${f}: a fetch names its branch`);
+    }
+  });
+
+  it('a hook only reads the last saved run: it starts none, however old that run is', () => {
+    const {base, root} = project();
+    try {
+      const p = cachePath(root), old = JSON.stringify({done: [], unfolded: [], ideas: [], replaced: [], links: [], at: 'then', atMs: 1, homes: []});
+      writeFileSync(p, old);
+      assert.equal(freshReconcile(root, {}, {background: true}).at, 'then');
+      assert.ok(!existsSync(`${p}.running`)); assert.equal(readFileSync(p, 'utf8'), old);
     } finally { rmSync(base, {recursive: true, force: true}); }
   });
 });

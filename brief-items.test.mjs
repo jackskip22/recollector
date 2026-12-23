@@ -46,7 +46,7 @@ describe('Recollector 2.0 item 3: brief shows where work stands', () => {
 
   beforeEach(() => {
     root = mkdtempSync(join(tmpdir(), 'recollector2-brief-test-'));
-    runCli(root, ['init', '--no-billing-guard']);
+    runCli(root, ['init']);
     writeFileSync(join(root, 'records', 'config.json'), JSON.stringify({
       timezone: 'UTC',
       tzLabel: 'UTC',
@@ -96,7 +96,7 @@ describe('Recollector 2.0 item 3: brief shows where work stands', () => {
     ]);
     setItemTimes(root, cfg, 'store-listing-overdue-upload', {updatedHoursAgo: 1, dueHoursAgo: 2});
 
-    const out = runCli(root, ['brief', 'store', 'listing']).stdout;
+    const out = runCli(root, ['about', 'store', 'listing']).stdout;
     const lines = out.split('\n');
 
     const idx = lines.findIndex(l => l.startsWith('[WORK open]') && l.includes('prepare-store-listing-archive'));
@@ -199,7 +199,7 @@ describe('Recollector 2.0 item 3: brief shows where work stands', () => {
     runCli(root, ['run', 'extension-smoke', '--', process.execPath, '-e', 'console.log("PASS smoke");']);
     runCli(root, ['run', 'extension-fail', '--', process.execPath, '-e', 'console.log("FAULT broken"); process.exit(1);'], {expectFail: true});
 
-    const out = runCli(root, ['brief', 'chat', 'extension']).stdout;
+    const out = runCli(root, ['about', 'chat', 'extension']).stdout;
     const lines = out.split('\n');
     const blockFor = id => {
       const i = lines.findIndex(l => l.startsWith('[WORK ') && l.includes(id));
@@ -233,7 +233,7 @@ describe('Recollector 2.0 item 3: brief shows where work stands', () => {
   });
 
   it('3. prints open questions (question:) and waits under WAITING ON THE PERSON before any decision', () => {
-    const wordOut = runCli(root, ['word', 'Keep widget sidebar narrow on phones']).stdout;
+    const wordOut = runCli(root, ['save', 'Keep widget sidebar narrow on phones']).stdout;
     const cite = wordOut.match(/recorded (\S+)/)[1];
     runCli(root, ['decide', 'Widget sidebar stays narrow on phones', '--topics', 'widget,sidebar', '--words', cite]);
 
@@ -254,7 +254,7 @@ describe('Recollector 2.0 item 3: brief shows where work stands', () => {
       '--next', 'Approve widget sidebar live deploy',
     ]);
 
-    const out = runCli(root, ['brief', 'widget', 'sidebar']).stdout;
+    const out = runCli(root, ['about', 'widget', 'sidebar']).stdout;
     const waitIdx = out.indexOf('WAITING ON THE PERSON');
     const decidedIdx = out.indexOf('DECIDED (');
     assert.ok(waitIdx >= 0, `expected WAITING ON THE PERSON in output:\n${out}`);
@@ -299,14 +299,14 @@ describe('Recollector 2.0 item 3: brief shows where work stands', () => {
     ]);
     setItemTimes(root, cfg, 'bundle-release-notes-draft', {updatedHoursAgo: 2});
 
-    const out = runCli(root, ['brief', 'bundle', 'release']).stdout;
+    const out = runCli(root, ['about', 'bundle', 'release']).stdout;
     const nonEmpty = out.trim().split('\n');
     const lastLine = nonEmpty.at(-1);
     assert.match(lastLine, /^DO NEXT:/, `expected brief to end with DO NEXT line:\n${out}`);
     assert.match(lastLine, /bundle-release-checksum-manifest/, `expected oldest unblocked item in DO NEXT:\n${lastLine}`);
     assert.equal(nonEmpty.filter(l => l.startsWith('DO NEXT:')).length, 1, 'exactly one DO NEXT line');
 
-    const onlyWaiting = runCli(root, ['brief', 'store', 'approval']).stdout;
+    const onlyWaiting = runCli(root, ['about', 'store', 'approval']).stdout;
     assert.match(onlyWaiting, /WAITING ON THE PERSON/);
     assert.doesNotMatch(onlyWaiting, /^DO NEXT:/m, `expected no DO NEXT when every match waits on the person:\n${onlyWaiting}`);
   });
@@ -344,7 +344,7 @@ describe('Recollector 2.0 item 3: brief shows where work stands', () => {
       `${recentStamp}\tcore\tOther HX6 JPEG job (base aabbcc112233)\tFINISHED Return-1 with their pictures\tcommit:deadbeef9999@main`,
     ].join('\n') + '\n');
 
-    const out = runCli(root, ['brief', '--limit', '2', 'widget', 'gallery']).stdout;
+    const out = runCli(root, ['about', '--limit', '2', 'widget', 'gallery']).stdout;
     assert.doesNotMatch(out, /this item's next is done/, `generic/base/same-minute tokens must not falsely flag done:\n${out}`);
     assert.match(out, /^DO NEXT: widget-gallery-polish/m, `DO NEXT must pick from shown matches, not unshown older item:\n${out}`);
     assert.doesNotMatch(out, /^DO NEXT: old-unrelated-gallery-note/m);
@@ -375,7 +375,7 @@ describe('Recollector 2.0 item 3: brief shows where work stands', () => {
       `${recentStamp}\tcore\tLane site-merge-1207 finished\tsearch pages on main\tcommit:bbbbbbbbbbbb@main`,
     ].join('\n') + '\n');
 
-    const out = runCli(root, ['brief', 'plugin']).stdout;
+    const out = runCli(root, ['about', 'plugin']).stdout;
     const lines = out.split('\n');
     const blockA = lines.slice(lines.findIndex(l => l.includes('plugin-peer-range-update')), lines.findIndex(l => l.includes('plugin-peer-range-update')) + 3).join('\n');
     const blockB = lines.slice(lines.findIndex(l => l.includes('plugin-release-readiness')), lines.findIndex(l => l.includes('plugin-release-readiness')) + 3).join('\n');

@@ -53,7 +53,7 @@ describe('Item 7: board sync --fix', () => {
   beforeEach(() => {
     root = mkdtempSync(join(tmpdir(), 'recollector2-boardfix-test-'));
     bare = mkdtempSync(join(tmpdir(), 'recollector2-boardfix-bare-'));
-    runCli(root, ['init', '--no-billing-guard']);
+    runCli(root, ['init']);
     writeFileSync(join(root, 'records', 'config.json'), JSON.stringify({
       timezone: 'UTC',
       tzLabel: 'UTC',
@@ -178,8 +178,8 @@ describe('Item 7: board sync --fix', () => {
   });
 
   it('preserves board <lane> when a lane is named sync while supporting board sync --fix per lane and ignoring older landings', () => {
-    runCli(root, ['lane', 'sync', '--name', 'Sync lane', '--holder', 'sync-lead']);
-    runCli(root, ['lane', 'core', '--name', 'Core lane', '--holder', 'core-lead']);
+    runCli(root, ['board', 'sync', '--name', 'Sync lane', '--holder', 'sync-lead']);
+    runCli(root, ['board', 'core', '--name', 'Core lane', '--holder', 'core-lead']);
     const cfg = loadConfig(root);
 
     runCli(root, ['item', 'open', 'Packet PKT-SYNC: Sync task', '--lane', 'sync', '--status', 'running', '--holder', 'PKT-SYNC', '--tags', 'packet,pkt-sync', '--next', 'Wait for return, then port']);

@@ -26,7 +26,7 @@ test('a project with no job opens work freely until its first job', () => {
 
 test('once a job is open, new work opens under a job or as a job, and the refusal lists the jobs', () => {
   const root = project();
-  const j = run(root, ['job', 'open', 'iOS apps in the App Store', '--holder', 'lead']);
+  const j = run(root, ['item', 'job', 'iOS apps in the App Store', '--holder', 'lead']);
   assert.equal(j.status, 0, j.stderr);
   const job = opened(j.stdout);
   assert.match(readFileSync(join(root, 'records/work', `${job}.md`), 'utf8'), /^title: Job: iOS apps in the App Store$/m);
@@ -45,21 +45,21 @@ test('once a job is open, new work opens under a job or as a job, and the refusa
 
 test('the board shows each job with the work under it, and jobs <id> shows one job whole', () => {
   const root = project();
-  const job = opened(run(root, ['job', 'open', 'iOS apps in the App Store', '--holder', 'lead']).stdout);
+  const job = opened(run(root, ['item', 'job', 'iOS apps in the App Store', '--holder', 'lead']).stdout);
   run(root, ['item', 'open', 'Fix the iPad split', '--job', job, '--holder', 'Carbon']);
   run(root, ['item', 'open', 'Real-device runs', '--job', job, '--holder', 'lead']);
   const board = run(root, ['board']).stdout;
   assert.match(board, /^JOB iOS apps in the App Store \[lead\]: 2 open/m);
   assert.match(board, /^ {2}- Fix the iPad split \| Carbon/m);
   assert.doesNotMatch(board, /^IN FLIGHT/m);
-  const one = run(root, ['jobs', job]).stdout;
+  const one = run(root, ['item', 'jobs', job]).stdout;
   assert.match(one, /Fix the iPad split \| Carbon/);
   assert.match(one, /Real-device runs \| lead/);
 });
 
 test('a job stays open while a piece under it is open', () => {
   const root = project();
-  const job = opened(run(root, ['job', 'open', 'iOS apps in the App Store', '--holder', 'lead']).stdout);
+  const job = opened(run(root, ['item', 'job', 'iOS apps in the App Store', '--holder', 'lead']).stdout);
   const piece = opened(run(root, ['item', 'open', 'Fix the iPad split', '--job', job]).stdout);
   const early = run(root, ['item', 'done', job, '--outcome', 'shipped']);
   assert.match(early.stdout, new RegExp(`kept open ${job} as closing[\\s\\S]*piece ${piece}`));
@@ -70,7 +70,7 @@ test('a job stays open while a piece under it is open', () => {
 
 test('a landing closes its piece, and the job closes once its last piece has', () => {
   const root = project();
-  const job = opened(run(root, ['job', 'open', 'Watercolor on every platform', '--holder', 'lead']).stdout);
+  const job = opened(run(root, ['item', 'job', 'Watercolor on every platform', '--holder', 'lead']).stdout);
   const piece = opened(run(root, ['item', 'open', 'Watercolor for iOS takes only its own code', '--job', job, '--next', 'switch iOS to the strict page and run the journey']).stdout);
   const early = run(root, ['item', 'done', piece, '--outcome', 'Landed on app/next: docs: what only a real iPhone shows']);
   assert.match(early.stdout, /closed work item/);

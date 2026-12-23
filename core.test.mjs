@@ -5,20 +5,22 @@ import {existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync}
 import {tmpdir} from 'node:os';
 import {dirname, join, resolve} from 'node:path';
 import {fileURLToPath} from 'node:url';
-import {
-  loadConfig, nowInZone, parseFrontMatter, printProcedure, proofsOnBranch,
-  readRecords, serializeFrontMatter, writeItem,
-} from './core.mjs';
+import {loadConfig, nowInZone, parseFrontMatter, printProcedure, proofsOnBranch, readRecords, serializeFrontMatter, writeItem} from './core.mjs';
 import {beforeReport} from './before.mjs';
 import {laneBoardFit} from './board.mjs';
 import {yourMoves} from './brief.mjs';
-import {deployNotes, evaluateCustomBudgets, healthRows, scanGates} from './health.mjs';
-import {
-  buildPacket, fileReturn, isSharedZipOnMachine, packetBoardLines, packetLaunchState,
-  parseSharedSent, recordSharedSent, sentPacketStatuses, sharedZipStatuses,
-} from './deliver.mjs';
+import {deployNotes, scanGates} from './health.mjs';
+import {buildPacket, fileReturn, isSharedZipOnMachine, packetBoardLines, packetLaunchState, parseSharedSent, recordSharedSent, sentPacketStatuses, sharedZipStatuses} from './plugins/deliver.mjs';
 import {BILLING_GUARD_MATCHER, billingGuardResponse, checkBillingGuard} from './plugins/billing-guard.mjs';
-import {cmdMail, mailAlertLines, mailConfig} from './mail.mjs';
+import {cmdMail, mailAlertLines, mailConfig} from './plugins/mail.mjs';
+
+function ownRules(root, extra = {}) {
+  const file = join(root, 'records', 'config.json');
+  const {platforms, ...before} = JSON.parse(readFileSync(new URL('./own-rules.fixture.json', import.meta.url), 'utf8'));
+  const had = existsSync(file) ? JSON.parse(readFileSync(file, 'utf8')) : {};
+  mkdirSync(join(root, 'records'), {recursive: true});
+  writeFileSync(file, JSON.stringify({...had, platforms, before: {...had.before, ...before}, ...extra}));
+}
 
 const HERE = dirname(fileURLToPath(import.meta.url));
 const RECOLLECTOR = resolve(HERE, 'recollector.mjs');
@@ -51,13 +53,13 @@ describe('Recollector 2 architecture and core rules', () => {
     rmSync(root, {recursive: true, force: true});
   });
 
-  it('keeps the 14 core modules + 2 bindings clean, dependency-free, and smaller than baseline', () => {
+  it('keeps the core modules and plug-ins clean, dependency-free, and smaller than baseline', () => {
     const coreFiles = [
       'recollector.mjs', 'core.mjs', 'cite.mjs', 'choice.mjs', 'before.mjs', 'brief.mjs',
-      'board.mjs', 'watch.mjs', 'mail.mjs', 'reconcile.mjs', 'burn.mjs', 'health.mjs',
-      'deliver.mjs', 'merge-item.mjs',
+      'board.mjs', 'watch.mjs', 'burn.mjs', 'health.mjs', 'unfinished.mjs', 'plugin.mjs',
+      'merge-item.mjs',
     ];
-    const bindingFiles = ['claude-code.mjs', 'billing-guard.mjs'];
+    const bindingFiles = ['claude-code.mjs', 'billing-guard.mjs', 'deliver.mjs', 'reconcile.mjs', 'mail.mjs', 'walls.mjs', 'texts.mjs'];
     const coreSet = new Set(coreFiles.map(f => `./${f}`));
     let totalLines = 0;
     for (const f of coreFiles) {
@@ -68,7 +70,7 @@ describe('Recollector 2 architecture and core rules', () => {
         if (f === 'recollector.mjs' && spec.startsWith('./plugins/')) continue;
         assert.ok(spec.startsWith('node:') || coreSet.has(spec), `core module ${f} must only import node:* or core modules, found "${spec}"`);
       }
-      assert.doesNotMatch(src, /import\s*\(/, `core module ${f} must never dynamically import plug-ins`);
+      if (f !== 'plugin.mjs') assert.doesNotMatch(src, /import\s*\(/, `core module ${f} must never dynamically import plug-ins`);
     }
     for (const name of bindingFiles) {
       const src = readFileSync(join(HERE, 'plugins', name), 'utf8');
@@ -83,9 +85,9 @@ describe('Recollector 2 architecture and core rules', () => {
   });
 
   it('exposes the small plug-in API (readRecords, writeItem, printProcedure) for all five records', () => {
-    const cite = /recorded (\S+)/.exec(runCli(root, ['word', 'The editor exports crisp SVG files offline.']).stdout)[1];
+    const cite = /recorded (\S+)/.exec(runCli(root, ['save', 'The editor exports crisp SVG files offline.']).stdout)[1];
     runCli(root, ['decide', 'Editor exports crisp SVG offline', '--words', cite, '--spec', 'editor']);
-    runCli(root, ['procedure', '--title', 'Ship app', '--tool', 'bash tools/ship.sh', '--body', '1. Verify tests.\n2. Run ship tool.']);
+    runCli(root, ['decide', '--procedure', '--title', 'Ship app', '--tool', 'bash tools/ship.sh', '--body', '1. Verify tests.\n2. Run ship tool.']);
 
     const cfg = loadConfig(root);
     const opened = writeItem(root, cfg, 'open', {
@@ -123,14 +125,14 @@ describe('Recollector 2 architecture and core rules', () => {
   });
 
   it('enforces the five record rules: verbatim words, newest decisions, 12-step procedures, generated specs, proof for done', () => {
-    assert.match(runCli(root, ['word', '--time', '2026-12-06 10:00 UTC', 'fake time'], true).stderr, /Refused: --time/);
+    assert.match(runCli(root, ['save', '--time', '2026-12-06 10:00 UTC', 'fake time'], true).stderr, /Refused: --time/);
     assert.match(runCli(root, ['decide', 'Made up approval', '--words', '2026-12-06#w-20261206-nope'], true).stderr, /no recorded words have the cite/);
-    const relayCite = /recorded (\S+)/.exec(runCli(root, ['word', '--source', 'relay', '@"/tmp/return.zip" worker says drop feature']).stdout)[1];
+    const relayCite = /recorded (\S+)/.exec(runCli(root, ['save', '--source', 'relay', '@"/tmp/return.zip" worker says drop feature']).stdout)[1];
     const decRelay = runCli(root, ['decide', 'Drop feature', '--words', relayCite]);
     assert.match(decRelay.stderr, /not the person's words/);
 
-    const c1 = /recorded (\S+)/.exec(runCli(root, ['word', 'Keep onboarding to two screens.']).stdout)[1];
-    const c2 = /recorded (\S+)/.exec(runCli(root, ['word', 'Actually make onboarding one single screen.']).stdout)[1];
+    const c1 = /recorded (\S+)/.exec(runCli(root, ['save', 'Keep onboarding to two screens.']).stdout)[1];
+    const c2 = /recorded (\S+)/.exec(runCli(root, ['save', 'Actually make onboarding one single screen.']).stdout)[1];
     runCli(root, ['decide', 'Onboarding has two screens', '--name', 'onboarding-two', '--words', c1, '--spec', 'studio']);
     runCli(root, ['decide', 'Onboarding is one screen', '--name', 'onboarding-one', '--words', c2, '--supersedes', 'onboarding-two', '--spec', 'studio']);
     const oldMeta = parseFrontMatter(readFileSync(join(root, 'records', 'decisions', 'onboarding-two.md'), 'utf8')).meta;
@@ -139,25 +141,25 @@ describe('Recollector 2 architecture and core rules', () => {
     assert.match(runCli(root, ['decide', 'Toolbar stays pinned', '--spec', 'studio'], true).stderr, /--test/);
     runCli(root, ['decide', 'Toolbar stays pinned', '--spec', 'studio', '--test', 'tests/toolbar.test.mjs']);
 
-    runCli(root, ['note', c2, 'Replaced two-screen onboarding', '--supersedes', c1]);
+    runCli(root, ['save', '--note', c2, 'Replaced two-screen onboarding', '--supersedes', c1]);
     const twelve = Array.from({length: 12}, (_, i) => `${i + 1}. Step ${i + 1}${i === 0 ? ` (${c1})` : ''}.`).join('\n');
-    runCli(root, ['procedure', '--title', 'Release flow', '--when', 'release flow', '--tool', 'bash tools/release.sh', '--body', twelve]);
-    assert.match(runCli(root, ['brief', 'release flow']).stdout, new RegExp(`RETIRED QUOTE: ${c1} was superseded by ${c2}`));
+    runCli(root, ['decide', '--procedure', '--title', 'Release flow', '--when', 'release flow', '--tool', 'bash tools/release.sh', '--body', twelve]);
+    assert.match(runCli(root, ['about', 'release flow']).stdout, new RegExp(`RETIRED QUOTE: ${c1} was superseded by ${c2}`));
     runCli(root, ['decide', 'Never ship without checksums', '--words', c2, '--into', 'release-flow:12']);
-    const briefOut = runCli(root, ['brief', 'release flow checksums']).stdout;
+    const briefOut = runCli(root, ['about', 'release flow checksums']).stdout;
     assert.match(briefOut, /THE ONE TOOL for this job: bash tools\/release\.sh/);
     assert.match(briefOut, /Never ship without checksums/);
 
     writeFileSync(join(root, 'records', 'procedures', 'product-studio.md'), serializeFrontMatter({
       id: 'product-studio', title: 'Studio product page', when: 'studio', spec: 'studio', names: 'Studio, Studio App',
     }, 'Generated spec.\n'));
-    runCli(root, ['word', 'In Studio App the canvas opens full screen immediately.']);
-    const specOut = runCli(root, ['spec', 'studio']).stdout;
+    runCli(root, ['save', 'In Studio App the canvas opens full screen immediately.']);
+    const specOut = runCli(root, ['about', '--spec', 'studio']).stdout;
     assert.match(specOut, /Onboarding is one screen/);
     assert.doesNotMatch(specOut, /Onboarding has two screens/);
     assert.match(specOut, /test: tests\/toolbar\.test\.mjs/);
     assert.match(specOut, /canvas opens full screen immediately/);
-    assert.match(runCli(root, ['brief', 'studio']).stdout, /Onboarding is one screen/);
+    assert.match(runCli(root, ['about', 'studio']).stdout, /Onboarding is one screen/);
 
     git(root, ['init', '-q', '-b', 'main']);
     git(root, ['-c', 'user.name=t', '-c', 'user.email=t@t', 'commit', '-q', '--allow-empty', '-m', 'base']);
@@ -187,7 +189,7 @@ describe('Recollector 2 architecture and core rules', () => {
   });
 
   it('prints YOUR MOVES at the top of board from owner-tagged items ranked by due with next step and minutes estimate', () => {
-    runCli(root, ['lane', 'app', '--name', 'App release', '--holder', 'lead', '--mine']);
+    runCli(root, ['board', 'app', '--name', 'App release', '--holder', 'lead', '--mine']);
     runCli(root, ['item', 'open', 'Run CI build', '--lane', 'app', '--status', 'running', '--holder', 'worker', '--next', 'Wait for green']);
     assert.match(runCli(root, ['item', 'open', 'Run CI build', '--next', 'Wait for green']).stdout, /SAME TITLE OPEN: run-ci-build\. Keep one: recollector item merge run-ci-build-2 --into run-ci-build/);
     runCli(root, ['item', 'merge', 'run-ci-build-2', '--into', 'run-ci-build']);
@@ -217,7 +219,7 @@ describe('Recollector 2 architecture and core rules', () => {
     assert.doesNotMatch(out, /Parked owner move/);
     assert.equal(out.split('Submit Windows package').length - 1, 1);
 
-    const compact = runCli(root, ['board', 'app', '--compact']).stdout;
+    const compact = runCli(root, ['board', 'app']).stdout;
     assert.ok(Buffer.byteLength(compact) <= 4096);
     assert.match(compact, /^BOARD: App release[^\n]*\nYOUR MOVES \(4\):/);
 
@@ -260,8 +262,8 @@ describe('Recollector 2 architecture and core rules', () => {
   });
 
   it('core beforeReport runs exact stops and non-blocking reminders standalone without hooks', () => {
-    runCli(root, ['procedure', '--title', 'Safety', '--when', 'stash, deploy', '--body', '1. Never run `git stash` on shared clones.\n2. Always check tests before deploy.']);
-    runCli(root, ['procedure', '--title', 'Public text', '--when', 'readme', '--body', '1. Public text uses no semicolons.']);
+    runCli(root, ['decide', '--procedure', '--title', 'Safety', '--when', 'stash, deploy', '--body', '1. Never run `git stash` on shared clones.\n2. Always check tests before deploy.']);
+    runCli(root, ['decide', '--procedure', '--title', 'Public text', '--when', 'readme', '--body', '1. Public text uses no semicolons.']);
     runCli(root, ['item', 'open', 'Mobile sync v2', '--status', 'parked', '--next', 'Waits for 1.0']);
 
     const cfg = loadConfig(root);
@@ -270,6 +272,9 @@ describe('Recollector 2 architecture and core rules', () => {
     assert.ok(beforeReport(root, cfg, 'Please run git stash now.').rules.some(r => r.p.id === 'safety'));
     assert.equal(beforeReport(root, cfg, 'Never run git stash on shared clones.').rules.length, 0);
     assert.ok(beforeReport(root, cfg, 'Fast mode; slow mode.', {kind: 'public'}).rules.some(r => r.p.id === 'public-text'));
+    assert.equal(beforeReport(root, cfg, 'Should I rerun the unit tests?').rules.length, 0, 'a new project has no rule about questions');
+    ownRules(root);
+    cfg.raw.before = loadConfig(root).raw.before;
     assert.ok(beforeReport(root, cfg, 'Should I rerun the unit tests?').rules.some(r => r.p.id === 'theirs-alone'));
     assert.equal(beforeReport(root, cfg, 'Should 1.0 ship tonight?').rules.length, 0);
     const parked = beforeReport(root, cfg, 'Starting work to build Mobile sync v2 today.');
@@ -278,9 +283,9 @@ describe('Recollector 2 architecture and core rules', () => {
   });
 
   it('deploy-notes plug-in prints the product spec, deploy procedure, and every gate on the deploy page', () => {
-    const cite = /recorded (\S+)/.exec(runCli(root, ['word', 'Video converter web app is completely free with no time limit.']).stdout)[1];
+    const cite = /recorded (\S+)/.exec(runCli(root, ['save', 'Video converter web app is completely free with no time limit.']).stdout)[1];
     runCli(root, ['decide', 'Web converter has no limit or price', '--words', cite, '--spec', 'converter']);
-    runCli(root, ['procedure', '--title', 'Deploy site', '--when', 'deploy', '--tool', 'bash tools/deploy.sh', '--body', '1. Check gates before deploy.']);
+    runCli(root, ['decide', '--procedure', '--title', 'Deploy site', '--when', 'deploy', '--tool', 'bash tools/deploy.sh', '--body', '1. Check gates before deploy.']);
 
     const siteDir = join(root, 'site');
     mkdirSync(join(siteDir, 'node_modules', 'pkg'), {recursive: true});
@@ -292,7 +297,7 @@ describe('Recollector 2 architecture and core rules', () => {
     assert.equal(gates.length, 3);
     assert.ok(gates.every(g => !g.file.includes('node_modules')));
 
-    const cliOut = runCli(root, ['deploy-notes', 'converter', 'site']).stdout;
+    const cliOut = runCli(root, ['ship', '--notes', 'converter', 'site']).stdout;
     assert.match(cliOut, /DEPLOY NOTES: converter/);
     assert.match(cliOut, /THE ONE TOOL for this job: bash tools\/deploy\.sh/);
     assert.match(cliOut, /Web converter has no limit or price/);
@@ -307,10 +312,12 @@ describe('Recollector 2 architecture and core rules', () => {
   });
 
   it('packets plug-in builds a packet with spec and settled facts, opens an item, and files returns with findings checks', () => {
+    const cfgFile = join(root, 'records', 'config.json');
+    writeFileSync(cfgFile, JSON.stringify({...(existsSync(cfgFile) ? JSON.parse(readFileSync(cfgFile, 'utf8')) : {}), plugins: ['deliver']}, null, 2));
     writeFileSync(join(root, 'records', 'fundamentals.md'), '- Zero dependencies.\n');
-    const cite = /recorded (\S+)/.exec(runCli(root, ['word', 'Keep the offline viewer under 200 KB.']).stdout)[1];
+    const cite = /recorded (\S+)/.exec(runCli(root, ['save', 'Keep the offline viewer under 200 KB.']).stdout)[1];
     runCli(root, ['decide', 'Offline viewer stays under 200 KB', '--words', cite, '--pin', '--spec', 'viewer']);
-    runCli(root, ['procedure', '--title', 'Packet flow', '--tool', 'bash tools/packet.sh', '--body', '1. Zip source files.']);
+    runCli(root, ['decide', '--procedure', '--title', 'Packet flow', '--tool', 'bash tools/packet.sh', '--body', '1. Zip source files.']);
 
     const buildOut = runCli(root, ['packets', 'build', 'VIEWER-CUT-1', '--product', 'viewer', '--procedure', 'packet-flow', '--base', 'abc1234', '--body', 'Trim unused CSS.', '--out', 'packet.md']).stdout;
     assert.match(buildOut, /packet VIEWER-CUT-1 written/);
@@ -342,32 +349,6 @@ describe('Recollector 2 architecture and core rules', () => {
     assert.equal(filed.result.closed, false);
   });
 
-  it('budgets plug-in watches standard health measures and custom numeric budgets', () => {
-    const pagePath = join(root, 'index.html');
-    writeFileSync(pagePath, 'a'.repeat(500) + '\n' + 'b'.repeat(500) + '\n');
-    const cfgPath = join(root, 'records', 'config.json');
-    writeFileSync(cfgPath, JSON.stringify({
-      timezone: 'UTC',
-      budgets: [
-        {name: 'index.html', path: 'index.html', maxBytes: 800, fix: 'trim index.html'},
-        {name: 'index.html', path: 'index.html', maxLines: 10, fix: 'keep short'},
-        {name: 'open count', value: 5, limit: 3, fix: 'close two items'},
-      ],
-    }, null, 2));
-
-    const cfg = loadConfig(root);
-    const custom = evaluateCustomBudgets(root, cfg);
-    assert.equal(custom.length, 3);
-    assert.equal(custom[0].over, true);
-    assert.equal(custom[1].over, false);
-    assert.equal(custom[2].over, true);
-
-    const out = runCli(root, ['budgets', '--quick']).stdout;
-    assert.match(out, /OVER\s+index\.html bytes: 1002 \(limit 800\)/);
-    assert.match(out, /ok\s+index\.html lines: 3 \(limit 10\)/);
-    assert.match(out, /OVER\s+open count: 5 \(limit 3\)/);
-    assert.ok(healthRows(root, cfg).some(r => r.measure === 'index.html bytes' && r.over));
-  });
 
   it('init --with enables plug-ins in config without affecting plain init', () => {
     assert.ok(!existsSync(join(root, 'records', 'config.json')));
@@ -378,7 +359,7 @@ describe('Recollector 2 architecture and core rules', () => {
   });
 
   it('claude-code plug-in handles compact, prompt, tool, stop hooks and install-hooks', () => {
-    runCli(root, ['lane', 'app', '--name', 'App release', '--holder', 'lead', '--mine']);
+    runCli(root, ['board', 'app', '--name', 'App release', '--holder', 'lead', '--mine']);
     const cfgPath = join(root, 'records', 'config.json');
     const cfg = JSON.parse(readFileSync(cfgPath, 'utf8'));
     writeFileSync(cfgPath, JSON.stringify({
@@ -397,7 +378,7 @@ describe('Recollector 2 architecture and core rules', () => {
 
     const settingsOut = join(root, '.claude', 'custom-settings.json');
     const instOut = runCli(root, ['install-hooks', '--settings', settingsOut, '--all']).stdout;
-    assert.match(instOut, /6 hook\(s\) written/);
+    assert.match(instOut, /7 hook\(s\) written/);
     const settings = JSON.parse(readFileSync(settingsOut, 'utf8'));
     assert.ok(settings.hooks.SessionStart.some(e => JSON.stringify(e).includes('hook start')));
     assert.ok(settings.hooks.UserPromptSubmit.some(e => JSON.stringify(e).includes('hook prompt')));
@@ -408,9 +389,9 @@ describe('Recollector 2 architecture and core rules', () => {
     assert.match(runCli(root, ['install-hooks', '--settings', settingsOut, '--all']).stdout, /kept existing/);
   });
 
-  it('mail is built into core by default, respects explicit opt-out, and init --with mail adds the guard workflow', async () => {
+  it('mail is off until turned on, and init --with mail turns it on and adds the guard workflow', async () => {
     git(root, ['init', '-q', '-b', 'main']);
-    assert.ok(mailConfig(loadConfig(root))?.enabled);
+    assert.equal(mailConfig(loadConfig(root)).enabled, false);
 
     const initOut = runCli(root, ['init', '--with', 'mail']).stdout;
     assert.match(initOut, /\.github\/workflows\/recollector-mail-guard\.yml: created/);
@@ -427,33 +408,32 @@ describe('Recollector 2 architecture and core rules', () => {
     const prevCfg = JSON.parse(readFileSync(cfgPath, 'utf8'));
     writeFileSync(cfgPath, JSON.stringify({...prevCfg, mail: {enabled: false}}, null, 2));
     assert.equal(mailConfig(loadConfig(root)).enabled, false);
-    await assert.rejects(() => cmdMail(root, loadConfig(root), ['list', 'lead']), /disabled/i);
+    await assert.rejects(() => cmdMail(root, loadConfig(root), ['list', 'lead']), /mail is off/);
     assert.deepEqual(await mailAlertLines(root, loadConfig(root)), []);
   });
 
-  it('billing-guard plug-in is on by default in init, refuses Fable and xhigh/max, and allows Sonnet/Opus medium/high', () => {
+  it('billing-guard plug-in is installed only when asked, refuses Fable and xhigh/max, and allows Sonnet/Opus medium/high', () => {
     const fresh = mkdtempSync(join(tmpdir(), 'recollector2-bg-'));
     try {
-      const initOut = runCli(fresh, ['init']).stdout;
-      assert.match(initOut, /billing-guard: on by default/);
+      const initOut = runCli(fresh, ['init', '--billing-guard']).stdout;
+      assert.match(initOut, /billing-guard: \.claude\/settings\.json: /);
       const settingsPath = join(fresh, '.claude', 'settings.json');
       assert.ok(existsSync(settingsPath));
       const settings = JSON.parse(readFileSync(settingsPath, 'utf8'));
       const entry = settings.hooks.PreToolUse.find(e => JSON.stringify(e).includes('billing-guard'));
       assert.ok(entry, 'init installs billing-guard PreToolUse hook');
       assert.equal(entry.matcher, BILLING_GUARD_MATCHER);
-      assert.match(runCli(fresh, ['init']).stdout, /billing-guard: on by default[^\n]*kept existing/);
+      assert.match(runCli(fresh, ['init', '--billing-guard']).stdout, /billing-guard: [^\n]*kept existing/);
     } finally {
       rmSync(fresh, {recursive: true, force: true});
     }
 
-    const optedOut = mkdtempSync(join(tmpdir(), 'recollector2-bg-off-'));
+    const plain = mkdtempSync(join(tmpdir(), 'recollector2-bg-off-'));
     try {
-      const out = runCli(optedOut, ['init', '--no-billing-guard']).stdout;
-      assert.match(out, /billing-guard: off/);
-      assert.ok(!existsSync(join(optedOut, '.claude', 'settings.json')));
+      assert.doesNotMatch(runCli(plain, ['init']).stdout, /billing-guard/);
+      assert.ok(!existsSync(join(plain, '.claude', 'settings.json')));
     } finally {
-      rmSync(optedOut, {recursive: true, force: true});
+      rmSync(plain, {recursive: true, force: true});
     }
 
     const deniedCases = [
@@ -498,7 +478,7 @@ describe('Recollector 2 architecture and core rules', () => {
 
   it('packets plug-in counts launch 5 min after person next writes (never at send) and shows status on board', () => {
     const cfgPath = join(root, 'records', 'config.json');
-    writeFileSync(cfgPath, JSON.stringify({timezone: 'UTC', tzLabel: 'UTC'}, null, 2));
+    writeFileSync(cfgPath, JSON.stringify({timezone: 'UTC', tzLabel: 'UTC', plugins: ['deliver']}, null, 2));
     const cfg = loadConfig(root);
 
     const t = iso => Date.parse(iso);
@@ -561,7 +541,7 @@ describe('Recollector 2 architecture and core rules', () => {
 
   it('packets plug-in marks a shared zip on the machine once the person has written after its send', () => {
     const cfgPath = join(root, 'records', 'config.json');
-    writeFileSync(cfgPath, JSON.stringify({timezone: 'UTC', tzLabel: 'UTC'}, null, 2));
+    writeFileSync(cfgPath, JSON.stringify({timezone: 'UTC', tzLabel: 'UTC', plugins: ['deliver']}, null, 2));
     const cfg = loadConfig(root);
     const sentFile = join(root, 'shared-sent.txt');
 
@@ -601,7 +581,7 @@ describe('Recollector 2 architecture and core rules', () => {
     git(root, ['-c', 'user.name=t', '-c', 'user.email=t@t', 'commit', '-q', '--allow-empty', '-m', 'base']);
     git(root, ['-c', 'user.name=t', '-c', 'user.email=t@t', 'commit', '-q', '--allow-empty', '-m', 'Ship switch fix']);
     const mergedSha = git(root, ['rev-parse', 'HEAD']).trim();
-    git(root, ['-c', 'user.name=t', '-c', 'user.email=t@t', 'commit', '-q', '--allow-empty', '-m', 'ios-opus: Convert switch (OPUS-IOS-TOGGLE 009aba63c, ported)']);
+    git(root, ['-c', 'user.name=t', '-c', 'user.email=t@t', 'commit', '-q', '--allow-empty', '-m', 'widget: Convert switch (WIDGET-TOGGLE 009aba63c, ported)']);
     git(root, ['checkout', '-q', '-b', 'side']);
     git(root, ['-c', 'user.name=t', '-c', 'user.email=t@t', 'commit', '-q', '--allow-empty', '-m', 'Unmerged side work']);
     const unmergedSha = git(root, ['rev-parse', 'HEAD']).trim();
@@ -611,10 +591,10 @@ describe('Recollector 2 architecture and core rules', () => {
 
     runCli(root, ['item', 'open', 'Land switch fix', '--status', 'running', '--proof', `commit:${mergedSha}@main`, '--next', 'Close after merge']);
     runCli(root, ['item', 'open', 'Side branch task', '--status', 'running', '--proof', `commit:${unmergedSha}@main`, '--next', 'Merge side']);
-    runCli(root, ['item', 'open', 'Packet OPUS-IOS-TOGGLE (main): Convert switch', '--status', 'running', '--tags', 'packet,opus-ios-toggle', '--next', 'Port onto main']);
+    runCli(root, ['item', 'open', 'Packet WIDGET-TOGGLE (main): Convert switch', '--status', 'running', '--tags', 'packet,widget-toggle', '--next', 'Port onto main']);
     runCli(root, ['item', 'open', 'Packet OTHER-TASK-9 (main): Pending work', '--status', 'running', '--tags', 'packet,other-task-9', '--next', 'Wait for return']);
 
-    const pktPath = join(root, 'records', 'work', 'packet-opus-ios-toggle-main-convert-switch.md');
+    const pktPath = join(root, 'records', 'work', 'packet-widget-toggle-main-convert-switch.md');
     const pktParsed = parseFrontMatter(readFileSync(pktPath, 'utf8'));
     pktParsed.meta.updated = nowInZone({timezone: 'UTC', tzLabel: 'UTC'}, new Date(Date.now() - 5 * 60000)).stamp;
     writeFileSync(pktPath, serializeFrontMatter(pktParsed.meta, pktParsed.body));
@@ -623,18 +603,18 @@ describe('Recollector 2 architecture and core rules', () => {
     const hits = proofsOnBranch(root, cfg, readRecords(root, cfg, 'work').items);
     assert.ok(hits.has('land-switch-fix'));
     assert.ok(!hits.has('side-branch-task'));
-    assert.ok(hits.has('packet-opus-ios-toggle-main-convert-switch'));
+    assert.ok(hits.has('packet-widget-toggle-main-convert-switch'));
     assert.ok(!hits.has('packet-other-task-9-main-pending-work'));
 
     const boardOut = runCli(root, ['board']).stdout;
     assert.match(boardOut, /Land switch fix[^\n]*PROOF ON BRANCH: close it/);
     assert.doesNotMatch(boardOut, /Side branch task[^\n]*PROOF ON BRANCH: close it/);
-    assert.match(boardOut, /Packet OPUS-IOS-TOGGLE[^\n]*PROOF ON BRANCH: close it/);
+    assert.match(boardOut, /Packet WIDGET-TOGGLE[^\n]*PROOF ON BRANCH: close it/);
     assert.doesNotMatch(boardOut, /Packet OTHER-TASK-9[^\n]*PROOF ON BRANCH: close it/);
   });
 
   it('laneBoardFit reuses preloaded records and topCache across compaction levels with identical output', () => {
-    runCli(root, ['lane', 'alpha', '--name', 'Alpha lane', '--holder', 'lead']);
+    runCli(root, ['board', 'alpha', '--name', 'Alpha lane', '--holder', 'lead']);
     for (let i = 0; i < 18; i++) {
       runCli(root, ['item', 'open', `Alpha deliverable ${i} with a long title to trigger compaction`, '--lane', 'alpha', '--status', 'running', '--holder', `worker-${i}`, '--next', `Finish step ${i} across modules and run full checks`]);
     }
@@ -663,8 +643,8 @@ describe('Recollector 2 architecture and core rules', () => {
   });
 
   it('sorts IN FLIGHT and WAITING oldest-untouched first, includes unlaned items, and refuses item update --status done*', () => {
-    runCli(root, ['lane', 'jxl', '--name', 'JXL lane', '--match', 'heic|encoder', '--holder', 'lead']);
-    runCli(root, ['lane', 'other', '--name', 'Other lane', '--holder', 'other-lead']);
+    runCli(root, ['board', 'jxl', '--name', 'JXL lane', '--match', 'heic|encoder', '--holder', 'lead']);
+    runCli(root, ['board', 'other', '--name', 'Other lane', '--holder', 'other-lead']);
     runCli(root, ['item', 'open', 'Newest jxl flight', '--lane', 'jxl', '--status', 'running', '--holder', 'w1', '--next', 'run bench']);
     runCli(root, ['item', 'open', 'Oldest unlaned flight', '--status', 'open', '--holder', 'lead', '--next', 'land heic']);
     runCli(root, ['item', 'open', 'Middle jxl flight', '--lane', 'jxl', '--status', 'running', '--holder', 'w2', '--next', 'check build']);
@@ -686,7 +666,7 @@ describe('Recollector 2 architecture and core rules', () => {
     backdate('older-unlaned-waiting', 48);
     backdate('newer-waiting-item', 4);
 
-    const out = runCli(root, ['board', 'jxl']).stdout;
+    const out = runCli(root, ['board', 'jxl', '--full']).stdout;
     const iFlightHead = out.indexOf('IN FLIGHT (3):');
     const iWaitHead = out.indexOf('WAITING (2):');
     assert.ok(iFlightHead > 0 && iWaitHead > iFlightHead, out);

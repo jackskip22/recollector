@@ -5,14 +5,9 @@ import {appendFileSync, existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync
 import {tmpdir} from 'node:os';
 import {dirname, join, resolve} from 'node:path';
 import {fileURLToPath} from 'node:url';
-import {
-  captureTranscriptWords, containsCredential, loadConfig, loadDecisions, loadWords, nowInZone,
-  withRecordsLock,
-} from './core.mjs';
-import {burn, fromArchive, sizeLines} from './burn.mjs';
-import {
-  parseClaudeTranscript, readClaudeTranscript, sessionCanCapture, transcriptStatePath,
-} from './plugins/claude-code.mjs';
+import {captureTranscriptWords, containsCredential, loadConfig, loadDecisions, loadWords, nowInZone, withRecordsLock} from './core.mjs';
+import {fromArchive} from './burn.mjs';
+import {parseClaudeTranscript, readClaudeTranscript, transcriptStatePath} from './plugins/claude-code.mjs';
 
 const HERE = dirname(fileURLToPath(import.meta.url));
 const RECOLLECTOR = resolve(HERE, 'recollector.mjs');
@@ -62,8 +57,8 @@ describe('Recollector 3.0.0: six lessons and robustness', () => {
   });
 
   it('Lesson 1: portable timed duties live in records/watches.json, scope by lane/holder, and fire only the caller duty', () => {
-    runCli(root, ['lane', 'alpha', '--name', 'Alpha lane', '--holder', 'lead-a']);
-    runCli(root, ['lane', 'beta', '--name', 'Beta lane', '--holder', 'lead-b']);
+    runCli(root, ['board', 'alpha', '--name', 'Alpha lane', '--holder', 'lead-a']);
+    runCli(root, ['board', 'beta', '--name', 'Beta lane', '--holder', 'lead-b']);
 
     const addA = runCli(root, ['watch', 'add', 'alpha-checkin', '--at', '08:00', '--every', '1d', '--do', 'Review alpha metrics', '--lane', 'alpha', '--holder', 'lead-a']);
     assert.match(addA.stdout, /watching alpha-checkin \(time: 08:00, next /);
@@ -79,7 +74,7 @@ describe('Recollector 3.0.0: six lessons and robustness', () => {
     assert.match(listAll, /alpha-checkin/);
     assert.match(listAll, /beta-checkin/);
 
-    const startA = runCli(root, ['session-start', '--lane', 'alpha', '--no-fetch']).stdout;
+    const startA = runCli(root, ['watch', 'start', '--lane', 'alpha', '--no-fetch']).stdout;
     assert.match(startA, /alpha-checkin/);
     assert.doesNotMatch(startA, /beta-checkin/);
     assert.match(startA, /Other watches: 1/);
@@ -102,9 +97,9 @@ describe('Recollector 3.0.0: six lessons and robustness', () => {
   });
 
   it('Lesson 2: word recording is idempotent, transcript capture is harness-neutral, and Claude hooks capture silently unless opted out', () => {
-    const w1 = runCli(root, ['word', 'Ship the offline build tonight']).stdout;
+    const w1 = runCli(root, ['save', 'Ship the offline build tonight']).stdout;
     const cite1 = /recorded (\S+)/.exec(w1)[1];
-    const w2 = runCli(root, ['word', 'Ship the offline build tonight']).stdout;
+    const w2 = runCli(root, ['save', 'Ship the offline build tonight']).stdout;
     assert.match(w2, new RegExp(`already recorded ${cite1.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')}`));
     const cfg = loadConfig(root);
     assert.equal(loadWords(root, cfg).allEntries.filter(e => e.quote.includes('Ship the offline build tonight')).length, 1);
@@ -120,9 +115,9 @@ describe('Recollector 3.0.0: six lessons and robustness', () => {
       JSON.stringify({text: '[SYSTEM NOTIFICATION] ignored'}),
     ].join('\n') + '\n');
 
-    const capOut = runCli(root, ['word', '--from-transcript', transcriptFile]).stdout;
+    const capOut = runCli(root, ['save', '--from', transcriptFile]).stdout;
     assert.match(capOut, /captured 2 words \(4 skipped, 1 credential\)/);
-    const capAgain = runCli(root, ['word', '--from-transcript', transcriptFile]).stdout;
+    const capAgain = runCli(root, ['save', '--from', transcriptFile]).stdout;
     assert.match(capAgain, /captured 0 words/);
 
     const wordsAfter = loadWords(root, cfg).allEntries;
@@ -137,10 +132,10 @@ describe('Recollector 3.0.0: six lessons and robustness', () => {
     try {
       writeFileSync(claudeJsonl, [
         JSON.stringify({type: 'assistant', message: {content: [{type: 'text', text: 'Ready for your next note.'}]}}),
-        JSON.stringify({type: 'user', timestamp: new Date(Date.now() - 2000).toISOString(), message: {content: 'Always verify checksums before upload'}}),
-        JSON.stringify({type: 'user', isMeta: true, message: {content: 'Meta system text ignored'}}),
-        JSON.stringify({type: 'user', message: {content: [{type: 'tool_result', content: 'tool output ignored'}]}}),
-        JSON.stringify({type: 'user', timestamp: new Date(Date.now() - 1000).toISOString(), message: {content: [{type: 'text', text: 'Second missed message via stop hook'}]}}),
+        JSON.stringify({type: 'user', origin: {kind: 'human'}, timestamp: new Date(Date.now() - 2000).toISOString(), message: {content: 'Always verify checksums before upload'}}),
+        JSON.stringify({type: 'user', origin: {kind: 'human'}, isMeta: true, message: {content: 'Meta system text ignored'}}),
+        JSON.stringify({type: 'user', origin: {kind: 'human'}, message: {content: [{type: 'tool_result', content: 'tool output ignored'}]}}),
+        JSON.stringify({type: 'user', origin: {kind: 'human'}, timestamp: new Date(Date.now() - 1000).toISOString(), message: {content: [{type: 'text', text: 'Second missed message via stop hook'}]}}),
       ].join('\n') + '\n');
 
       assert.equal(parseClaudeTranscript(claudeJsonl).length, 2);
@@ -195,13 +190,13 @@ describe('Recollector 3.0.0: six lessons and robustness', () => {
     const transcript = join(root, 'cred-transcript.jsonl');
     const baseMs = Date.now() - 60000;
     const rows = [
-      JSON.stringify({type: 'user', timestamp: new Date(baseMs).toISOString(), message: {role: 'user', content: 'Keep the startup time under 200 ms'}}),
+      JSON.stringify({type: 'user', origin: {kind: 'human'}, timestamp: new Date(baseMs).toISOString(), message: {role: 'user', content: 'Keep the startup time under 200 ms'}}),
       ...credSamples.map((text, i) => JSON.stringify(
         i === 1
-          ? {type: 'queue-operation', operation: 'enqueue', content: text, timestamp: new Date(baseMs + (i + 1) * 1000).toISOString()}
-          : {type: 'user', timestamp: new Date(baseMs + (i + 1) * 1000).toISOString(), message: {role: 'user', content: text}},
+          ? {type: 'attachment', attachment: {type: 'queued_command', commandMode: 'prompt', origin: {kind: 'human'}, prompt: text}, timestamp: new Date(baseMs + (i + 1) * 1000).toISOString()}
+          : {type: 'user', origin: {kind: 'human'}, timestamp: new Date(baseMs + (i + 1) * 1000).toISOString(), message: {role: 'user', content: text}},
       )),
-      JSON.stringify({type: 'user', timestamp: new Date(baseMs + 20000).toISOString(), message: {role: 'user', content: 'Publish after all five capture fixes pass'}}),
+      JSON.stringify({type: 'user', origin: {kind: 'human'}, timestamp: new Date(baseMs + 20000).toISOString(), message: {role: 'user', content: 'Publish after all five capture fixes pass'}}),
     ];
     writeFileSync(transcript, rows.join('\n') + '\n');
 
@@ -218,7 +213,7 @@ describe('Recollector 3.0.0: six lessons and robustness', () => {
     assert.doesNotMatch(rawWords, /4\/0A|\[key removed\]|Paste this code|Resend key|API key|GitHub token|AWS key|Slack token|GitLab token|PRIVATE KEY/);
 
     runCli(root, ['hook', 'prompt'], {input: JSON.stringify({prompt: fakeOAuth1})});
-    const cliWord = runCli(root, ['word', fakeOAuth1]).stdout;
+    const cliWord = runCli(root, ['save', fakeOAuth1]).stdout;
     assert.match(cliWord, /skipped.*credential/i);
     assert.equal(loadWords(root, cfg).allEntries.length, 2, 'no credential written by hook prompt or word CLI');
   });
@@ -228,26 +223,26 @@ describe('Recollector 3.0.0: six lessons and robustness', () => {
     const transcript = join(root, 'harness-noise.jsonl');
     const ts = n => new Date(Date.now() - (50 - n) * 1000).toISOString();
     const rows = [
-      {type: 'user', timestamp: ts(1), message: {role: 'user', content: 'Keep the offline workflow simple'}},
-      {type: 'user', isCompactSummary: true, timestamp: ts(2), message: {role: 'user', content: 'Summary text flagged as compact summary'}},
-      {type: 'user', isVisibleInTranscriptOnly: true, timestamp: ts(3), message: {role: 'user', content: 'Transcript-only synthetic text'}},
-      {type: 'user', isMeta: true, timestamp: ts(4), message: {role: 'user', content: 'Meta entry with normal-looking text'}},
-      {type: 'user', toolUseResult: {stdout: 'ok', stderr: ''}, timestamp: ts(5), message: {role: 'user', content: 'Entry carrying toolUseResult field'}},
-      {type: 'user', timestamp: ts(6), message: {role: 'user', content: [{type: 'tool_result', tool_use_id: 'tu_1', content: 'done'}, {type: 'text', text: 'Sibling text next to tool_result must be skipped'}]}},
+      {type: 'user', origin: {kind: 'human'}, timestamp: ts(1), message: {role: 'user', content: 'Keep the offline workflow simple'}},
+      {type: 'user', origin: {kind: 'human'}, isCompactSummary: true, timestamp: ts(2), message: {role: 'user', content: 'Summary text flagged as compact summary'}},
+      {type: 'user', origin: {kind: 'human'}, isVisibleInTranscriptOnly: true, timestamp: ts(3), message: {role: 'user', content: 'Transcript-only synthetic text'}},
+      {type: 'user', origin: {kind: 'human'}, isMeta: true, timestamp: ts(4), message: {role: 'user', content: 'Meta entry with normal-looking text'}},
+      {type: 'user', origin: {kind: 'human'}, toolUseResult: {stdout: 'ok', stderr: ''}, timestamp: ts(5), message: {role: 'user', content: 'Entry carrying toolUseResult field'}},
+      {type: 'user', origin: {kind: 'human'}, timestamp: ts(6), message: {role: 'user', content: [{type: 'tool_result', tool_use_id: 'tu_1', content: 'done'}, {type: 'text', text: 'Sibling text next to tool_result must be skipped'}]}},
       {type: 'assistant', timestamp: ts(7), message: {role: 'assistant', content: [{type: 'text', text: 'Assistant reply'}]}},
       {type: 'system', subtype: 'stop_hook_summary', timestamp: ts(8), message: {content: 'System summary'}},
       {type: 'summary', timestamp: ts(9), summary: 'Session summary text'},
       {type: 'progress', timestamp: ts(10), content: 'Progress event'},
       {type: 'file-history-snapshot', timestamp: ts(11), content: 'Snapshot event'},
-      {type: 'user', timestamp: ts(12), message: {role: 'user', content: 'This session is being continued from a previous conversation that ran out of context. Summary follows.'}},
-      {type: 'user', timestamp: ts(13), message: {role: 'user', content: '<system-reminder>Hook reminder text</system-reminder>'}},
-      {type: 'user', timestamp: ts(14), message: {role: 'user', content: '<task-notification><task-id>t1</task-id></task-notification>'}},
-      {type: 'user', timestamp: ts(15), message: {role: 'user', content: '[SYSTEM NOTIFICATION] Background job completed'}},
-      {type: 'user', timestamp: ts(16), message: {role: 'user', content: '<cross-session-message from-session="session_w1">Worker status report</cross-session-message>'}},
-      {type: 'user', timestamp: ts(17), message: {role: 'user', content: '<command-name>/compact</command-name>\n<command-message>compact</command-message>'}},
-      {type: 'user', timestamp: ts(18), message: {role: 'user', content: 'Tool loaded.'}},
-      {type: 'user', timestamp: ts(19), message: {role: 'user', content: '[Request interrupted by user for tool use]'}},
-      {type: 'user', timestamp: ts(20), message: {role: 'user', content: [{type: 'text', text: 'Verify the build on real records'}]}},
+      {type: 'user', origin: {kind: 'human'}, timestamp: ts(12), message: {role: 'user', content: 'This session is being continued from a previous conversation that ran out of context. Summary follows.'}},
+      {type: 'user', origin: {kind: 'human'}, timestamp: ts(13), message: {role: 'user', content: '<system-reminder>Hook reminder text</system-reminder>'}},
+      {type: 'user', origin: {kind: 'human'}, timestamp: ts(14), message: {role: 'user', content: '<task-notification><task-id>t1</task-id></task-notification>'}},
+      {type: 'user', origin: {kind: 'human'}, timestamp: ts(15), message: {role: 'user', content: '[SYSTEM NOTIFICATION] Background job completed'}},
+      {type: 'user', origin: {kind: 'human'}, timestamp: ts(16), message: {role: 'user', content: '<cross-session-message from-session="session_w1">Worker status report</cross-session-message>'}},
+      {type: 'user', origin: {kind: 'human'}, timestamp: ts(17), message: {role: 'user', content: '<command-name>/compact</command-name>\n<command-message>compact</command-message>'}},
+      {type: 'user', origin: {kind: 'human'}, timestamp: ts(18), message: {role: 'user', content: 'Tool loaded.'}},
+      {type: 'user', origin: {kind: 'human'}, timestamp: ts(19), message: {role: 'user', content: '[Request interrupted by user for tool use]'}},
+      {type: 'user', origin: {kind: 'human'}, timestamp: ts(20), message: {role: 'user', content: [{type: 'text', text: 'Verify the build on real records'}]}},
     ];
     writeFileSync(transcript, rows.map(r => JSON.stringify(r)).join('\n') + '\n');
 
@@ -276,71 +271,25 @@ describe('Recollector 3.0.0: six lessons and robustness', () => {
     assert.equal(direct.skipped, 9);
   });
 
-  it('Capture fix 3: mid-turn queue-operation enqueue messages are captured once, harness-filtered, and deduplicated against later user and hook prompt arrivals', () => {
+  it('Capture fix 3: a mid-turn message is saved once from its queued_command; queue bookkeeping and unmarked queued text are not', () => {
     const cfg = loadConfig(root);
-    const t0 = Date.now() - 20 * 60 * 1000;
-    const iso = deltaSec => new Date(t0 + deltaSec * 1000).toISOString();
-
-    const singleFile = join(root, 'queue-single.jsonl');
-    writeFileSync(singleFile, [
-      {type: 'assistant', timestamp: iso(0), message: {role: 'assistant', content: [{type: 'text', text: 'Running the checks now.'}]}},
-      {type: 'queue-operation', operation: 'enqueue', content: 'Learn the lessons of today', timestamp: iso(5)},
-      {type: 'queue-operation', operation: 'enqueue', content: 'Approved checkin', timestamp: iso(10)},
-      {type: 'queue-operation', operation: 'enqueue', content: 'Check whether the worker pool is back online', timestamp: iso(15)},
-      {type: 'queue-operation', operation: 'enqueue', content: '<task-notification><task-id>bg1</task-id></task-notification>', timestamp: iso(16)},
-      {type: 'queue-operation', operation: 'enqueue', content: '<cross-session-message from-session="s2">ping</cross-session-message>', timestamp: iso(17)},
-      {type: 'queue-operation', operation: 'remove', content: 'Learn the lessons of today', timestamp: iso(720)},
-      {type: 'user', timestamp: iso(721), message: {role: 'user', content: 'Learn the lessons of today'}},
-      {type: 'queue-operation', operation: 'remove', content: 'Approved checkin', timestamp: iso(730)},
-      {type: 'user', timestamp: iso(731), message: {role: 'user', content: 'Approved checkin'}},
-      {type: 'queue-operation', operation: 'remove', content: 'Check whether the worker pool is back online', timestamp: iso(740)},
-    ].map(r => JSON.stringify(r)).join('\n') + '\n');
-
-    const parsed = parseClaudeTranscript(singleFile);
-    assert.deepEqual(parsed.map(m => m.text), [
-      'Learn the lessons of today',
-      'Approved checkin',
-      'Check whether the worker pool is back online',
-    ]);
-
-    const liveFile = join(root, 'queue-live.jsonl');
-    const stateFile = transcriptStatePath(liveFile);
+    const t0 = Date.now() - 20 * 60 * 1000, iso = sec => new Date(t0 + sec * 1000).toISOString();
+    const queued = (uuid, prompt, extra, sec) => ({type: 'attachment', uuid: `a-${uuid}`, timestamp: iso(sec), attachment: {type: 'queued_command', commandMode: 'prompt', source_uuid: uuid, prompt, ...extra}});
+    const liveFile = join(root, 'queue-live.jsonl'), stateFile = transcriptStatePath(liveFile);
     try {
       writeFileSync(liveFile, [
         {type: 'assistant', timestamp: iso(0), message: {role: 'assistant', content: [{type: 'text', text: 'Working on the build.'}]}},
         {type: 'queue-operation', operation: 'enqueue', content: 'Learn the lessons of today', timestamp: iso(5)},
-        {type: 'queue-operation', operation: 'enqueue', content: 'Approved checkin', timestamp: iso(10)},
-        {type: 'queue-operation', operation: 'enqueue', content: '<system-reminder>ignored</system-reminder>', timestamp: iso(12)},
+        {type: 'queue-operation', operation: 'remove', content: 'Learn the lessons of today', timestamp: iso(6)},
+        queued('q1', 'Learn the lessons of today', {origin: {kind: 'human'}, humanTurn: true}, 6),
+        queued('q2', 'Approved checkin', {humanTurn: true}, 10),
+        queued('q3', 'A peer session reporting in', {}, 12),
+        queued('q4', 'A task finished', {origin: {kind: 'task-notification'}}, 13),
       ].map(r => JSON.stringify(r)).join('\n') + '\n');
-
-      runCli(root, ['hook', 'pre'], {
-        input: JSON.stringify({tool_name: 'Bash', tool_input: {command: 'echo ok'}, transcript_path: liveFile}),
-      });
-      let entries = loadWords(root, cfg).allEntries;
-      assert.equal(entries.filter(e => e.quote === 'Learn the lessons of today').length, 1);
-      assert.equal(entries.filter(e => e.quote === 'Approved checkin').length, 1);
-      assert.equal(entries.length, 2);
-
-      appendFileSync(liveFile, [
-        {type: 'queue-operation', operation: 'remove', content: 'Learn the lessons of today', timestamp: iso(720)},
-        {type: 'user', timestamp: iso(721), message: {role: 'user', content: 'Learn the lessons of today'}},
-        {type: 'queue-operation', operation: 'remove', content: 'Approved checkin', timestamp: iso(730)},
-      ].map(r => JSON.stringify(r)).join('\n') + '\n');
-
-      runCli(root, ['hook', 'tool'], {
-        input: JSON.stringify({tool_name: 'Bash', tool_input: {command: 'echo done'}, transcript_path: liveFile}),
-      });
-      runCli(root, ['hook', 'prompt'], {
-        input: JSON.stringify({prompt: 'Learn the lessons of today', transcript_path: liveFile}),
-      });
-      runCli(root, ['hook', 'prompt'], {
-        input: JSON.stringify({prompt: 'Approved checkin', transcript_path: liveFile}),
-      });
-
-      entries = loadWords(root, cfg).allEntries;
-      assert.equal(entries.filter(e => e.quote === 'Learn the lessons of today').length, 1, 'enqueue + user + hook prompt recorded once');
-      assert.equal(entries.filter(e => e.quote === 'Approved checkin').length, 1, 'enqueue + hook prompt recorded once');
-      assert.equal(entries.length, 2);
+      assert.deepEqual(parseClaudeTranscript(liveFile).map(m => m.text), ['Learn the lessons of today', 'Approved checkin']);
+      for (const sub of ['pre', 'tool', 'stop']) runCli(root, ['hook', sub], {input: JSON.stringify({tool_name: 'Bash', tool_input: {command: 'echo ok'}, transcript_path: liveFile})});
+      runCli(root, ['hook', 'prompt'], {input: JSON.stringify({prompt: 'Approved checkin', transcript_path: liveFile})});
+      assert.deepEqual(loadWords(root, cfg).allEntries.map(e => e.quote), ['Learn the lessons of today', 'Approved checkin']);
     } finally {
       rmSync(stateFile, {force: true});
     }
@@ -358,7 +307,7 @@ describe('Recollector 3.0.0: six lessons and robustness', () => {
       const padLine = JSON.stringify({type: 'assistant', message: {role: 'assistant', content: [{type: 'text', text: 'x'.repeat(4000)}]}}) + '\n';
       const chunks = [];
       for (let i = 0; i < 2100; i++) chunks.push(padLine);
-      chunks.push(JSON.stringify({type: 'user', timestamp: new Date(Date.now() - 5000).toISOString(), message: {role: 'user', content: 'Initial owner note in large transcript'}}) + '\n');
+      chunks.push(JSON.stringify({type: 'user', origin: {kind: 'human'}, timestamp: new Date(Date.now() - 5000).toISOString(), message: {role: 'user', content: 'Initial owner note in large transcript'}}) + '\n');
       writeFileSync(transcript, chunks.join(''));
       const size1 = statSync(transcript).size;
       assert.ok(size1 > 8 * 1024 * 1024, `expected > 8 MB fixture, got ${size1}`);
@@ -379,14 +328,14 @@ describe('Recollector 3.0.0: six lessons and robustness', () => {
       assert.equal(r2.offset, size1);
       assert.ok(elapsedMs < 50, `unchanged large transcript check took ${elapsedMs.toFixed(1)} ms`);
 
-      const appended = JSON.stringify({type: 'user', timestamp: new Date(Date.now() - 2000).toISOString(), message: {role: 'user', content: 'Appended owner note after offset'}}) + '\n';
+      const appended = JSON.stringify({type: 'user', origin: {kind: 'human'}, timestamp: new Date(Date.now() - 2000).toISOString(), message: {role: 'user', content: 'Appended owner note after offset'}}) + '\n';
       appendFileSync(transcript, appended);
       const r3 = readClaudeTranscript(transcript);
       assert.equal(r3.bytesRead, Buffer.byteLength(appended), 'must read only appended bytes');
       assert.deepEqual(r3.messages.map(m => m.text), ['Appended owner note after offset']);
       assert.equal(r3.offset, size1 + Buffer.byteLength(appended));
 
-      const partialFull = JSON.stringify({type: 'user', timestamp: new Date(Date.now() - 1000).toISOString(), message: {role: 'user', content: 'Completed after flush'}}) + '\n';
+      const partialFull = JSON.stringify({type: 'user', origin: {kind: 'human'}, timestamp: new Date(Date.now() - 1000).toISOString(), message: {role: 'user', content: 'Completed after flush'}}) + '\n';
       const splitAt = Math.floor(partialFull.length / 2);
       appendFileSync(transcript, partialFull.slice(0, splitAt));
       const rPartial = readClaudeTranscript(transcript);
@@ -396,7 +345,7 @@ describe('Recollector 3.0.0: six lessons and robustness', () => {
       const rFlushed = readClaudeTranscript(transcript);
       assert.deepEqual(rFlushed.messages.map(m => m.text), ['Completed after flush']);
 
-      const shrunk = JSON.stringify({type: 'user', timestamp: new Date().toISOString(), message: {role: 'user', content: 'Fresh transcript after shrink'}}) + '\n';
+      const shrunk = JSON.stringify({type: 'user', origin: {kind: 'human'}, timestamp: new Date().toISOString(), message: {role: 'user', content: 'Fresh transcript after shrink'}}) + '\n';
       writeFileSync(transcript, shrunk);
       const r4 = readClaudeTranscript(transcript);
       assert.equal(r4.reset, true, 'must detect file shrink and reset offset to 0');
@@ -411,72 +360,36 @@ describe('Recollector 3.0.0: six lessons and robustness', () => {
     }
   });
 
-  it('Capture fix 5: only a session holding a lane in records/config.json records words; a non-holder session records nothing from its transcript or prompt', () => {
+  it('Capture fix 5: the mark decides in every session: a session no lane names saves what a person typed and nothing else, and a named one gets its lane', () => {
     writeFileSync(join(root, 'records', 'config.json'), JSON.stringify({
-      timezone: 'UTC',
-      tzLabel: 'UTC',
-      areas: ['general', 'release'],
-      mainBranches: ['main'],
-      lanes: {
-        core: {name: 'Core lane', holder: 'the lead (session_01HOLDERLEAD999)'},
-        side: {name: 'Side lane', holder: 'the Side lead'},
-      },
+      timezone: 'UTC', tzLabel: 'UTC', areas: ['general', 'release'], mainBranches: ['main'],
+      lanes: {core: {name: 'Core lane', holder: 'the lead (session_01HOLDERLEAD999)'}, side: {name: 'Side lane', holder: 'the Side lead'}},
     }, null, 2));
-    const cfg = loadConfig(root);
-
-    assert.equal(sessionCanCapture(cfg, {session_id: 'session_01WORKERJOB111'}), false);
-    assert.equal(sessionCanCapture(cfg, {}), false);
-    assert.equal(sessionCanCapture(cfg, {session_id: 'session_01HOLDERLEAD999'}), true);
-
-    const jobTranscript = join(root, 'job-session.jsonl');
-    const jobState = transcriptStatePath(jobTranscript);
-    const leadTranscript = join(root, 'lead-session.jsonl');
-    const leadState = transcriptStatePath(leadTranscript);
+    const cfg = loadConfig(root), states = [];
+    const session = (name, id, rows) => {
+      const file = join(root, `${name}.jsonl`);
+      states.push(transcriptStatePath(file));
+      writeFileSync(file, rows.map(r => JSON.stringify(r)).join('\n') + '\n');
+      runCli(root, ['hook', 'tool'], {input: JSON.stringify({tool_name: 'Bash', tool_input: {command: 'echo hi'}, transcript_path: file}), env: {CLAUDE_CODE_REMOTE_SESSION_ID: id}});
+    };
     try {
-      writeFileSync(jobTranscript, [
-        {type: 'user', timestamp: new Date(Date.now() - 4000).toISOString(), message: {role: 'user', content: 'You are W1, a worker session: implement the parser benchmark'}},
-        {type: 'queue-operation', operation: 'enqueue', content: 'Lead follow-up instruction to worker', timestamp: new Date(Date.now() - 3000).toISOString()},
-      ].map(r => JSON.stringify(r)).join('\n') + '\n');
-
-      for (const [sub, payload] of [
-        ['pre', {tool_name: 'Bash', tool_input: {command: 'echo hi'}, transcript_path: jobTranscript, session_id: 'local-uuid-1'}],
-        ['tool', {tool_name: 'Bash', tool_input: {command: 'echo hi'}, transcript_path: jobTranscript, session_id: 'local-uuid-1'}],
-        ['history', {tool_name: 'Read', tool_input: {file_path: 'README.md'}, transcript_path: jobTranscript, session_id: 'local-uuid-1'}],
-        ['send', {tool_name: 'SendUserFile', tool_input: {caption: 'done'}, transcript_path: jobTranscript, session_id: 'local-uuid-1'}],
-        ['stop', {transcript_path: jobTranscript, session_id: 'local-uuid-1'}],
-        ['prompt', {prompt: 'Worker brief prompt must not be recorded', transcript_path: jobTranscript, session_id: 'local-uuid-1'}],
-      ]) {
-        runCli(root, ['hook', sub], {
-          input: JSON.stringify(payload),
-          env: {CLAUDE_CODE_REMOTE_SESSION_ID: 'session_01WORKERJOB111'},
-        });
-      }
-      runCli(root, ['hook', 'pre'], {
-        input: JSON.stringify({tool_name: 'Read', tool_input: {file_path: 'README.md'}, transcript_path: jobTranscript, session_id: 'session_01OTHERWORKER'}),
-      });
-      runCli(root, ['hook', 'pre'], {
-        input: JSON.stringify({tool_name: 'Read', tool_input: {file_path: 'README.md'}, transcript_path: jobTranscript}),
-      });
-      assert.equal(loadWords(root, cfg).allEntries.length, 0, 'non-holder session must record nothing from transcript or prompt');
-      assert.equal(existsSync(jobState), false, 'non-holder session should not touch transcript cursor');
-
-      writeFileSync(leadTranscript, [
-        {type: 'queue-operation', operation: 'enqueue', content: 'Owner message in the lane-holding session', timestamp: new Date(Date.now() - 2000).toISOString()},
-      ].map(r => JSON.stringify(r)).join('\n') + '\n');
-      runCli(root, ['hook', 'pre'], {
-        input: JSON.stringify({tool_name: 'Read', tool_input: {file_path: 'README.md'}, transcript_path: leadTranscript, session_id: '550e8400-e29b-41d4-a716-446655440000'}),
-        env: {CLAUDE_CODE_REMOTE_SESSION_ID: 'session_01HOLDERLEAD999'},
-      });
-      const recorded = loadWords(root, cfg).allEntries;
-      assert.equal(recorded.length, 1);
-      assert.equal(recorded[0].quote, 'Owner message in the lane-holding session');
+      const at = new Date(Date.now() - 4000).toISOString();
+      session('job', 'cse_01WORKERJOB111', [
+        {type: 'user', uuid: 'u1', timestamp: at, origin: {kind: 'task-notification'}, promptSource: 'system', message: {content: 'You are W1, a worker session: implement the parser benchmark'}},
+        {type: 'user', uuid: 'u2', timestamp: at, message: {content: 'A headless brief with no mark at all'}},
+        {type: 'user', uuid: 'u3', timestamp: at, origin: {kind: 'human'}, message: {content: 'Typed by the person into the job'}},
+      ]);
+      session('lead', 'cse_01HOLDERLEAD999', [{type: 'user', uuid: 'u4', timestamp: at, origin: {kind: 'human'}, message: {content: 'Typed in the lane-holding session'}}]);
+      const got = loadWords(root, cfg).allEntries;
+      assert.deepEqual(got.map(e => [e.quote, e.lane]), [['Typed by the person into the job', ''], ['Typed in the lane-holding session', 'core']]);
     } finally {
-      rmSync(jobState, {force: true});
-      rmSync(leadState, {force: true});
+      for (const f of states) rmSync(f, {force: true});
     }
   });
 
-  it('Lesson 3: mail is built into core, --ask writes item directly under lock, and mail watch wakes immediately on asks offline', async () => {
+  it('Lesson 3: with mail on, --ask writes item directly under lock, and mail watch wakes immediately on asks offline', async () => {
+    const cfgFile = join(root, 'records', 'config.json');
+    writeFileSync(cfgFile, JSON.stringify({...(existsSync(cfgFile) ? JSON.parse(readFileSync(cfgFile, 'utf8')) : {}), plugins: ['mail']}, null, 2));
     const send1 = runCli(root, ['mail', 'send', 'lead', 'Need approval on icon size', '--from', 'worker-a', '--ask', '--body', 'Should the icon stay 256px?']).stdout;
     assert.match(send1, /sent mail\/lead\//);
     assert.match(send1, /ask opened ask-from-worker-a-need-approval-on-icon-size/);
@@ -508,8 +421,8 @@ describe('Recollector 3.0.0: six lessons and robustness', () => {
   });
 
   it('Lesson 4: board scopes to caller lane or holder, summarizes others in one line, and keeps compact board <= 4096 B', () => {
-    runCli(root, ['lane', 'codec', '--name', 'Codec lane', '--holder', 'lead-codec']);
-    runCli(root, ['lane', 'sync', '--name', 'Sync lane', '--holder', 'lead-sync']);
+    runCli(root, ['board', 'codec', '--name', 'Codec lane', '--holder', 'lead-codec']);
+    runCli(root, ['board', 'sync', '--name', 'Sync lane', '--holder', 'lead-sync']);
 
     runCli(root, ['item', 'open', 'Codec benchmark fix', '--lane', 'codec', '--status', 'running', '--holder', 'alice', '--next', 'Verify decode speed']);
     for (let i = 1; i <= 30; i++) {
@@ -519,9 +432,9 @@ describe('Recollector 3.0.0: six lessons and robustness', () => {
     const codecBoard = runCli(root, ['board', 'codec']).stdout;
     assert.match(codecBoard, /Codec benchmark fix/);
     assert.doesNotMatch(codecBoard, /Sync background task/);
-    assert.match(codecBoard, /Other lanes: 30 open items \(recollector now\)\./);
+    assert.match(codecBoard, /Other lanes: 30 open items \(recollector board\)\./);
 
-    const codecCompact = runCli(root, ['board', 'codec', '--compact']).stdout;
+    const codecCompact = runCli(root, ['board', 'codec']).stdout;
     assert.ok(Buffer.byteLength(codecCompact) <= 4096, `compact board exceeded 4096 B: ${Buffer.byteLength(codecCompact)} B`);
     assert.match(codecCompact, /Codec benchmark fix/);
 
@@ -529,12 +442,12 @@ describe('Recollector 3.0.0: six lessons and robustness', () => {
     assert.match(aliceBoard, /holder alice/);
     assert.match(aliceBoard, /Codec benchmark fix/);
     assert.doesNotMatch(aliceBoard, /Sync background task/);
-    assert.match(aliceBoard, /Other holders: 30 open items \(recollector now\)\./);
+    assert.match(aliceBoard, /Other holders: 30 open items \(recollector board\)\./);
   });
 
   it('Lesson 5: decide --into and procedure auto-archive carried-whole decisions, --supersedes resolves archived ones, and fromArchive never resurrects them', async () => {
-    const cite1 = /recorded (\S+)/.exec(runCli(root, ['word', 'Never publish a release without running smoke tests first']).stdout)[1];
-    runCli(root, ['procedure', '--title', 'Release', '--when', 'release', '--body', '1. Build artifacts.\n2. Tag release.']);
+    const cite1 = /recorded (\S+)/.exec(runCli(root, ['save', 'Never publish a release without running smoke tests first']).stdout)[1];
+    runCli(root, ['decide', '--procedure', '--title', 'Release', '--when', 'release', '--body', '1. Build artifacts.\n2. Tag release.']);
 
     const decOut = runCli(root, ['decide', 'Never publish a release without running smoke tests first', '--words', cite1, '--into', 'release']).stdout;
     assert.match(decOut, /step 3 of procedure release holds it/);
@@ -547,44 +460,44 @@ describe('Recollector 3.0.0: six lessons and robustness', () => {
     const restored = await fromArchive(root, cfg, 'publish release without running smoke tests first');
     assert.equal(restored.length, 0, 'must not resurrect decision carried whole by live procedure');
 
-    const cite2 = /recorded (\S+)/.exec(runCli(root, ['word', 'Run both smoke tests and checksum checks before publishing a release']).stdout)[1];
+    const cite2 = /recorded (\S+)/.exec(runCli(root, ['save', 'Run both smoke tests and checksum checks before publishing a release']).stdout)[1];
     const supOut = runCli(root, ['decide', 'Run smoke tests and checksum checks before publishing a release', '--words', cite2, '--supersedes', 'never-publish-a-release-without-running-smoke-tests-first']).stdout;
     assert.match(supOut, /step 3 of procedure release holds it/);
     const procAfter = readFileSync(join(root, 'records', 'procedures', 'release.md'), 'utf8');
     assert.match(procAfter, new RegExp(`^3\\. Run smoke tests and checksum checks before publishing a release\\. \\(${cite2}\\)$`, 'm'));
     assert.doesNotMatch(procAfter, /Never publish a release without running smoke tests first/);
 
-    const cite3 = /recorded (\S+)/.exec(runCli(root, ['word', 'Always verify SHA256 sums after uploading release binaries']).stdout)[1];
+    const cite3 = /recorded (\S+)/.exec(runCli(root, ['save', 'Always verify SHA256 sums after uploading release binaries']).stdout)[1];
     runCli(root, ['decide', 'Always verify SHA256 sums after uploading release binaries', '--name', 'verify-sha-sums', '--words', cite3]);
     assert.ok(existsSync(join(root, 'records', 'decisions', 'verify-sha-sums.md')));
-    const procUp = runCli(root, ['procedure', 'update', 'release', '--body', `1. Build artifacts.\n2. Tag release.\n3. Run smoke tests and checksum checks before publishing a release. (${cite2})\n4. Always verify SHA256 sums after uploading release binaries. (${cite3})`]).stdout;
+    const procUp = runCli(root, ['decide', '--procedure', 'update', 'release', '--body', `1. Build artifacts.\n2. Tag release.\n3. Run smoke tests and checksum checks before publishing a release. (${cite2})\n4. Always verify SHA256 sums after uploading release binaries. (${cite3})`]).stdout;
     assert.match(procUp, /archived decision verify-sha-sums \(carried whole by procedure release step 4\)/);
     assert.ok(!existsSync(join(root, 'records', 'decisions', 'verify-sha-sums.md')));
 
-    assert.ok(Array.isArray(burn(root, cfg).found));
-    assert.ok(Array.isArray(sizeLines(root, cfg)));
   });
 
   it('Lesson 6: every write command refuses invented time flags, and check flags future timestamps across all record types', () => {
-    const cite = /recorded (\S+)/.exec(runCli(root, ['word', 'Baseline rule text']).stdout)[1];
+    const cite = /recorded (\S+)/.exec(runCli(root, ['save', 'Baseline rule text']).stdout)[1];
     runCli(root, ['item', 'open', 'Clock item', '--holder', 'lead']);
-    runCli(root, ['procedure', '--title', 'Clock proc', '--when', 'clock', '--body', '1. Check clock.']);
+    runCli(root, ['decide', '--procedure', '--title', 'Clock proc', '--when', 'clock', '--body', '1. Check clock.']);
     git(root, ['add', '-A']);
     git(root, ['commit', '-qm', 'base']);
+    const mailCfg = join(root, 'records', 'config.json');
+    writeFileSync(mailCfg, JSON.stringify({...(existsSync(mailCfg) ? JSON.parse(readFileSync(mailCfg, 'utf8')) : {}), plugins: ['mail']}, null, 2));
     const sha = git(root, ['rev-parse', 'HEAD']).trim();
 
     const badWrites = [
-      ['word', '--time', '2026-01-01 00:00 UTC', 'nope'],
-      ['word', '--date', '2026-01-01', 'nope'],
-      ['word', '--timestamp', '2026-01-01', 'nope'],
-      ['note', cite, 'a note', '--updated', '2026-01-01'],
+      ['save', '--time', '2026-01-01 00:00 UTC', 'nope'],
+      ['save', '--date', '2026-01-01', 'nope'],
+      ['save', '--timestamp', '2026-01-01', 'nope'],
+      ['save', '--note', cite, 'a note', '--updated', '2026-01-01'],
       ['decide', 'A decision', '--words', cite, '--time', '2026-01-01'],
       ['item', 'open', 'Bad time item', '--date', '2026-01-01'],
       ['item', 'update', 'clock-item', '--updated', '2026-01-01'],
-      ['procedure', 'update', 'clock-proc', '--timestamp', '2026-01-01', '--note', 'x'],
-      ['job', 'open', 'Bad time job', '--holder', 'lead', '--time', '2026-01-01'],
-      ['park', 'Old topic', '--match', 'old', '--words', cite, '--date', '2026-01-01'],
-      ['shipped', 'v1.0', '--commit', sha, '--home', 'main', '--time', '2026-01-01'],
+      ['decide', '--procedure', 'update', 'clock-proc', '--timestamp', '2026-01-01', '--note', 'x'],
+      ['item', 'job', 'Bad time job', '--holder', 'lead', '--time', '2026-01-01'],
+      ['item', 'park', 'Old topic', '--match', 'old', '--words', cite, '--date', '2026-01-01'],
+      ['ship', 'v1.0', '--commit', sha, '--home', 'main', '--time', '2026-01-01'],
       ['mail', 'send', 'lead', 'Subj', '--from', 'w1', '--sent', '2026-01-01', '--body', 'hi'],
     ];
     for (const args of badWrites) {
@@ -615,11 +528,13 @@ describe('Recollector 3.0.0: six lessons and robustness', () => {
     runCli(root, ['item', 'open', 'Offline proof task', '--holder', 'lead']);
     const doneOut = runCli(root, ['item', 'done', 'offline-proof-task', '--outcome', 'committed locally', '--proof', `commit:${headSha}@main`]).stdout;
     assert.match(doneOut, /closed work item offline-proof-task/);
-    const shipOut = runCli(root, ['shipped', 'Local build', '--commit', headSha, '--home', 'main']).stdout;
+    const shipOut = runCli(root, ['ship', 'Local build', '--commit', headSha, '--home', 'main']).stdout;
     assert.match(shipOut, /is on main/);
+    const cfgFile = join(root, 'records', 'config.json');
+    writeFileSync(cfgFile, JSON.stringify({...(existsSync(cfgFile) ? JSON.parse(readFileSync(cfgFile, 'utf8')) : {}), plugins: ['reconcile']}, null, 2));
     const recOut = runCli(root, ['reconcile']).stdout;
     assert.equal(typeof recOut, 'string');
-    const pushErr = runCli(root, ['push'], {expectFail: true}).stderr;
+    const pushErr = runCli(root, ['sync'], {expectFail: true}).stderr;
     assert.match(pushErr, /no git remote/i);
 
     mkdirSync(join(root, 'records', 'decisions'), {recursive: true});
@@ -628,7 +543,6 @@ describe('Recollector 3.0.0: six lessons and robustness', () => {
     writeFileSync(join(root, 'records', 'decisions', 'broken-dec.md'), 'not front matter at all\n');
     writeFileSync(join(root, 'records', 'work', 'conflict-item.md'), '---\nid: conflict-item\ntitle: Conflicted\nstatus: open\n---\n<<<<<<< HEAD\na\n=======\nb\n>>>>>>> other\n');
     writeFileSync(join(root, 'records', 'watches.json'), '{broken json');
-    writeFileSync(join(root, 'records', 'workers.json'), '{broken workers');
     writeFileSync(join(root, 'records', 'parked', 'broken-park.md'), 'missing front matter');
     writeFileSync(join(root, 'records', 'runs', '2026-12-21.jsonl'), '{"id":"ok","name":"x"}\n{corrupt line\n');
 
@@ -636,15 +550,13 @@ describe('Recollector 3.0.0: six lessons and robustness', () => {
     assert.match(checkOut, /broken-dec\.md/);
     assert.match(checkOut, /conflict markers/);
     assert.match(checkOut, /watches\.json/);
-    assert.match(checkOut, /workers\.json/);
     assert.match(checkOut, /broken-park\.md/);
     assert.match(checkOut, /2026-12-21\.jsonl/);
 
-    assert.match(runCli(root, ['now']).stdout, /CORRUPT RECORDS/);
+    assert.match(runCli(root, ['board', '--full']).stdout, /CORRUPT RECORDS/);
     assert.match(runCli(root, ['board']).stdout, /BOARD:/);
-    assert.match(runCli(root, ['brief', 'conflicted']).stdout, /brief "conflicted"/);
-    assert.match(runCli(root, ['before', 'Checking draft with corrupt files']).stdout, /PASS/);
-    assert.equal(runCli(root, ['burn']).status, 0);
+    assert.match(runCli(root, ['about', 'conflicted']).stdout, /about "conflicted"/);
+    assert.match(runCli(root, ['check', 'Checking draft with corrupt files']).stdout, /PASS/);
     assert.match(runCli(root, ['watch', 'list']).stdout, /No watches recorded/i);
     assert.equal(loadDecisions(root, loadConfig(root)).parseErrors.length, 1);
   });
@@ -657,7 +569,7 @@ describe('Recollector 3.0.0: six lessons and robustness', () => {
       git(bare, ['init', '-q', '--bare', '-b', 'main']);
       git(root, ['remote', 'add', 'origin', bare]);
       runCli(root, ['item', 'open', 'Shared work item', '--holder', 'lead', '--next', 'Initial step']);
-      runCli(root, ['render']);
+      runCli(root, ['sync', '--local']);
       git(root, ['add', '-A']);
       git(root, ['commit', '-qm', 'seed']);
       git(root, ['push', '-q', '-u', 'origin', 'main']);
@@ -668,18 +580,18 @@ describe('Recollector 3.0.0: six lessons and robustness', () => {
       runCli(cloneB, ['init']);
 
       runCli(cloneA, ['item', 'update', 'shared-work-item', '--note', 'Agent A ran step 1']);
-      runCli(cloneA, ['word', 'Agent A captured owner quote alpha']);
+      runCli(cloneA, ['save', 'Agent A captured owner quote alpha']);
       runCli(cloneA, ['watch', 'add', 'watch-a', '--at', '09:00', '--every', '1d', '--do', 'Duty A']);
       git(cloneA, ['add', '-A']);
       git(cloneA, ['commit', '-qm', 'agent A updates']);
-      runCli(cloneA, ['push']);
+      runCli(cloneA, ['sync']);
 
       runCli(cloneB, ['item', 'update', 'shared-work-item', '--note', 'Agent B ran step 2']);
-      runCli(cloneB, ['word', 'Agent B captured owner quote beta']);
+      runCli(cloneB, ['save', 'Agent B captured owner quote beta']);
       runCli(cloneB, ['watch', 'add', 'watch-b', '--at', '10:00', '--every', '1d', '--do', 'Duty B']);
       git(cloneB, ['add', '-A']);
       git(cloneB, ['commit', '-qm', 'agent B updates']);
-      runCli(cloneB, ['push']);
+      runCli(cloneB, ['sync']);
 
       git(cloneA, ['pull', '-q', 'origin', 'main']);
       const mergedItem = readFileSync(join(cloneA, 'records', 'work', 'shared-work-item.md'), 'utf8');
@@ -697,5 +609,20 @@ describe('Recollector 3.0.0: six lessons and robustness', () => {
       rmSync(cloneA, {recursive: true, force: true});
       rmSync(cloneB, {recursive: true, force: true});
     }
+  });
+});
+
+describe('a Bash command detached with a bare &', () => {
+  it('gets a notice, and redirections, && and run_in_background do not', async () => {
+    const {detachNotice} = await import('./plugins/claude-code.mjs');
+    const bash = (command, extra = {}) => ({tool_name: 'Bash', tool_input: {command, ...extra}});
+    assert.match(detachNotice(bash('node tool/recollector.mjs watch x > /dev/null 2>&1 & echo')), /^DETACHED/);
+    assert.match(detachNotice(bash('sleep 100 &')), /^DETACHED/);
+    assert.match(detachNotice(bash('server --port 1 &\nwait')), /^DETACHED/);
+    assert.equal(detachNotice(bash('make 2>&1 | tail -5')), '');
+    assert.equal(detachNotice(bash('a && b &> log')), '');
+    assert.equal(detachNotice(bash("grep 'a & b' file")), '');
+    assert.equal(detachNotice(bash('sleep 100 &', {run_in_background: true})), '');
+    assert.equal(detachNotice({tool_name: 'Read', tool_input: {}}), '');
   });
 });

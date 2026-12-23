@@ -54,10 +54,11 @@ describe('Recollector 2.0 item 6b: recollector land check|push', () => {
     root = mkdtempSync(join(tmpdir(), 'recollector2-land-test-'));
     bare = mkdtempSync(join(tmpdir(), 'recollector2-land-bare-'));
     scratch = mkdtempSync(join(tmpdir(), 'recollector2-land-scratch-'));
-    runCli(root, ['init', '--no-billing-guard']);
+    runCli(root, ['init']);
     mkdirSync(join(root, 'src'), {recursive: true});
     writeFileSync(join(root, 'src', 'index.js'), 'export const value = 1;\n');
     writeFileSync(join(root, 'records', 'config.json'), JSON.stringify({
+      plugins: ['deliver'],
       timezone: 'UTC',
       tzLabel: 'UTC',
       mainBranches: ['main'],
@@ -128,6 +129,7 @@ describe('Recollector 2.0 item 6b: recollector land check|push', () => {
     const flakyScript = `const fs=require('fs'); const p=${JSON.stringify(flakyCountFile)}; const n=(fs.existsSync(p)?Number(fs.readFileSync(p,'utf8')):0)+1; fs.writeFileSync(p,String(n)); if(n===1){console.error('transient timeout'); process.exit(1);} console.log('passed on retry');`;
 
     writeFileSync(join(root, 'records', 'config.json'), JSON.stringify({
+      plugins: ['deliver'],
       timezone: 'UTC',
       tzLabel: 'UTC',
       mainBranches: ['main'],
@@ -155,6 +157,7 @@ describe('Recollector 2.0 item 6b: recollector land check|push', () => {
     const alwaysFailCount = join(scratch, 'always-fail.count');
     const bumpAndFail = f => `${JSON.stringify(process.execPath)} -e ${JSON.stringify(`const fs=require('fs'); const p=${JSON.stringify(f)}; const n=(fs.existsSync(p)?Number(fs.readFileSync(p,'utf8')):0)+1; fs.writeFileSync(p,String(n)); process.exit(1);`)}`;
     writeFileSync(join(root, 'records', 'config.json'), JSON.stringify({
+      plugins: ['deliver'],
       timezone: 'UTC',
       tzLabel: 'UTC',
       mainBranches: ['main'],
@@ -180,6 +183,7 @@ describe('Recollector 2.0 item 6b: recollector land check|push', () => {
     const c2File = join(scratch, 'fail2.count');
 
     writeFileSync(join(root, 'records', 'config.json'), JSON.stringify({
+      plugins: ['deliver'],
       timezone: 'UTC',
       tzLabel: 'UTC',
       mainBranches: ['main'],
@@ -209,6 +213,7 @@ describe('Recollector 2.0 item 6b: recollector land check|push', () => {
     const bump = `${JSON.stringify(process.execPath)} -e ${JSON.stringify(`const fs=require('fs'); const p=${JSON.stringify(runCountFile)}; const n=(fs.existsSync(p)?Number(fs.readFileSync(p,'utf8')):0)+1; fs.writeFileSync(p,String(n)); console.log('run '+n);`)}`;
 
     writeFileSync(join(root, 'records', 'config.json'), JSON.stringify({
+      plugins: ['deliver'],
       timezone: 'UTC',
       tzLabel: 'UTC',
       mainBranches: ['main'],
@@ -232,6 +237,7 @@ describe('Recollector 2.0 item 6b: recollector land check|push', () => {
     const releaseFile = join(scratch, 'slow.release');
     const slowScript = `const fs=require('fs'); fs.writeFileSync(${JSON.stringify(readyFile)},'1'); const t=setInterval(()=>{if(fs.existsSync(${JSON.stringify(releaseFile)})){clearInterval(t);process.exit(0);}},30);`;
     writeFileSync(join(root, 'records', 'config.json'), JSON.stringify({
+      plugins: ['deliver'],
       timezone: 'UTC',
       tzLabel: 'UTC',
       mainBranches: ['main'],
@@ -266,6 +272,7 @@ describe('Recollector 2.0 item 6b: recollector land check|push', () => {
     assert.match(behind.stderr, /moved/i);
 
     writeFileSync(join(root, 'records', 'config.json'), JSON.stringify({
+      plugins: ['deliver'],
       timezone: 'UTC',
       tzLabel: 'UTC',
       mainBranches: ['main'],

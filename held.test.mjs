@@ -53,7 +53,7 @@ describe('held', () => {
   it('keeps completed item cites held in landed.tsv, ignores archived/backlog/import cites, and surfaces unheld orders + OWED rules in brief and hook prompt', () => {
     const root = mkdtempSync(join(tmpdir(), 'recollector2-held-test-'));
     try {
-      runCli(root, ['init', '--no-billing-guard']);
+      runCli(root, ['init']);
       const today = new Date().toISOString().slice(0, 10);
       const wDir = join(root, 'records', 'words');
       mkdirSync(wDir, {recursive: true});
@@ -78,17 +78,17 @@ describe('held', () => {
         `---\nid: old-draft\ntitle: Archived draft\nstatus: superseded\nwords: ${citeArch}\n---\n`);
 
       runCli(root, ['decide', 'Privacy page covers both audio and video apps', '--name', 'privacy-both-apps', '--words', citeSpec, '--spec', 'media-site']);
-      const briefSpec = runCli(root, ['brief', 'privacy', 'audio', 'video']).stdout;
+      const briefSpec = runCli(root, ['about', 'privacy', 'audio', 'video']).stdout;
       assert.match(briefSpec, /Privacy page covers both audio and video apps \[privacy-both-apps,[^\]]*OWED: no test checks it yet\]/);
 
-      const ordersOut = runCli(root, ['orders']).stdout;
+      const ordersOut = runCli(root, ['about', '--orders']).stdout;
       assert.match(ordersOut, /ORDERS NOBODY HOLDS \(1,/);
       assert.match(ordersOut, new RegExp(citeOrder));
       assert.doesNotMatch(ordersOut, /legacy demo|deploy the widget|old draft/);
 
       runCli(root, ['item', 'open', 'Toolkit 2.0 release build', '--name', 'toolkit-2-0-build', '--status', 'running', '--holder', 'worker-a', '--next', 'Finish 2.0 branch']);
-      runCli(root, ['procedure', '--title', 'Publish new toolkit version', '--when', 'new toolkit version publish', '--body', '1. Publish the new toolkit version.\n']);
-      const briefB2 = runCli(root, ['brief', 'new', 'toolkit', 'version', 'publish']).stdout;
+      runCli(root, ['decide', '--procedure', '--title', 'Publish new toolkit version', '--when', 'new toolkit version publish', '--body', '1. Publish the new toolkit version.\n']);
+      const briefB2 = runCli(root, ['about', 'new', 'toolkit', 'version', 'publish']).stdout;
       assert.match(briefB2, /ORDERS NOBODY HOLDS ON THIS[\s\S]*finalise toolkit 2\.0 and publish/);
       assert.match(briefB2, /\[WORK running\] toolkit-2-0-build/);
 

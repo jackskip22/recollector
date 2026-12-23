@@ -1,5 +1,65 @@
 # Changelog
 
+## 4.0.0 (2026-12-23)
+
+Smaller, and built so that work cannot get lost. Every piece below is something that really went missing.
+
+What would be forgotten comes first
+
+- `board` opens with what the person asked for and nobody finished. Work that was built and never went out is at the top,
+  with its branch and how long it has waited. While an agent works it is told the first one again, once in three hours.
+- An order no record holds is named by the person's own words. `item open` links a new item to the order behind it.
+- Files the person sent that no record names, and commits that only this machine has.
+- `ship "<what>" --to-person` writes down what the person was handed. In Claude Code a sent file is written down by itself.
+  A question whether they did it is stopped by `check`.
+- `sync` puts back what a merge dropped, and two syncs in one checkout wait for each other. An item closed on one machine and
+  changed on another stays open and is named, instead of stopping every later sync. Where two machines set one field of an
+  item, or rename it, or open the same one, the log keeps what the other wrote.
+- A session starts with one text that fits what Claude Code shows, the unfinished orders in its first lines. Before, a large
+  project's start was cut to its first two thousand characters.
+
+Eight commands
+
+- `save`, `about`, `decide`, `item`, `board`, `ship`, `check`, `sync`. An old name says its new one.
+- `word` and `note` are `save`. `brief`, `history`, `spec`, `settled`, `parked`, `owed`, `orders` and `procedures` are
+  `about`. `procedure` is `decide --procedure`. `job`, `jobs`, `park` and `unpark` are `item`. `lane`, `now` and `today` are
+  `board`. `shipped` and `deploy-notes` are `ship`. `before` is `check <draft>`. `push` is `sync`, `render` is
+  `sync --local` and `tidy` is `sync --tidy`. `session-start` is `watch start`.
+- `burn`, `health`, `budgets`, `integrator` and `worker` are gone, and with them the lists of workers, idle and silent.
+- After an update run `npx recollector init` once: it renews the section in `AGENTS.md`.
+
+Plug-ins
+
+- A plug-in of your own is one file named in `records/config.json`. It adds commands, and lines at the start of a session,
+  before a command, after it and on the board.
+- `walls` is new and on by default: a site that refuses your machines is remembered and named before the next try.
+- Plug-in `texts`: the words of an app in several languages beside one main version, with a sheet of only what a translator has to do.
+- `mail`, `reconcile` and `deliver` are off until `plugins` lists them. A `mail` block also turns mail on.
+- No rule of one team is built in. `before`, `rules` and `platforms` come from `records/config.json`, and the billing guard
+  only from `init --billing-guard`.
+
+Every word of the person is saved
+
+- In every session: the transcript's own mark of who typed a message decides. Messages sent while an agent works are read
+  too. Words have a lock of their own, held for one line, so no other command delays them.
+- Start, compaction and stop say how many typed messages are missing, with the command that puts them back.
+- `decide` first shows every word of the person on the topic, newest first, and the live decisions on it.
+
+Fewer and better reminders
+
+- A decision comes up only when it is plainly the subject, once a session, in one line.
+- A step that names a script comes up when that script runs, whatever procedure it stands in.
+- `check` says why it stopped in its first line. `item open` ends with the file it saved.
+- An option a command does not have stops it before anything is done. `watch add` takes one day: `--on 2027-01-18 --at 09:00`.
+- `<command> --help` prints that command's own options.
+- `init --claude-code` installs every hook, so a procedure comes up when its command runs. Before, that needed `--all`.
+- `decide --supersedes` rewrites only the step that said the old rule, not another one that cites the same message.
+
+Faster
+
+- No command holds the records while it talks to a server. A shallow clone is never deepened.
+- `reconcile` runs once at a time, stops after four minutes, and fetches by name only the branches it needs.
+
 ## 3.0.2 (2026-12-21)
 
 - The board names finished work that has not landed from every lane, this lane first: returned, filed, ready, landing or
@@ -135,8 +195,8 @@ uses. Every rule the owner gave for the job is a step of it, and a step the pers
   `procedures.mjs`). Before a command, the procedure that owns the tool it runs (`on:`) prints in full, once an hour.
   Before a message or job handed to a helper, and on the owner's message, the procedure whose `when:` terms the words
   say prints in full, once in ten minutes, with the others named. Before, only product and platform names reached the
-  hook, so a message about "Neon lanes" and "Gemini quota" never showed the procedure whose step said "no reserve".
-- `when:` terms match their plurals and a hyphen for a space ("Neon lanes" says "lane", "anti-gravity" says
+  hook, so a message about "test lanes" and "model quota" never showed the procedure whose step said "no reserve".
+- `when:` terms match their plurals and a hyphen for a space ("test lanes" says "lane", "anti-gravity" says
   "anti gravity"), and never inside another word.
 - A command's here-document text is not matched: it is a file's content, not a tool being run.
 - Procedures carry one `owner:` (`procedure --owner WHO`), printed with the procedure. `today` lists **PROCEDURES WRITTEN
@@ -161,8 +221,8 @@ uses. Every rule the owner gave for the job is a step of it, and a step the pers
   file by hand.
 
 - `today` opens with the record's health. Past a limit it reads **RECORD OUT OF HAND** with the counts (open with no
-  holder, branches no record holds, backlog, past due) and the fix: send an integrator (Opus medium; Sonnet medium if
-  it is not urgent) with the brief from `recollector integrator`. Under the limits it reads **RECORD HEALTHY** in one
+  holder, branches no record holds, backlog, past due) and the fix: send an integrator
+  with the brief from `recollector integrator`. Under the limits it reads **RECORD HEALTHY** in one
   line. Limits live in `records/config.json` under `health`. It refuses nothing.
 - `today` lists the person's words older than 7 days: open items whose newest cited word from the owner is over a week old, the
   ones that wait on the owner first. Newer words or the live product may have overtaken them; the newer one wins, and the
@@ -170,7 +230,7 @@ uses. Every rule the owner gave for the job is a step of it, and a step the pers
 - `recollector integrator` prints a ready brief for the integrator: the counts, its work in order, and the overtaken
   records to check.
 - `history` prints a procedure in full under its own topic even when another topic named it under "Also for". Work on
-  "Watercolor for iOS" named the Apple procedure under Watercolor, so the iOS apps' topic printed another procedure and
+  "Paint for iOS" named the Apple procedure under Paint, so the iOS apps' topic printed another procedure and
   its Firebase device step never came up.
 - Landed is not done. `item done` on a landing alone (an outcome that starts `Landed on`, or proof that is only
   `commit:` lines) keeps the item open as `landed, not done` and prints its next. It closes with
@@ -200,7 +260,7 @@ uses. Every rule the owner gave for the job is a step of it, and a step the pers
     holds and no `handover/dispositions.tsv` line names, keep it open with status `closing` and print what it waits on.
     `item decline <id> --note "<why>"` drops a piece by name, and a dispositions line drops a branch by name.
   - `tidy` removes closed items only. Nothing unfinished, ideas and parked items included, goes to `records/backlog.md`
-    any more. On 1 Dec it had moved the slim Watercolor job there after 3 idle days, and nothing read it again.
+    any more. On 1 Dec it had moved a small job there after 3 idle days, and nothing read it again.
   - `health` counts open items with no owner in place of idea items among the work.
   - `today` (and so the prompt hook) prints **STARTED WORK NO RECORD HOLDS**: every branch with a commit in
     `incoming.branchDays` (30) days, any prefix, mailed or not, that no home holds (merged, or its tip's subject or its
@@ -246,7 +306,7 @@ uses. Every rule the owner gave for the job is a step of it, and a step the pers
   prints the history as facts: the owner's newest words on it, the last landed and shipped rows, and the open items closest to
   the work, each with the newest problem in its log. Once in ten minutes a topic. `recollector history <text>` prints
   the same. The lead's records hook now runs it on the owner's messages and on Bash, Write, Edit and tool calls. On 12 Dec the
-  lead restarted finished Opus Converter work. On 14 Dec iOS work went on for days without the Firebase device runs the
+  lead restarted finished converter work. On 14 Dec iOS work went on for days without the Firebase device runs the
   team had already done, because no hook ever put the Apple procedure in front of the owner. It refuses nothing.
   handover/tools/records-hook.sh runs it on `pre` and `prompt` (`recollector hook history`), and the pre matcher adds
   Write, Edit and MultiEdit, only for this.

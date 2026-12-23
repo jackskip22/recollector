@@ -3,10 +3,9 @@ import {constants as osConstants} from 'node:os';
 import {appendFileSync, existsSync, mkdirSync, readdirSync, readFileSync, statSync, writeFileSync} from 'node:fs';
 import {dirname, join, relative, resolve} from 'node:path';
 import {
-  CLOSED_STATUSES, cleanBranchRef, clip, escRegex, fail, formatAge, gitTry, hasGitRemote,
-  latestItemTimestamp, matchesHolder, nowInZone, optionText, parseList, parseTimestamp, posix,
-  readMyLane, redactKeys, rejectInventedTimeFlags, shortStamp, slugify, stampMs, statusKind,
-  withRecordsLock, writeFileAtomic,
+  cleanBranchRef, clip, isValidYmd, escRegex, fail, gitTry, hasGitRemote,
+  nowInZone, optionText, parseList, parseTimestamp, posix,
+  readMyLane, redactKeys, rejectInventedTimeFlags, shortStamp, slugify, stampMs, withRecordsLock, writeFileAtomic,
 } from './core.mjs';
 import {ensureMergeDriver} from './merge-item.mjs';
 
@@ -16,9 +15,6 @@ const ANSI_RE = /\x1b\[[0-9;?]*[A-Za-z]|\x1b\][^\x07\x1b]*(?:\x07|\x1b\\)/g;
 const VERDICT_RE = /^(?:PASS|FAIL|FAULT|ok|not ok)(?:\b|[:\s-]|$)/;
 const URL_RE = /https?:\/\/[^\s"'<>)\]]+/g;
 const HEX_ONLY_RE = /^[0-9a-f]{7,40}$/;
-const DEFAULT_SILENT_HOURS = 6;
-const DEFAULT_BRANCH_SILENT_MINUTES = 60;
-const MAX_GIT_SUBJECT_READS = 25;
 const GENERIC_HOLDERS = new Set(['lead', 'the lead', 'owner', 'the owner', 'outside-worker', 'unassigned', 'worker', 'agent', 'nobody', 'none', 'person', 'the person']);
 const GENERIC_TAGS = new Set([
   'packet', 'owner', 'promise', 'parked', 'idea', 'running', 'queued', 'blocked', 'waiting', 'done', 'declined', 'superseded',
@@ -577,8 +573,6 @@ export function compileTokenMatcher(tokens) {
   return text => Boolean(text) && re.test(String(text));
 }
 
-export const textMatchesTokens = (text, tokens) => compileTokenMatcher(tokens)(text);
-
 function parsePollMs(raw, fallbackMs) {
   if (raw === undefined || raw === null || raw === '' || raw === true) return fallbackMs;
   const s = String(raw).trim().toLowerCase();
@@ -616,7 +610,7 @@ function checkSingleWatch(root, cfg, w, {fetch = false} = {}) {
   if (w.kind === 'time') {
     const now = Date.now();
     if (now < w.baseline) return null;
-    return {watch: w, detail: `due ${nowInZone(cfg, new Date(w.baseline)).stamp}: ${w.do}`, updatedWatch: {...w, baseline: nextDueMs(cfg, w.target, w.every, now)}};
+    return {watch: w, detail: `due ${nowInZone(cfg, new Date(w.baseline)).stamp}: ${w.do}`, updatedWatch: w.every ? {...w, baseline: nextDueMs(cfg, w.target, w.every, now)} : {...w, over: true}};
   }
   if (w.kind === 'mail') {
     const entries = listMailEntries(root, cfg, {dir: w.target, fetch}), prev = new Set(Array.isArray(w.baseline) ? w.baseline : []);
@@ -686,7 +680,7 @@ export function sessionStartLines(root, cfg, {fetch = false, laneId = '', holder
   const watches = scope ? allWatches.filter(w => watchBelongsTo(w, scope)) : allWatches;
   const otherWatches = scope ? allWatches.length - watches.length : 0;
   const handledRunIds = new Set();
-  let rearmed = 0;
+  const rearmed = [];
   for (const w of watches) {
     if (w.kind !== 'run') continue;
     const run = findRun(root, cfg, w.target);
@@ -703,10 +697,10 @@ export function sessionStartLines(root, cfg, {fetch = false, laneId = '', holder
     if (w.kind === 'run') continue;
     const hit = checkSingleWatch(root, cfg, w, {fetch});
     if (hit) lines.push(w.kind === 'time' ? `DUE ${w.name}: ${hit.detail}` : `WATCH ${w.name} (${w.kind} ${w.target}): MOVED — ${hit.detail}`);
-    else { rearmed++; lines.push(`WATCH ${w.name}: re-armed (${w.kind} ${w.target})`); }
+    else rearmed.push(w.name);
   }
   if (otherWatches > 0) lines.push(`Other watches: ${otherWatches} (recollector watch list --all)`);
-  if (rearmed > 0) lines.push('Watches re-armed: run `recollector watch` to wait for changes.');
+  if (rearmed.length) lines.push(`Watches re-armed (${rearmed.length}): ${clip(rearmed.join(', '), 200)}. Run \`recollector watch\` to wait for changes.`);
   return lines;
 }
 
@@ -718,108 +712,22 @@ export function cmdSessionStart(root, cfg, flags = {}) {
   for (const l of lines) console.log(l);
 }
 
-const matchGlobSimple = (pattern, text) => new RegExp('^' + String(pattern || '').replace(/[.+^$${}()|[\]\\]/g, '\\$&').replace(/\*/g, '.*').replace(/\?/g, '.') + '$', 'i').test(String(text || ''));
-const isBranchWorkItem = w => parseList(w.meta?.branches).length > 0 || /\([a-z0-9_-]+\/[a-z0-9._-]+\)/i.test(String(w.title || ''));
-
-function itemSilentThresholdMs(w, holder, cfg, defaultSilentMs, branchSilentMs) {
-  if (isBranchWorkItem(w)) return branchSilentMs;
-  if (cfg.holders) {
-    for (const p of cfg.holders.patterns || []) {
-      if (matchGlobSimple(p.match, holder) || matchGlobSimple(p.match, slugify(holder, 48))) return p.cadenceMs;
-    }
-    if (Number.isFinite(cfg.holders.agentCadenceMs) && cfg.holders.agentCadenceMs > 0) return cfg.holders.agentCadenceMs;
-  }
-  return defaultSilentMs;
-}
-
-export function silentBoardLines(root, cfg, {compact = false, level = 0, lane = null, holder = '', nowZ = null, work = null, cache = null} = {}) {
-  const scopeKey = `${lane ? lane.id : '*'}:${holder || '*'}`;
-  let data = cache?.silentByScope?.get(scopeKey);
-  if (!data) {
-    const now = nowZ || nowInZone(cfg);
-    const silentHours = Number(cfg.raw?.watch?.silentHours), defaultSilentMs = (Number.isFinite(silentHours) && silentHours > 0 ? silentHours : DEFAULT_SILENT_HOURS) * 3600000;
-    const branchMins = Number(cfg.raw?.watch?.branchSilentMinutes), branchSilentMs = (Number.isFinite(branchMins) && branchMins > 0 ? branchMins : DEFAULT_BRANCH_SILENT_MINUTES) * 60000;
-    const people = new Set([...(cfg.raw?.holders?.people || []), 'the owner', 'owner'].map(s => String(s).toLowerCase()));
-    const candidates = (work || []).filter(w => {
-      if (lane && (w.meta?.lane || '') !== lane.id) return false;
-      const st = (w.status || '').toLowerCase();
-      if (CLOSED_STATUSES.has(w.status) || ['parked', 'idea', 'queued', 'waiting on the owner'].includes(st) || ['parked', 'idea'].includes(statusKind(w))) return false;
-      if ((w.tags || []).some(t => t.toLowerCase() === 'owner')) return false;
-      const h = String(w.holder || '').trim() || packetCodeOf(w);
-      if (!h || people.has(h.toLowerCase())) return false;
-      const ts = latestItemTimestamp(w, now, cfg), dueTs = w.due ? parseTimestamp(w.due, now.offsetMs, cfg.timezone) : null;
-      const lastMs = ts?.epochMs || 0, ageMs = lastMs ? Math.max(0, now.epochMs - lastMs) : Infinity;
-      const threshMs = itemSilentThresholdMs(w, h, cfg, defaultSilentMs, branchSilentMs);
-      return dueTs ? ((now.epochMs > dueTs.epochMs && lastMs < dueTs.epochMs) || ageMs > threshMs) : ageMs > threshMs;
-    });
-    const allSilent = [];
-    if (candidates.length) {
-      const gitRefs = cache?.gitRefs ?? scanGitRefs(root);
-      const mailEntries = cache?.mailEntries ?? listMailEntries(root, cfg, {gitRefs}).sort((a, b) => (b.epochMs || 0) - (a.epochMs || 0));
-      const returnEntries = cache?.returnEntries ?? listReturnEntries(root, cfg, gitRefs);
-      const runs = cache?.runs ?? loadRuns(root, cfg, {days: 7});
-      const tagCounts = cache?.tagCounts ?? buildTagCounts(work);
-      if (cache) Object.assign(cache, {gitRefs, mailEntries, returnEntries, runs, tagCounts});
-      let gitSubjectReads = 0;
-      for (const w of candidates) {
-        const h = String(w.holder || '').trim() || packetCodeOf(w);
-        const ts = latestItemTimestamp(w, now, cfg);
-        let last = ts ? {epochMs: ts.epochMs, stamp: ts.stamp, what: 'item updated'} : null;
-        const consider = (epochMs, stamp, what) => { if (Number.isFinite(epochMs) && epochMs > 0 && (!last || epochMs > last.epochMs)) last = {epochMs, stamp: stamp || nowInZone(cfg, new Date(epochMs)).stamp, what}; };
-        const matches = compileTokenMatcher(itemMatchTokens(w, cfg, {includeHolder: true, tagCounts}));
-        const explicitBranches = new Set(parseList(w.meta?.branches).map(b => cleanBranchRef(b).toLowerCase()));
-        const titleBranch = /\(([a-z0-9_-]+\/[a-z0-9._-]+)\)/i.exec(String(w.title || ''));
-        if (titleBranch) explicitBranches.add(cleanBranchRef(titleBranch[1]).toLowerCase());
-        for (const ref of gitRefs) if (ref.epochMs && (!last || ref.epochMs > last.epochMs) && (explicitBranches.has(ref.shortBranch.toLowerCase()) || matches(ref.shortBranch))) consider(ref.epochMs, '', `commit ${ref.sha.slice(0, 7)} on ${ref.shortBranch}`);
-        for (const ret of returnEntries) if (ret.epochMs && (!last || ret.epochMs > last.epochMs) && matches(`${ret.name} ${ret.path}`)) consider(ret.epochMs, ret.stamp, `return ${ret.name}`);
-        for (const m of mailEntries) {
-          if (!m.epochMs || (last && m.epochMs <= last.epochMs)) break;
-          if (matches(`${m.base} ${m.path}`)) { consider(m.epochMs, '', `mail ${m.base}`); continue; }
-          if (m._subject === undefined) {
-            if (m.source === 'git') { if (gitSubjectReads >= MAX_GIT_SUBJECT_READS || now.epochMs - m.epochMs > 72 * 3600000) continue; gitSubjectReads++; }
-            m._subject = m.readSubject();
-          }
-          if (m._subject && matches(m._subject)) consider(m.epochMs, '', `mail "${clip(m._subject, 40)}"`);
-        }
-        for (const r of runs) {
-          const rMs = r.endMs || r.startMs || 0;
-          if (rMs && (!last || rMs > last.epochMs) && matches(`${r.name} ${r.id} ${r.command || ''} ${(r.branches || []).join(' ')}`)) consider(rMs, r.end || r.start, `run ${r.name}`);
-        }
-        const dueTs = w.due ? parseTimestamp(w.due, now.offsetMs, cfg.timezone) : null;
-        const lastMs = last?.epochMs || 0, ageMs = lastMs ? Math.max(0, now.epochMs - lastMs) : Infinity;
-        const threshMs = itemSilentThresholdMs(w, h, cfg, defaultSilentMs, branchSilentMs);
-        if (dueTs ? ((now.epochMs > dueTs.epochMs && lastMs < dueTs.epochMs) || ageMs > threshMs) : ageMs > threshMs) allSilent.push({item: w, holder: h, last, ageMs});
-      }
-      allSilent.sort((a, b) => b.ageMs - a.ageMs || a.item.id.localeCompare(b.item.id));
-    }
-    const mine = holder ? allSilent.filter(s => matchesHolder(s.item, holder)) : allSilent;
-    data = {mine, otherCount: allSilent.length - mine.length};
-    if (cache) (cache.silentByScope ??= new Map()).set(scopeKey, data);
-  }
-  const {mine, otherCount} = data;
-  if (!mine.length && !otherCount) return [];
-  const max = compact ? (level >= 2 ? 2 : 3) : Infinity, out = [];
-  for (const s of mine.slice(0, max)) {
-    const lastStr = s.last ? `${s.last.what} ${shortStamp(s.last.stamp)} (${formatAge(s.ageMs)} ago)` : 'never heard';
-    out.push(`SILENT ${clip(s.holder, compact ? 24 : 36)}: ${clip(s.item.title, compact ? 44 : 70)} — last: ${lastStr}${compact ? '' : ` [${s.item.id.slice(0, 40)}]`}`);
-  }
-  if (mine.length > max) out.push(`  + ${mine.length - max} more silent: recollector board${lane ? ` ${lane.id}` : ''}`);
-  if (otherCount > 0) out.push(`Other holders silent: ${otherCount} (recollector board${lane ? ` ${lane.id}` : ''})`);
-  return out;
-}
+const WATCH_FLAGS = new Set(['at', 'on', 'every', 'do', 'branch', 'mail', 'run', 'remote', 'lane', 'holder', 'commit', 'file', 'root']);
 
 export async function cmdWatch(root, cfg, flags, pos) {
   const sub = pos[0] || '';
   if (sub === 'add') {
     rejectInventedTimeFlags(flags, new Set(['at']));
     const name = pos[1] || '';
-    if (!name) fail('usage: recollector watch add <name> --branch <b> | --mail <dir> | --run <id> | --at HH:MM [--every 1d] --do "<duty>"');
+    const odd = Object.keys(flags).filter(k => !WATCH_FLAGS.has(k));
+    if (odd.length || pos.length > 2) fail(`watch add does not know ${[...odd.map(k => `--${k}`), ...pos.slice(2).map(p => `"${p}"`)].join(', ')}. Nothing was written. It takes a name and: ${[...WATCH_FLAGS].map(k => `--${k}`).join(' ')}`);
+    if (!name) fail('usage: recollector watch add <name> --branch <b> | --mail <dir> | --run <id> | --at HH:MM [--every 1d | --on YYYY-MM-DD] --do "<duty>"');
     const hasBranch = flags.branch !== undefined && flags.branch !== true;
     const hasMail = flags.mail !== undefined && flags.mail !== true;
     const hasRun = flags.run !== undefined && flags.run !== true;
     const hasAt = flags.at !== undefined && flags.at !== true;
     const kind = hasRun ? 'run' : hasBranch ? 'branch' : hasMail ? 'mail' : hasAt ? 'time' : '';
-    if (!kind) fail('usage: recollector watch add <name> --branch <b> | --mail <dir> | --run <id> | --at HH:MM [--every 1d] --do "<duty>"');
+    if (!kind) fail('usage: recollector watch add <name> --branch <b> | --mail <dir> | --run <id> | --at HH:MM [--every 1d | --on YYYY-MM-DD] --do "<duty>"');
     if (!hasRun && hasBranch && hasMail) fail('choose one of --branch, --mail, or --run');
     const now = nowInZone(cfg), remote = optionText(flags.remote) || 'origin';
     const lane = optionText(flags.lane), holder = optionText(flags.holder);
@@ -834,9 +742,12 @@ export async function cmdWatch(root, cfg, flags, pos) {
       const target = optionText(flags.at), duty = optionText(flags.do);
       if (!/^([01]\d|2[0-3]):[0-5]\d$/.test(target)) fail('--at takes a time HH:MM in the records\' zone');
       if (!duty) fail('--do takes the duty: what the agent does when it falls due');
-      const every = parsePollMs(flags.every || '1d', 86400000);
-      if (every < 60000) fail('--every is at least 1m');
-      entry = {name, kind: 'time', target, every, do: duty, ...owner, baseline: nextDueMs(cfg, target, every, now.epochMs), added: now.stamp, addedMs: now.epochMs};
+      const on = optionText(flags.on);
+      if (on && (flags.every || !isValidYmd(on))) fail('--on takes one day, YYYY-MM-DD, without --every');
+      const every = on ? 0 : parsePollMs(flags.every || '1d', 86400000), once = on ? parseTimestamp(`${on} ${target}`, now.offsetMs, cfg.timezone)?.epochMs : 0;
+      if (on && !(once > now.epochMs)) fail(`${on} ${target} has passed`);
+      if (!on && every < 60000) fail('--every is at least 1m');
+      entry = {name, kind: 'time', target: on ? `${on} ${target}` : target, every, do: duty, ...owner, baseline: once || nextDueMs(cfg, target, every, now.epochMs), added: now.stamp, addedMs: now.epochMs};
     } else if (kind === 'mail') {
       const target = posix(optionText(flags.mail)).replace(/^\/+|\/+$/g, '');
       if (!target) fail('--mail requires a directory');
@@ -874,7 +785,7 @@ export async function cmdWatch(root, cfg, flags, pos) {
     for (const w of shown) {
       const extra = w.kind === 'branch' && w.baseline ? ` (tip ${w.baseline.slice(0, 11)})`
         : w.kind === 'run' ? ` (${w.baseline}${w.branch ? `, ${w.branch}` : ''}${w.file ? `, ${w.file}` : ''})`
-        : w.kind === 'time' ? ` every ${w.every / 3600000} h, next ${nowInZone(cfg, new Date(w.baseline)).stamp}: ${w.do}` : '';
+        : w.kind === 'time' ? `${w.every ? ` every ${w.every / 3600000} h, next` : ' once,'} ${nowInZone(cfg, new Date(w.baseline)).stamp}: ${w.do}` : '';
       const own = [w.lane ? `lane:${w.lane}` : '', w.holder ? `holder:${w.holder}` : ''].filter(Boolean).join(', ');
       console.log(`- ${w.name}: ${w.kind} ${w.target}${extra}${own ? ` [${own}]` : ''}`);
     }
@@ -920,7 +831,7 @@ export async function cmdWatch(root, cfg, flags, pos) {
       if (moved.length) {
         withRecordsLock(root, () => {
           const byName = new Map(moved.map(m => [m.watch.name, m.updatedWatch]));
-          saveWatches(root, cfg, loadWatches(root, cfg).map(w => byName.get(w.name) || w));
+          saveWatches(root, cfg, loadWatches(root, cfg).map(w => byName.get(w.name) || w).filter(w => !w.over));
         });
         for (const m of moved) console.log(m.watch.kind === 'time' ? `DUE ${m.watch.name}: ${m.detail}` : `MOVED ${m.watch.name} (${m.watch.kind} ${m.watch.target}): ${m.detail}`);
         return;
