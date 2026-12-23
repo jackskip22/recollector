@@ -1,5 +1,54 @@
 # Changelog
 
+## 4.1.0 (2026-12-24)
+
+Jobs for other agents: `job start`, `give`, `take`, `tell`, `answer`, `say`, and `jobs`.
+
+- Starting one prints three lines that any agent in any tool on any account can follow. The brief comes from the job's own page, so it is
+  the newest.
+- A job nobody took after five minutes, and words nobody saw after twenty, stand at the top of the board with what wakes the worker.
+- A report carries its branch and commit, and is not accepted as done while they are only on one machine.
+- Finished work that is on no branch that goes out is named until it is: Git is asked whether merging it once more would change anything. A
+  commit that was replaced and still goes out is named as well.
+- A question stands until `job answer`, a finished piece until it is out, a word after that until the lead says something to it. When a job
+  goes to somebody else, what was made for it before stays on the list until it is out or replaced.
+- What is said is on disk before it is sent, and goes out later when the network or the command ends in the middle.
+- Of two that take one job at once, one gets it, and whoever lost a job to another is told.
+- Whoever is done sees the next job that was given to them.
+- A second reader can say yes or no to a commit. A no stands until a new one.
+- Starting work that is nearly the same as a job already running says so.
+- `jobs pause` and `resume` for a limit of an account, `jobs --wait` for the background: it ends when one needs you.
+
+Projects: `project start`, `project <id>`, `projects`.
+
+- One short name holds everything: open work, what is kept for later in its order, every message that names it, what went out, its rules.
+- New work goes to the project its words name, and says so when they name none or several. A new project takes in the open work that names
+  it. An item is in one project and moves with `item update <id> --project <id>`.
+- Work that is put off is named with the person's words before anybody begins it.
+
+Plug-in `flaky`, on by default: tests that fail now and then.
+
+- After a test run, each red test that is on the list is named with who has it: go on, don't play it again. A new one: once more, alone, then it is
+  real or it is on the list. A log that is only shown, a diff or a build is not read.
+- `recollector flaky <test> --red 1/2 --holder <who> "<what its log said>"` puts one there, `--gone` takes it off, `recollector flaky` shows all.
+  After a week the board asks for the cure.
+- A test whose name speaks of saving, undo, sync, payments and the like is refused: its one red play is the find. `"flaky": {"guards": ["door"]}`
+  adds words of your own, `"known": ["known-red.tsv"]` a list of tests that are always red.
+
+Also:
+
+- A message longer than 64 KB, or one that arrives a moment late, is saved. Hooks and `save -` gave up on it with "EAGAIN". A pipe that stays open with
+  nobody writing ends after ten seconds.
+- A command that ended in an error is read too: a site that refused a download, and a failed test. Claude Code reports those by an event of
+  their own. Run `recollector init --claude-code` once more for it.
+- `board all` shows every lane, from any lane. A lane's board says how many orders are open on other lanes.
+- The board names the branches open work is on and this machine never fetched.
+- `save "<words>" --tags a,b` reads options behind words that were given as one text. They were kept as a part of the words.
+- The board says when records lie in no commit for half an hour, and what to run.
+- A long title makes a name that ends with a whole word.
+- **Changed:** `item job`, `item jobs` and `--job` are projects now: `project start`, `projects` and `--project`. Tags written as `job` are still
+  read.
+
 ## 4.0.0 (2026-12-23)
 
 Smaller, and built so that work cannot get lost. Every piece below is something that really went missing.

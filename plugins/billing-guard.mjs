@@ -1,7 +1,7 @@
 import {existsSync, readFileSync} from 'node:fs';
 import {homedir} from 'node:os';
 import {join, resolve} from 'node:path';
-import {optionText, writeFileAtomic} from '../core.mjs';
+import {optionText, writeFileAtomic, handedIn, typedIn} from '../core.mjs';
 
 export const BILLING_GUARD_MATCHER = 'mcp__claude-code-remote__create_session|mcp__claude-code-remote__update_trigger|mcp__claude-code-remote__create_trigger|Agent';
 export const DEFAULT_DENY_MODELS = ['fable'];
@@ -98,8 +98,8 @@ export function cmdBillingGuard(root, cfg, flags = {}, pos = []) {
     return;
   }
   let input = {};
-  if (!process.stdin.isTTY) {
-    try { input = JSON.parse(readFileSync(0, 'utf8')); } catch { return; }
+  if (!typedIn()) {
+    try { input = JSON.parse(handedIn()); } catch { return; }
   }
   const resp = billingGuardResponse(input, cfg);
   if (resp) console.log(JSON.stringify(resp));

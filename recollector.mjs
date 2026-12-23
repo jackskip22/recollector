@@ -3,9 +3,10 @@ import {spawnSync} from 'node:child_process';
 import {constants, copyFileSync, existsSync, mkdirSync, readdirSync, readFileSync, realpathSync, renameSync, unlinkSync} from 'node:fs';
 import {basename, dirname, join, relative, resolve} from 'node:path';
 import {fileURLToPath} from 'node:url';
-import {CLOCK_GRACE_MS, CLOSED_STATUSES, COMMON, DECISION_KEY_ORDER, DEFAULT_STATUSES, FUNDAMENTAL_WORDS, FUNDAMENTALS_MAX, HARNESS_TEXT_RE, MERGE_DRIVER, PAGE_CHARS, PAGE_LINES, PROCEDURE_KEY_ORDER, TIME_FLAGS, WORK_KEY_ORDER, archiveCarriedInProcedure, behindLines, briefParkLines, captureTranscriptWords, checkProofs, citedWords, clip, cmdDecide, cmdItem, cmdJob, cmdJobs, cmdNote, cmdPark, cmdParked, cmdPush, cmdSpec, cmdUnpark, cmdWord, compareDecisionsNewestFirst, containsCredential, decisionDate, detectDraftKind, draftQuestions, ensureMergeDriver, escRegex, extractCitedWordIds, extractLatestDateFromText, extractOriginalText, fail, findDecisions, findRecord, formatAge, formatList, gitTry, hasGitRemote, hasPersonCite, isCorrection, isHarnessText, isLiveWork, isRelayPrompt, isValidYmd, laneGoals, loadConfig, loadDecisions, loadFundamentals, loadParked, loadProcedures, loadWords, loadWork, lostCites, myLaneFile, normalizeStatus, noteClock, nowInZone, onMatchers, oneTool, optionBody, optionText, parseDue, parseDurationMs, parseFrontMatter, parseList, parseTimestamp, posix, printProcedure, printSaid, proceduresOn, proofsOnBranch, quoteKey, readRecords, recollectorRuleLines, recordSlug, recordWord, redactKeys, redactSecrets, rejectInventedTimeFlags, requireJob, resolveBranchRef, saidAbout, searchText, serializeFrontMatter, slugify, specLines, stampMs, standingWords, systemTimezone, typedWithUpload, withRecordsLock, wordsBehind, writeFileAtomic, writeItem, jobOpenFlags, laneConfig, cmdSettled, inspectFindingsSection, keepAssessed,
-  needPlugin, mailConfig,
+import {CLOCK_GRACE_MS, CLOSED_STATUSES, COMMON, DECISION_KEY_ORDER, DEFAULT_STATUSES, FUNDAMENTAL_WORDS, FUNDAMENTALS_MAX, HARNESS_TEXT_RE, MERGE_DRIVER, PAGE_CHARS, PAGE_LINES, PROCEDURE_KEY_ORDER, TIME_FLAGS, WORK_KEY_ORDER, archiveCarriedInProcedure, behindLines, briefParkLines, captureTranscriptWords, checkProofs, citedWords, clip, cmdDecide, cmdItem, cmdNote, cmdPark, cmdParked, cmdPush, cmdSpec, cmdUnpark, cmdWord, compareDecisionsNewestFirst, containsCredential, decisionDate, detectDraftKind, draftQuestions, ensureMergeDriver, escRegex, extractCitedWordIds, extractLatestDateFromText, extractOriginalText, fail, findDecisions, findRecord, formatAge, formatList, gitTry, hasGitRemote, hasPersonCite, isCorrection, isHarnessText, isLiveWork, isRelayPrompt, isValidYmd, laneGoals, loadConfig, loadDecisions, loadFundamentals, loadParked, loadProcedures, loadWords, loadWork, lostCites, myLaneFile, normalizeStatus, noteClock, nowInZone, onMatchers, oneTool, optionBody, optionText, parseDue, parseDurationMs, parseFrontMatter, parseList, parseTimestamp, posix, printProcedure, printSaid, proceduresOn, proofsOnBranch, quoteKey, readRecords, recollectorRuleLines, recordSlug, recordWord, redactKeys, redactSecrets, rejectInventedTimeFlags, resolveBranchRef, saidAbout, searchText, serializeFrontMatter, slugify, specLines, stampMs, standingWords, systemTimezone, typedWithUpload, withRecordsLock, wordsBehind, writeFileAtomic, writeItem, laneConfig, cmdSettled, inspectFindingsSection, keepAssessed,
+  needPlugin, mailConfig, typedIn, handedIn
 } from './core.mjs';
+import {cmdProject, cmdProjects, laterLines, moveToProject, nextLater, projectLines, startFlags, takeIn, underProject} from './projects.mjs';
 import {assertCites, attributions, checkCites, quoteFound} from './cite.mjs';
 import {cmdMail, ensureMailGuardWorkflow, mailAlertLines} from './plugins/mail.mjs';
 import {
@@ -21,6 +22,7 @@ import {briefWorkHooks, cmdBrief, extractNextTargets, findNextDoneEvent, forgetR
 import {cmdBoard, cmdBoardSync, collectStaleProposals, commandShape, laneActivity, laneBoardFit, repeatedUnnamed, scriptsRun, unmovedLines} from './board.mjs';
 import {recordHanded, handed, handedAlready, nudge, unfinishedLines} from './unfinished.mjs';
 import {loadPlugins, pluginCommand, pluginLines} from './plugin.mjs';
+import {cmdJobList, cmdJobs, jobBoardTop, jobHook} from './jobs.mjs';
 import {
   BILLING_GUARD_MATCHER, billingGuardResponse, checkBillingGuard, cmdBillingGuard,
   writeBillingGuardHook,
@@ -172,7 +174,7 @@ const BOOL_FLAGS = new Set([
   'all', 'full', 'strict', 'check', 'update', 'help', 'mail', 'config', 'evidence', 'show', 'stop',
   'pin', 'fetch', 'claude-code', 'starter', 'no-lesson', 'mine', 'done', 'no-item',
   'quick', 'user', 'billing-guard', 'install', 'no-fetch', 'fix', 'no-push', 'force', 'no-rerun',
-  'lost', 'list', 'tidy', 'parked', 'owed', 'orders', 'local', 'lanes', 'render',
+  'lost', 'list', 'tidy', 'parked', 'owed', 'orders', 'local', 'lanes', 'render', 'over', 'wait',
 ]);
 
 function parseCli(argv) {
@@ -180,7 +182,8 @@ function parseCli(argv) {
   for (let i = 0; i < argv.length; i++) {
     const arg = argv[i];
     if (arg === '--') { pos.push(...argv.slice(i + 1)); break; }
-    const allowed = pos[0] === 'save' && flags.note === undefined ? (pos.length > 1 ? TIME_FLAGS : WORD_FLAGS) : pos[0] === 'about' ? BRIEF_FLAGS : null;
+    const whole = pos.length === 2 && (/\s/.test(pos[1]) || argv.length - i <= 2);
+    const allowed = pos[0] === 'save' && flags.note === undefined ? (pos.length > 1 && !whole ? TIME_FLAGS : WORD_FLAGS) : pos[0] === 'about' ? BRIEF_FLAGS : null;
     const match = /^--([\w-]+)(?:=([\s\S]*))?$/.exec(arg);
     if (!match || (allowed && !allowed.has(match[1]))) { pos.push(arg); continue; }
     const [, key, value] = match;
@@ -228,6 +231,7 @@ function buildAgentsSection(mailOn) {
     '- When you start, and after any reset of your context, run `npx recollector board` and read it whole. Its first lines are what the user asked for and nobody finished: finish one before new work, or say on its item what stops it.',
     '- Before a task, run `npx recollector about <the task>` and follow what it prints. Before you ask the user anything, run `npx recollector about <your question>`, and if they already answered, use that answer. What the board shows as with the person is sent or done: never ask about it.',
     '- An order is an item the turn it is given: `item open "<what>" --words <cite> --next "<the next step>"`. Name the branch it is built on in the item, say what stops it when it stops, and close it with `item done <id> --proof commit:<sha>@<branch>`. Ideas and findings, from other agents and reports too, are an item, a note, or a recorded decision not to.',
+    '- Work you give to another agent is a job: `job start "<what>" --to <who>` prints what to hand over. `jobs` shows where each stands, what needs you first. If you were given one, `job take <job>` is your first command, and `job say "<line>"` after each finished piece.',
     '- Push what you make within the half hour: work on one machine goes when the machine does. `npx recollector sync` shares the records.',
     '- Write down what the user is handed: `ship "<what>" --to-person`. What went out from a commit: `ship "<what>" --commit <sha> --home <branch>`.',
     '- Check what leaves you, a message, a mail, a prompt or a public text: `check <draft>`. It stops a leaked key, a broken rule and a question already answered. Fix the draft, or rerun with `--ok "<why it obeys>"` for a real exception.',
@@ -255,6 +259,8 @@ function cmdInit(root, cfg, flags) {
     `${cfg.recordsDir}/lanes/*.tsv`,
     `${cfg.recordsDir}/shelf.tsv`,
     `${cfg.recordsDir}/shipped.tsv`,
+    `${cfg.recordsDir}/walls.tsv`,
+    `${cfg.recordsDir}/flaky.tsv`,
     ...cfg.views.map(v => v.path),
   ];
   const wanted = [...unionPaths.map(p => `${p} merge=union`), `${cfg.recordsDir}/work/*.md merge=${MERGE_DRIVER}`].filter(l => !attrs.includes(l));
@@ -410,7 +416,7 @@ function cmdProcedure(root, cfg, flags, pos) {
   if (entry && !editing && !flags.update) fail(`procedure already exists: ${id} (use recollector decide --procedure update ${id})`);
   if (!entry && !title) fail('--title is required');
   let body = flags.body !== undefined ? optionBody(flags.body) : entry?.body.trim();
-  if (!entry && flags.body === undefined && !process.stdin.isTTY) body = optionBody('-');
+  if (!entry && flags.body === undefined && !typedIn()) body = handedIn().trim();
   if (!entry && !body) fail('--body is required. Use --body - to read it from stdin.');
   if (flags.note) body = body ? `${body}\n\n- ${flags.note}` : `- ${flags.note}`;
   const words = parseList(flags.words);
@@ -614,7 +620,7 @@ const beforeHooks = {
 };
 
 const boardHooks = (first = null) => ({
-  boardHeadLines: (root, cfg, ctx = {}) => (first ??= [...unfinishedLines(root, cfg, {wordsData: ctx.wordsData, work: ctx.work, lane: ctx.lane, max: ctx.full ? Infinity : 5}), ...branchLines(root), ...pluginLines(root, cfg, 'board')]),
+  boardHeadLines: (root, cfg, ctx = {}) => (first ??= [...unfinishedLines(root, cfg, {wordsData: ctx.wordsData, work: ctx.work, lane: ctx.lane, max: ctx.full ? Infinity : 5}), ...branchLines(root), ...jobBoardTop(root, cfg, {max: ctx.full ? Infinity : 5}), ...pluginLines(root, cfg, 'board')]),
   boardTopLines: (root, cfg, ctx = {}) => {
     const cache = ctx.cache || null;
     const unsaved = cache?.unsaved ?? shippedUnsaved(root, cfg);
@@ -637,7 +643,7 @@ const claudeHookOpts = () => ({
   nudge,
   recordHanded,
   handedAlready,
-  pluginLines,
+  pluginLines: (root, cfg, when, input) => [...(when === 'command' ? [] : jobHook(root, when)), ...pluginLines(root, cfg, when, input)],
   ruleLines: recollectorRuleLines,
   printFundamentals,
   recordWord: cmdWord,
@@ -661,7 +667,7 @@ const claudeHookOpts = () => ({
 
 const RENAMED = {
   word: 'save', note: 'save --note', brief: 'about', history: 'about', spec: 'about --spec', settled: 'about --settled', parked: 'about --parked',
-  owed: 'about --owed', orders: 'about --orders', procedures: 'about', procedure: 'decide --procedure', job: 'item job', jobs: 'item jobs',
+  owed: 'about --owed', orders: 'about --orders', procedures: 'about', procedure: 'decide --procedure',
   park: 'item park', unpark: 'item unpark', lane: 'board', now: 'board', today: 'board', shipped: 'ship', 'deploy-notes': 'ship --notes',
   before: 'check <draft>', push: 'sync', render: 'sync --local', tidy: 'sync --tidy', 'session-start': 'watch start',
 };
@@ -680,14 +686,29 @@ const HELP = `
   decide --procedure --title "<the job>" --body "1. ..." --when "<words that bring it up>" --on "<commands that bring it up>" [--owner WHO]
   decide --procedure update <id> [--body TEXT] [--when TEXT] [--on TEXT]
 
-  item open "<what>" [--words CITES] [--holder WHO] [--next TEXT] [--due WHEN] [--job ID] [--tags a,b] [--status TEXT]
+  item open "<what>" [--words CITES] [--holder WHO] [--next TEXT] [--due WHEN] [--project ID] [--tags a,b] [--status TEXT]
   item update <id> [--next TEXT] [--holder WHO] [--status TEXT] [--note TEXT] [--words CITES] [--ask QUESTION [--options "A|B"]]
   item done <id> --outcome TEXT --proof commit:<sha>@<branch>|run:<log>|mail:<commit>
   item decline <id> --because TEXT | item merge <id> --into <id>
-  item jobs [<id>] | item job "<title>" --holder WHO
+  item idea "<what>" --words CITES [--project ID]             something for later: nobody begins it before the person says so
   item park "<topic>" --match RE --words CITES | item unpark <id> --words CITES
 
-  board [<lane>] [--holder WHO] [--full]        one screen, what nobody finished first
+  project start "<what it is called>" [--name ID] [--names "other names"] [--words CITES] [--holder WHO] [--body TEXT]
+  project <id> [--full]                         all of it on one page: open, for later, what they said, what went out
+  projects                                      each in one line. item update <id> --project <id> moves an item
+
+  job start "<what>" --to WHO [--body TEXT|-] [--words CITES] [--by WHEN] [--after JOBS] [--done-when TEXT] [--from REF] [--branch NAME]
+            [--wake ADDRESS] [--account NAME] [--name ID] [--project ID] [--item ID] [--with STARTER]     prints what to hand over, to any agent anywhere
+  job give <job> --to WHO [the same options]    the same job to somebody else, or with something new in it
+  job take <job>                                the worker's first command: prints the job and marks it taken
+  job tell <job>[,<job>]|all "<words>" [--by WHEN] | job answer <job> "<words>"
+  job say "<line>" | --needs "<question>" | --waits "<run>" --until WHEN | --done "<result>" [--replaces COMMIT]
+                                                [--commit SHA|none] [--job JOB]
+  job say --yes COMMIT | --no COMMIT "<why>"    a second reader's word on somebody else's commit
+  jobs [<job>|<commit>] [--wait]                where each stands, what needs you first. --wait ends when one needs you
+  jobs pause <job>...|all [--until WHEN] | resume [<job>...] | close <job> ["<why>"]
+
+  board [<lane>|all] [--holder WHO] [--full]    one screen, what nobody finished first
   board <lane> --mine [--holds WHO] [--match RE] [--goal CITE]
 
   ship "<what>" --commit SHA --home BRANCH      what went out, and from which commit
@@ -725,11 +746,15 @@ function projectRoot(from, harness = '') {
       if (dirname(dir) === dir) break;
     }
   }
-  return from;
+  for (let dir = resolve(from); ; dir = dirname(dir)) { if (existsSync(join(dir, '.git'))) return dir; if (dirname(dir) === dir) return from; }
 }
 
 const OPTIONS = {
-  'item open': 'title status holder words due job tags next ask options note outcome proof area name done-when done_when body where priority minutes view section lane order branch evidence quiet',
+  'item open': 'title status holder words due project tags next ask options note outcome proof area name done-when done_when body where priority minutes view section lane order branch evidence quiet',
+  'job start': 'to body words by after done-when from branch wake account name project item with as',
+  'job give': 'to body words by after done-when from branch wake account with as', 'job take': 'wake as over', 'job tell': 'body by as', 'job answer': 'body as', 'job say': 'needs waits until done replaces yes no job as commit branch',
+  'project start': 'title name names words holder body next tags lane order area quiet', project: 'full',
+  jobs: 'wait every no-fetch until account as',
   board: 'lane holder full all mine holds match goal excerpt drop-goal name fix apply',
   ship: 'commit home to-person list notes full path procedure',
   check: 'kind ok show stamped render quiet',
@@ -740,7 +765,7 @@ function refuseUnknown(command, sub, flags) {
   const own = OPTIONS[`${command} ${sub}`] || OPTIONS[command];
   if (!own) return;
   const known = new Set([...own.split(' '), ...TIME_FLAGS, 'root', 'help']), odd = Object.keys(flags).filter(k => !known.has(k));
-  if (odd.length) fail(`${command} has no option ${odd.map(k => `--${k}`).join(', ')}. Nothing was done. It takes ${own.split(' ').map(k => `--${k}`).join(' ')}`);
+  if (odd.length) fail(`${command} has no option ${odd.map(k => `--${k}`).join(', ')}${odd.includes('job') ? ' (it is --project since 4.1)' : ''}. Nothing was done. It takes ${own.split(' ').map(k => `--${k}`).join(' ')}`);
 }
 
 export async function main(argv = process.argv.slice(2), opts = {}) {
@@ -791,13 +816,14 @@ export async function main(argv = process.argv.slice(2), opts = {}) {
         return locked(cfg => cmdDecide(root, cfg, flags, rest));
       case 'item': {
         const cfg = config(), [sub] = rest;
-        if (sub === 'jobs') return rest[1] ? cmdJob(root, cfg, rest[1]) : cmdJobs(root, cfg);
-        if (sub === 'job') return locked(c => cmdItem(root, c, jobOpenFlags(flags, rest.slice(1)), ['open'], itemHooks));
+        if (sub === 'job' || sub === 'jobs') fail(`what holds items is a project since 4.1: recollector projects, project <id>, project start. Work given to somebody is "job start", and "jobs" lists it`);
+        if (sub === 'list') fail('recollector board all lists every item, and recollector project <id> those of one project');
         if (sub === 'park') return locked(c => cmdPark(root, c, flags, rest.slice(1)));
         if (sub === 'unpark') return locked(c => cmdUnpark(root, c, flags, rest.slice(1)));
-        if (flags.job !== undefined && flags.job !== true) flags.tags = [...parseList(flags.tags), `job:${String(flags.job).trim()}`].join(', ');
         const opening = ['open', 'add', 'new'].includes(sub) || (!sub && flags.title) || (sub === 'idea' && (Boolean(flags.title) || !findRecord(root, cfg, 'work', rest[1] || '', loadWork)));
-        if (opening || (flags.job !== undefined && flags.job !== true)) requireJob(root, cfg, flags);
+        const put = opening ? underProject(root, cfg, flags, `${optionText(flags.title)} ${rest.slice(1).join(' ')}`) : '';
+        if (sub === 'idea' && opening && flags.order === undefined) nextLater(root, cfg, flags);
+        if (!opening && optionText(flags.project)) moveToProject(root, cfg, flags, rest[1]);
         const seen = flags.seen && flags.seen !== true ? optionText(flags.seen) : '';
         const kept = ['done', 'close'].includes(sub) ? keepOpen(root, cfg, rest[1], {outcome: optionText(flags.outcome), proof: flags.proof, seen, done: sub === 'done'}) : null;
         if (kept) { for (const l of kept) console.log(l); return; }
@@ -808,9 +834,17 @@ export async function main(argv = process.argv.slice(2), opts = {}) {
         const orders = opening && !order && !flags.words ? matchingOrders(root, cfg, optionText(flags.title) || rest.slice(1).join(' '), {limit: 2}) : [];
         if (orders.length) console.log(`IT HOLDS NONE OF THEIR WORDS. If one of these is the order behind it: recollector item update ${id} --words <cite>\n${orders.map(w => `- "${clip(w.quote.replace(/\s+/g, ' '), 120)}" [${w.cite}]`).join('\n')}`);
         if (order) console.log(`It holds what they asked ${order.time.slice(0, 16)}: "${clip(order.quote.replace(/\s+/g, ' '), 140)}" [${order.cite}]`);
+        if (put) console.log(put.replace('<id>', id || '<id>'));
+        if (opening && sub !== 'idea') for (const l of laterLines(root, cfg, optionText(flags.title) || rest.slice(1).join(' '))) console.log(l);
         if (id) console.log(`SAVED ${cfg.recordsDir}/work/${id}.md`);
         return;
       }
+      case 'project':
+        if (rest[0] === 'start') return locked(c => takeIn(root, c, cmdItem(root, c, startFlags(flags, rest.slice(1)), ['open'], itemHooks)));
+        return rest[0] ? cmdProject(root, config(), flags, rest) : cmdProjects(root, config());
+      case 'projects': return cmdProjects(root, config());
+      case 'job': return cmdJobs(root, config(), flags, rest);
+      case 'jobs': return cmdJobList(root, config(), flags, rest);
       case 'board': {
         const cfg = config();
         if (['mine', 'goal', 'drop-goal', 'holds', 'match', 'name'].some(k => flags[k] !== undefined)) return locked(c => cmdLane(root, c, {...flags, holder: flags.holds}, rest));
@@ -860,7 +894,7 @@ export async function main(argv = process.argv.slice(2), opts = {}) {
       case 'land': return cmdLand(root, needPlugin(config(), 'deliver'), flags, rest);
       case 'packets': return locked(cfg => {
         needPlugin(cfg, 'deliver');
-        if (rest[0] === 'build' && flags['no-item'] !== true) requireJob(root, cfg, {tags: flags.job && flags.job !== true ? `job:${String(flags.job).trim()}` : ''});
+        if (rest[0] === 'build' && flags['no-item'] !== true) { const f = {project: flags.project}; underProject(root, cfg, f, rest.slice(1).join(' ')); flags.project = /project:(\S+)/.exec(f.tags || '')?.[1] || flags.project; }
         return cmdPackets(root, cfg, flags, rest);
       });
       case 'mail': return await cmdMail(root, config(), argv.slice(argv.indexOf('mail') + 1));

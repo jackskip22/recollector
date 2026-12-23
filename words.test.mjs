@@ -146,3 +146,36 @@ test('a record made before ids, at the time of sending or later, stands for one 
   hook(root, 'tool', transcript(root, [typed('go ahead'), typed('go ahead')]));
   assert.deepEqual(saved(root), ['go ahead', 'go ahead']);
 });
+
+test('a long message and one that arrives late are saved whole', async t => {
+  const root = project(t), long = `Long ${'word '.repeat(30000)}end`;
+  const typing = (args, ...parts) => new Promise(done => {
+    const c = spawn(process.execPath, [TOOL, '--root', root, ...args], {cwd: root, env: {...ENV, ...NAMED}, stdio: ['pipe', 'pipe', 'pipe']});
+    let err = '';
+    c.stderr.on('data', d => { err += d; });
+    c.on('close', status => done({status, err}));
+    parts.forEach((part, i) => setTimeout(() => (i === parts.length - 1 ? c.stdin.end(part) : c.stdin.write(part)), i * 700));
+  });
+  for (const [args, ...parts] of [[['save', '-'], long], [['save', '-'], 'It came ', 'late'], [['hook', 'prompt'], '{"session_id":"slow","prompt":"The hook ', 'was late"}']]) {
+    const {status, err} = await typing(args, ...parts);
+    assert.equal(status, 0, err);
+  }
+  const all = saved(root);
+  assert.ok(all.some(words => words.replace(/\s+/g, ' ').endsWith('word end') && words.length > 140000), 'the long one');
+  for (const words of ['It came late', 'The hook was late']) assert.ok(all.includes(words), words);
+});
+
+test('a pipe that stays open with nobody writing does not hold a command up for good', async t => {
+  const root = project(t);
+  const held = args => new Promise(done => {
+    const began = Date.now(), c = spawn(process.execPath, [TOOL, '--root', root, ...args], {cwd: root, env: {...ENV, ...NAMED}, stdio: ['pipe', 'ignore', 'pipe']});
+    let err = '';
+    c.stderr.on('data', d => { err += d; });
+    c.on('close', () => done({err, ms: Date.now() - began}));
+  });
+  for (const {err, ms} of await Promise.all([held(['hook', 'prompt']), held(['save', '-']), held(['save'])])) {
+    assert.match(err, /nothing was handed in for 10 seconds/);
+    assert.ok(ms < 25000, `${ms} ms`);
+  }
+  assert.deepEqual(saved(root), []);
+});

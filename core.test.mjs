@@ -56,10 +56,10 @@ describe('Recollector 2 architecture and core rules', () => {
   it('keeps the core modules and plug-ins clean, dependency-free, and smaller than baseline', () => {
     const coreFiles = [
       'recollector.mjs', 'core.mjs', 'cite.mjs', 'choice.mjs', 'before.mjs', 'brief.mjs',
-      'board.mjs', 'watch.mjs', 'burn.mjs', 'health.mjs', 'unfinished.mjs', 'plugin.mjs',
+      'board.mjs', 'watch.mjs', 'burn.mjs', 'health.mjs', 'unfinished.mjs', 'plugin.mjs', 'branch.mjs', 'jobs.mjs', 'out.mjs', 'projects.mjs',
       'merge-item.mjs',
     ];
-    const bindingFiles = ['claude-code.mjs', 'billing-guard.mjs', 'deliver.mjs', 'reconcile.mjs', 'mail.mjs', 'walls.mjs', 'texts.mjs'];
+    const bindingFiles = ['claude-code.mjs', 'billing-guard.mjs', 'deliver.mjs', 'reconcile.mjs', 'mail.mjs', 'walls.mjs', 'flaky.mjs', 'texts.mjs'];
     const coreSet = new Set(coreFiles.map(f => `./${f}`));
     let totalLines = 0;
     for (const f of coreFiles) {
@@ -378,7 +378,7 @@ describe('Recollector 2 architecture and core rules', () => {
 
     const settingsOut = join(root, '.claude', 'custom-settings.json');
     const instOut = runCli(root, ['install-hooks', '--settings', settingsOut, '--all']).stdout;
-    assert.match(instOut, /7 hook\(s\) written/);
+    assert.match(instOut, /8 hook\(s\) written/);
     const settings = JSON.parse(readFileSync(settingsOut, 'utf8'));
     assert.ok(settings.hooks.SessionStart.some(e => JSON.stringify(e).includes('hook start')));
     assert.ok(settings.hooks.UserPromptSubmit.some(e => JSON.stringify(e).includes('hook prompt')));

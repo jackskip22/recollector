@@ -20,6 +20,7 @@ checkout in every command, quoting a path with spaces, for example `npx recollec
 | PreToolUse, on the tools that send | `recollector hook send` | lets stamped text through and runs the same report as `check` on unchecked file, message and prompt text. A file that goes to the person is written down as handed over, so nobody asks whether they got it |
 | PreToolUse, on Bash and MCP tools | `recollector hook pre` | before a command, names the procedure whose `on:` it runs, once a session. Before a message, names a decision it is plainly about (five of the six rarest words of the title together), once a session, in one line. A step that names the script about to run comes up with it, whatever procedure it stands in. Once in three hours it says the first order nobody finished. It never refuses |
 | PostToolUse, on Bash (async) | `recollector hook tool` | logs a lane's events (pushes, banks, mail, packet builds) to its board's ACTIVITY |
+| PostToolUseFailure, on Bash | `recollector hook tool` | the same for a command that ended in an error: names a flaky test and who has it, remembers a site that refused |
 | Stop | `recollector hook stop` | saves the words left in the transcript and says if any typed message is missing. It stays silent after `check` in the current turn or for a stamped reply. Otherwise it flags an unchecked reply only when it breaks a rule |
 
 The send hook's matcher names Claude Code's sending tools (`SendUserFile`, a remote session's `send_message` and

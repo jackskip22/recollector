@@ -1,6 +1,6 @@
 {
   "name": "recollector",
-  "version": "4.0.0",
+  "version": "4.1.0",
   "description": "Shared memory for AI agents, in plain Markdown in Git: the person's words, who holds what, how tasks are done.",
   "keywords": [
     "agents",
@@ -34,6 +34,10 @@
     "brief.mjs",
     "board.mjs",
     "unfinished.mjs",
+    "branch.mjs",
+    "jobs.mjs",
+    "out.mjs",
+    "projects.mjs",
     "plugin.mjs",
     "watch.mjs",
     "burn.mjs",

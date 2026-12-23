@@ -1,6 +1,7 @@
 import {existsSync, readFileSync} from 'node:fs';
 import {basename, join} from 'node:path';
-import {BOARD_BUDGET_BYTES, CLOSED_STATUSES, COMMON, appendRowAtomic, clip, extractCitedWordIds, fail, formatAge, gitStateFile, isLiveWork, isPersonWords, isRelayPrompt, jobBoardLines, laneConfig, laneGoals, laneGroup, laneItems, laneLogFile, laneWordsMatch, latestItemTimestamp, loadDecisions, loadProcedures, loadWords, loadWork, matchesHolder, nowInZone, optionText, parkedTopicsLine, parseList, parseTimestamp, proofsOnBranch, readRecords, shortStamp, stampMs, withRecordsLock, writeItem, fetchProofs, activeMission, readCache} from './core.mjs';
+import {BOARD_BUDGET_BYTES, CLOSED_STATUSES, COMMON, appendRowAtomic, clip, extractCitedWordIds, fail, formatAge, gitStateFile, isLiveWork, isPersonWords, isRelayPrompt, laneConfig, laneGoals, laneGroup, laneItems, laneLogFile, laneWordsMatch, latestItemTimestamp, loadDecisions, loadProcedures, loadWords, loadWork, matchesHolder, nowInZone, optionText, parkedTopicsLine, parseList, parseTimestamp, proofsOnBranch, readRecords, shortStamp, stampMs, withRecordsLock, writeItem, fetchProofs, activeMission, readCache} from './core.mjs';
+import {projectBoardLines} from './projects.mjs';
 import {choiceBoardLines, markLeftOpenShown} from './choice.mjs';
 import {
   buildTagCounts, cleanBranchRef, compileTokenMatcher, formatRunOneLine, itemMatchTokens,
@@ -115,7 +116,7 @@ export function laneLine(w, cfg, nowZ, compact = false, L = compact ? BOARD_LEVE
     ...(w.due ? [`due ${shortStamp(w.due)}`] : []),
     ...(proofHit ? [compact ? 'PROOF ON BRANCH: close it' : `PROOF ON BRANCH: close it (${proofHit.sha} on ${proofHit.branch})`] : []),
   ];
-  return `- ${parts.join(' | ')} (${ms ? formatAge(age) : 'no time'} ago${stale}) [${w.id.slice(0, 40)}]`;
+  return `- ${parts.join(' | ')} (${ms ? `${w.due ? 'moved ' : ''}${formatAge(age)}` : 'no time'} ago${stale}) [${w.id.slice(0, 40)}]`;
 }
 
 export function laneBoard(root, cfg, lane, {compact = false, level = 0, holder = '', hooks = null, proofHits = null, recordLeftOpen = true, pre = null} = {}) {
@@ -184,8 +185,8 @@ export function laneBoard(root, cfg, lane, {compact = false, level = 0, holder =
   };
   if (hooks?.boardTopLines) out.push(...hooks.boardTopLines(root, cfg, {compact, level, lane, holder, nowZ, wordsData, work, cache: pre?.topCache || null}));
   if (choice.lines.length) out.push(...choice.lines);
-  const byJob = jobBoardLines({work, items, lane, holder, moveIds, askedIds: choice.askedIds, compact, level, L, line: w => laneLine(w, cfg, nowZ, compact, L, proofs.get(w.id)), byOldest});
-  if (byJob) out.push(...byJob);
+  const byGroup = projectBoardLines({work, items, lane, holder, moveIds, askedIds: choice.askedIds, compact, level, L, line: w => laneLine(w, cfg, nowZ, compact, L, proofs.get(w.id)), byOldest});
+  if (byGroup) out.push(...byGroup);
   else {
     section('IN FLIGHT', groups.flight, L ? L.flight : Infinity);
     section('WAITING', groups.waiting, compact ? 4 : Infinity);

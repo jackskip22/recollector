@@ -33,4 +33,8 @@ it('records committed here and never pushed are named once they are half an hour
   assert.deepEqual(unpushedLines(clone, cfg), [], 'a fresh commit is not yet a loss');
   const [line] = unpushedLines(clone, cfg, Date.now() + 45 * 60000);
   assert.match(line, /RECORDS NOT PUSHED: 1 commit here that origin\/\S+ lacks, the oldest 4\d minutes old\. .*: records-push\.sh$/);
+  g(clone, 'push', '-q', 'origin', 'HEAD'); mkdirSync(join(clone, 'records/words'), {recursive: true}); writeFileSync(join(clone, 'records/words/today.md'), 'what they said\n');
+  const plain = {recordsDir: 'records', raw: {}};
+  assert.deepEqual(unpushedLines(clone, plain), []);
+  assert.match(unpushedLines(clone, plain, Date.now() + 45 * 60000).join('\n'), /^RECORDS IN NO COMMIT: 1 file, the oldest 4\d minutes old\. They are on this machine alone: recollector sync$/);
 });

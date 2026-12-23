@@ -49,7 +49,7 @@ test('a reminder comes once a session, one line, and only when most of a title s
 
 test('sync --local writes the views and nothing else: a records push never deletes or archives a record', t => {
   const {root, run} = project(t);
-  run(['item', 'open', 'A finished job', '--holder', 'sam', '--tags', 'job']);
+  run(['item', 'open', 'A finished job', '--holder', 'sam', '--tags', 'group']);
   run(['item', 'done', 'a-finished-job', '--outcome', 'landed']);
   run(['decide', 'The first rule', '--name', 'first-rule']);
   run(['decide', 'The second rule', '--name', 'second-rule', '--supersedes', 'first-rule']);

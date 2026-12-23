@@ -8,11 +8,12 @@ import {
   cmdWord, containsCredential, decisionsShown, fail, findDecisions, gitStateFile, isCorrection,
   isHarnessText, isLiveWork, isPersonWords, isRelayPrompt, laneConfig, laneWordsMatch, loadProcedures,
   normQuoteText, nowInZone, oneTool, optionText, pageBody, parseTimestamp, proceduresOn, readMyLane,
-  readRecords, redactKeys, shortStamp, typedWithUpload, unsavedMessages, writeFileAtomic,
+  readRecords, redactKeys, shortStamp, typedWithUpload, unsavedMessages, writeFileAtomic, handedIn, typedIn
 } from '../core.mjs';
 import {beforeReport, isStamped, logStop, stampDraft} from '../before.mjs';
 import {answeredAlready, answeredLines} from '../choice.mjs';
 import {knownItemLines, proceduresFor} from '../brief.mjs';
+import {projectHint} from '../projects.mjs';
 import {
   commandShape, hookTool, laneActivity, laneBoardFit, noteRepeats, repeatName,
   repeatedUnnamed, scriptsRun,
@@ -335,6 +336,7 @@ export function writeClaudeHooks(root, {settingsPath = '', command = 'npx recoll
   add('SessionStart', 'hello');
   add('PreToolUse', 'pre', 'Bash|Read|Write|Edit|MultiEdit|mcp__.*');
   add('PostToolUse', 'tool', 'Bash');
+  add('PostToolUseFailure', 'tool', 'Bash');
   if (added) writeFileAtomic(path, JSON.stringify(settings, null, 2) + '\n');
   return added ? `${added} hook(s) written` : 'kept existing';
 }
@@ -371,8 +373,8 @@ export async function cmdInstallHooks(root, cfg, flags, pos, opts = {}) {
 
 export async function cmdHook(root, cfg, sub, flags = {}, opts = {}) {
   let input = {};
-  if (!process.stdin.isTTY) {
-    const raw = readFileSync(0, 'utf8');
+  if (!typedIn()) {
+    const raw = handedIn();
     try { input = JSON.parse(raw); } catch { input = {prompt: raw}; }
     if (!input || typeof input !== 'object') input = {prompt: raw};
   }
@@ -386,10 +388,12 @@ export async function cmdHook(root, cfg, sub, flags = {}, opts = {}) {
   try { appendRowAtomic(gitStateFile(root, 'recollector-hooks.tsv'), `${sub}\t${new Date().toISOString()}`); } catch {}
   if (sub === 'tool') {
     syncTranscript(root, cfg, input, lane);
+    const failed = input.hook_event_name === 'PostToolUseFailure';
+    if (failed) input.tool_response = {stdout: '', stderr: String(input.error || '')};
     opts.noteFailure?.(root, input);
-    hookTool(root, cfg, lane, input);
+    if (!failed) hookTool(root, cfg, lane, input);
     const said = opts.pluginLines?.(root, cfg, 'result', input) || [];
-    if (said.length) console.log(JSON.stringify({hookSpecificOutput: {hookEventName: 'PostToolUse', additionalContext: said.join('\n').slice(0, HOOK_BUDGET)}}));
+    if (said.length) console.log(JSON.stringify({hookSpecificOutput: {hookEventName: failed ? 'PostToolUseFailure' : 'PostToolUse', additionalContext: said.join('\n').slice(0, HOOK_BUDGET)}}));
     return;
   }
   if (sub === 'pre') return hookPre(root, cfg, input, lane, opts);
@@ -457,7 +461,7 @@ export async function cmdHook(root, cfg, sub, flags = {}, opts = {}) {
       }
     }
     if (mission) console.log(clip(mission.title.replace(/^MISSION:?\s*/i, 'MISSION: '), 160));
-    if (!relay) for (const l of knownItemLines(root, cfg, text, {items: workItems})) console.log(l);
+    if (!relay) for (const l of [...projectHint(root, cfg, text, workItems), ...knownItemLines(root, cfg, text, {items: workItems})]) console.log(l);
     if (lane) {
       const re = laneWordsMatch(lane);
       if (!relay && (STATUS_ASK.test(text) || (re && re.test(text)) || boardShownAgoMs(root) > 2 * 3600000)) {

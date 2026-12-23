@@ -1,4 +1,4 @@
-import {existsSync, readFileSync} from 'node:fs';
+import {existsSync, readFileSync, statSync} from 'node:fs';
 import {join} from 'node:path';
 import {CLOSED_STATUSES, COMMON, behindLines, briefParkLines, cleanBranchRef, clip, escRegex, loadDecisions, extractLatestDateFromText, fail, formatAge, gitOut, gitStateFile, gitTry, isLiveWork, isPersonWords, laneGroup, laneLogFile, latestItemTimestamp, loadProcedures, loadWords, loadWork, nowInZone, oneTool, parseList, parseTimestamp, printDecided, printProcedure, strongDecisions, procedureMatches, saysTerm, searchTerms, searchText, shortStamp, specLines, stampMs, textStems, topicGroups, writeFileAtomic} from './core.mjs';
 import {ownWordsOn} from './cite.mjs';
@@ -328,11 +328,18 @@ export function formatYourMove(w, cfg, nowZ, L = null) {
   return `- ${parts.join(' | ')} [${w.id.slice(0, 40)}]`;
 }
 
-export function unpushedLines(root, cfg, nowMs = Date.now()) {
+function uncommittedLines(root, cfg, nowMs) {
+  const files = gitOut(root, ['status', '--porcelain', '--untracked-files=all', '--', cfg.recordsDir], 8000).split('\n').filter(l => l && !l.startsWith(' D')).map(l => join(root, l.slice(3).replace(/^"|"$/g, ''))).filter(f => existsSync(f));
+  if (!files.length || !gitOut(root, ['remote'], 5000).trim()) return [];
+  const minutes = Math.round((nowMs - Math.min(...files.map(f => statSync(f).mtimeMs))) / 60000);
+  return minutes < (cfg.raw?.unpushedMinutes ?? 30) ? [] : [`RECORDS IN NO COMMIT: ${files.length} file${files.length === 1 ? '' : 's'}, the oldest ${minutes} minutes old. They are on this machine alone: ${cfg.raw?.recordsPush || 'recollector sync'}`];
+}
+export function unpushedLines(root, cfg, nowMs = Date.now()) { return [...uncommittedLines(root, cfg, nowMs), ...unpushedCommits(root, cfg, nowMs)]; }
+function unpushedCommits(root, cfg, nowMs) {
   let up = gitOut(root, ['rev-parse', '--abbrev-ref', '@{u}'], 5000).trim();
   if (!up) {
     const b = gitOut(root, ['rev-parse', '--abbrev-ref', 'HEAD'], 5000).trim();
-    if (!b || !gitTry(root, ['rev-parse', '--verify', `origin/${b}`], 5000).ok) return [];
+    if (!b || b === 'HEAD' || !gitTry(root, ['rev-parse', '--verify', `origin/${b}`], 5000).ok) return [];
     up = `origin/${b}`;
   }
   const times = gitOut(root, ['log', '--format=%ct', `${up}..HEAD`], 5000).split('\n').filter(Boolean).map(Number);
@@ -546,11 +553,11 @@ export function formatWaitingLines(ctx) {
 }
 export function formatBriefWorkLines(w, {full = false, ctx}) {
   const {cfg, now, doneHits} = ctx, {ageStr, pastDue, stale} = workItemAgeState(w, cfg, now), doneHit = doneHits.get(w.id);
-  const duePart = w.due ? `, due ${shortStamp(w.due)}${pastDue ? ' OVERDUE' : ''}` : '';
+  const duePart = w.due ? `, due ${shortStamp(w.due)}${pastDue ? ' OVERDUE' : ''}` : '', newest = newestItemNote(w) || '', note = /^\S+ \S+ \S+: (?:Opened \([^)]*\)|(?:(?:tags|order|lane|section|view) -> [^;]*(?:; |$))+)$/.test(newest) ? '' : newest;
   const lines = [
     `[${w.label}] ${w.id}${w.date ? ` (${w.date})` : ''}: ${w.title}${w.holder ? ` [${w.holder}]` : ''}${full && w.file ? ` — ${w.file}` : ''}`,
-    `  next: ${w.next || '(none)'}${doneHit ? ` — next names ${doneHit.token}, which ${doneHit.verb} ${doneHit.when} (${doneHit.source}): this item's next is done` : ''}`,
-    `  note: ${newestItemNote(w) || '(none)'} | ${ageStr}${duePart}${stale ? ' STALE' : ''}`,
+    ...(w.next || doneHit ? [`  next: ${w.next || '(none)'}${doneHit ? ` — next names ${doneHit.token}, which ${doneHit.verb} ${doneHit.when} (${doneHit.source}): this item's next is done` : ''}`] : []),
+    ...(note || duePart || stale ? [`  note: ${note ? `${note} | ` : ''}${ageStr}${duePart}${stale ? ' STALE' : ''}`] : []),
   ];
   if (full && w.rawBody?.trim()) lines.push(...w.rawBody.trim().split('\n').map(l => `  ${l}`));
   return lines;

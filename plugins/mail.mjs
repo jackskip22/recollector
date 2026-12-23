@@ -1,8 +1,7 @@
-import {execFileSync} from 'node:child_process';
-import {existsSync, mkdtempSync, readFileSync, rmSync} from 'node:fs';
-import {tmpdir} from 'node:os';
+import {existsSync, readFileSync} from 'node:fs';
 import {join} from 'node:path';
-import {fail as coreFail, gitStateFile, hasGitRemote, loadConfig, mailConfig, nowInZone, posix, rejectInventedTimeFlags, slugify, writeFileAtomic, writeItem} from '../core.mjs';
+import {fail as coreFail, gitStateFile, loadConfig, mailConfig, nowInZone, posix, rejectInventedTimeFlags, slugify, writeFileAtomic, writeItem, handedIn} from '../core.mjs';
+import {commitToBranch, fetchRef, git, localRef, tryGit} from '../branch.mjs';
 
 export {mailConfig};
 
@@ -13,7 +12,6 @@ function fail(msg, code = 1) {
 
 const slug = (s, maxLen = 48) => slugify(s, maxLen) || 'note';
 const sleepAsync = ms => new Promise(r => setTimeout(r, ms));
-const sleepSync = ms => Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, ms);
 
 function utcStamp(date = new Date()) {
   const p = n => String(n).padStart(2, '0');
@@ -30,59 +28,16 @@ function mailSettings(cfg = {}) {
   };
 }
 
-function git(root, args, opts = {}) {
-  return execFileSync('git', ['-c', 'core.quotepath=false', '-C', root, ...args], {
-    encoding: 'utf8', maxBuffer: 1 << 25, stdio: ['pipe', 'pipe', 'pipe'], ...opts,
-  });
-}
-
-function tryGit(root, args, opts = {}) {
-  try { return {ok: true, out: git(root, args, opts)}; }
-  catch (err) { return {ok: false, out: String(err.stdout || ''), err: String(err.stderr || err.message || '')}; }
-}
+const commitWithPlumbing = (root, remote, branch, message, change, author = 'agent') => commitToBranch(root, remote, branch, message, change, {author, fail});
 
 function ensureGitRepo(root) {
   if (!tryGit(root, ['rev-parse', '--git-dir']).ok) fail(`not a Git repository: ${root} (run "git init" first)`);
-}
-
-function localMailRef(root, remote, branch) {
-  for (const ref of [`refs/remotes/${remote}/${branch}`, `refs/heads/${branch}`]) {
-    if (tryGit(root, ['rev-parse', '--verify', ref]).ok) return ref;
-  }
-  return null;
-}
-
-function fetchMailRef(root, remote, branch) {
-  if (hasGitRemote(root, remote)) {
-    if (tryGit(root, ['fetch', '-q', remote, `+${branch}:refs/remotes/${remote}/${branch}`]).ok) return `refs/remotes/${remote}/${branch}`;
-    if (tryGit(root, ['fetch', '-q', remote, branch]).ok) return 'FETCH_HEAD';
-    return localMailRef(root, remote, branch);
-  }
-  return tryGit(root, ['rev-parse', '--verify', `refs/heads/${branch}`]).ok ? `refs/heads/${branch}` : null;
 }
 
 function defaultSender(root) {
   if (process.env.RECOLLECTOR_FROM) return slug(process.env.RECOLLECTOR_FROM, 24);
   const cfg = tryGit(root, ['config', 'user.name']);
   return cfg.ok && cfg.out.trim() ? slug(cfg.out.trim(), 24) : 'agent';
-}
-
-function buildCommitEnv(root, baseEnv, authorHint = 'agent') {
-  const env = {...baseEnv};
-  if (!env.GIT_AUTHOR_NAME || !env.GIT_COMMITTER_NAME) {
-    const cfgName = tryGit(root, ['config', 'user.name']);
-    const name = (cfgName.ok && cfgName.out.trim()) || authorHint || 'recollector';
-    env.GIT_AUTHOR_NAME ||= name;
-    env.GIT_COMMITTER_NAME ||= name;
-  }
-  if (!env.GIT_AUTHOR_EMAIL || !env.GIT_COMMITTER_EMAIL) {
-    const cfgEmail = tryGit(root, ['config', 'user.email']);
-    const id = String(authorHint || 'agent').toLowerCase().replace(/[^a-z0-9]+/g, '-').replace(/^-+|-+$/g, '') || 'agent';
-    const email = (cfgEmail.ok && cfgEmail.out.trim()) || `${id}@recollector.local`;
-    env.GIT_AUTHOR_EMAIL ||= email;
-    env.GIT_COMMITTER_EMAIL ||= email;
-  }
-  return env;
 }
 
 function isMailMessagePath(filePath, folder) {
@@ -92,38 +47,6 @@ function isMailMessagePath(filePath, folder) {
 function parseMailStampMs(filename) {
   const m = /^(\d{4})(\d{2})(\d{2})T(\d{2})(\d{2})(\d{2})?Z/.exec(filename);
   return m ? Date.UTC(Number(m[1]), Number(m[2]) - 1, Number(m[3]), Number(m[4]), Number(m[5]), Number(m[6] || '0')) : null;
-}
-
-function commitWithPlumbing(root, remote, branch, message, mutateIndex, authorHint = 'agent') {
-  const useRemote = hasGitRemote(root, remote), maxTries = 12;
-  for (let attempt = 1; attempt <= maxTries; attempt++) {
-    const parentRef = fetchMailRef(root, remote, branch);
-    const parentSha = parentRef ? git(root, ['rev-parse', parentRef]).trim() : null;
-    const scratch = mkdtempSync(join(tmpdir(), 'recollector-mail-'));
-    const env = buildCommitEnv(root, {...process.env, GIT_INDEX_FILE: join(scratch, 'index')}, authorHint);
-    try {
-      if (parentSha) git(root, ['read-tree', parentSha], {env});
-      const result = mutateIndex({env, parentSha});
-      if (result && typeof result === 'object' && result.skip) return {commitSha: null, result: result.value};
-      const tree = git(root, ['write-tree'], {env}).trim();
-      const commitArgs = ['commit-tree', tree, '-m', message, ...(parentSha ? ['-p', parentSha] : [])];
-      const commitSha = git(root, commitArgs, {env}).trim();
-      if (useRemote) {
-        const pushRes = tryGit(root, ['push', '-q', remote, `${commitSha}:refs/heads/${branch}`]);
-        if (pushRes.ok) { tryGit(root, ['update-ref', `refs/remotes/${remote}/${branch}`, commitSha]); return {commitSha, result}; }
-        if (attempt < maxTries) { sleepSync(attempt * 50 + Math.floor(Math.random() * 40)); continue; }
-        fail(`push to ${remote}/${branch} failed after ${maxTries} attempts: ${pushRes.err.trim()}`);
-      } else {
-        const updRes = tryGit(root, ['update-ref', `refs/heads/${branch}`, commitSha, parentSha || '']);
-        if (updRes.ok) return {commitSha, result};
-        if (attempt < maxTries) { sleepSync(attempt * 20 + Math.floor(Math.random() * 25)); continue; }
-        fail(`concurrent update to ${branch} failed after ${maxTries} attempts: ${updRes.err.trim()}`);
-      }
-    } finally {
-      rmSync(scratch, {recursive: true, force: true});
-    }
-  }
-  fail('mail commit failed');
 }
 
 function appendCleanupsLine(root, env, parentSha, folder, line) {
@@ -175,7 +98,7 @@ export function ensureMailGuardWorkflow(root, branch = 'mail') {
 export function checkMailAlerts(root, mailCfg, opts = {}) {
   const {folder, remote, branch, alarmFraction, alarmMaxFiles} = mailSettings(mailCfg);
   const limit = opts.limit || 50;
-  const ref = opts.fetch === false ? localMailRef(root, remote, branch) : fetchMailRef(root, remote, branch);
+  const ref = opts.fetch === false ? localRef(root, remote, branch) : fetchRef(root, remote, branch);
   if (!ref) return {checked: 0, alerts: [], ref: null};
   const restoredShas = new Set(), cleanupsPath = `${folder}/CLEANUPS.md`;
   const cleanupsShow = tryGit(root, ['show', `${ref}:${cleanupsPath}`]);
@@ -259,7 +182,7 @@ function openAsk(root, cfg, to, from, subject, destPath) {
       title: `Ask from ${from}: ${subject}`,
       holder: lane ? String(lane[1].holder || to) : to,
       lane: lane ? lane[0] : undefined,
-      tags: ['job'],
+      tags: ['group'],
       next: `answer ${from}'s ask (${destPath}). Only ${from} closes it`,
     });
     console.log(`ask opened ${res.id}${lane ? ` on lane ${lane[0]}` : ''}`);
@@ -281,7 +204,7 @@ function cmdSend(root, mailCfg, flags, pos, cfg = null) {
     const text = String(flags.body).replace(/\r\n/g, '\n');
     content = Buffer.from(text.endsWith('\n') ? text : `${text}\n`, 'utf8');
   } else if (fileArg === '-') {
-    content = readFileSync(0);
+    content = handedIn(null);
   } else {
     if (!existsSync(fileArg)) fail(`message file not found: ${fileArg}`);
     try { content = readFileSync(fileArg); } catch (err) { fail(`cannot read message file "${fileArg}": ${err.message}`); }
@@ -314,7 +237,7 @@ function cmdList(root, mailCfg, flags, pos) {
   const includeDone = Boolean(flags.all), since = flags.since ? String(flags.since).trim() : '';
   const alertRes = checkMailAlerts(root, mailCfg, {fetch: true});
   for (const line of formatMailAlerts(alertRes.alerts)) console.log(line);
-  const ref = alertRes.ref || fetchMailRef(root, remote, branch);
+  const ref = alertRes.ref || fetchRef(root, remote, branch);
   if (!ref) { console.log('(no mail)'); return; }
   const prefix = `${folder}/${name}/`, donePrefix = `${folder}/${name}/done/`;
   const listed = tryGit(root, ['ls-tree', '-r', '--name-only', ref, '--', prefix]);
@@ -344,7 +267,7 @@ async function cmdWatch(root, mailCfg, flags, pos) {
     const subject = (/^subject:\s*(.*)$/im.exec(head)?.[1] || path.split('/').pop().replace(/\.md$/, '')).trim();
     return {subject, isAsk: /^ask:\s*open/im.test(head) || ASKS.test(subject)};
   };
-  let ref = fetchMailRef(root, remote, branch);
+  let ref = fetchRef(root, remote, branch);
   const hasState = existsSync(statFile);
   const seen = hasState ? new Set(readFileSync(statFile, 'utf8').split('\n').filter(Boolean))
     : (flags.unread ? new Set() : new Set(ref ? inbox(ref) : []));
@@ -365,7 +288,7 @@ async function cmdWatch(root, mailCfg, flags, pos) {
     }
     if (flags.once) return;
     await sleepAsync(every);
-    ref = fetchMailRef(root, remote, branch);
+    ref = fetchRef(root, remote, branch);
   }
 }
 
@@ -373,7 +296,7 @@ function cmdRead(root, mailCfg, pos) {
   const [rawPath] = pos;
   if (!rawPath) fail('usage: recollector mail read <path>');
   const mailPath = posix(rawPath).replace(/^\/+/, ''), {remote, branch} = mailSettings(mailCfg);
-  const ref = fetchMailRef(root, remote, branch);
+  const ref = fetchRef(root, remote, branch);
   if (!ref) fail(`mail branch "${branch}" does not exist yet`);
   const res = tryGit(root, ['show', `${ref}:${mailPath}`]);
   if (!res.ok) fail(`message not found: ${mailPath}`);
@@ -476,7 +399,7 @@ function cmdRestore(root, mailCfg, flags, pos) {
   const [targetArg] = pos;
   if (!targetArg) fail('usage: recollector mail restore <commit> [--who <name>]');
   const {folder, remote, branch} = mailSettings(mailCfg), who = flags.who ? slug(flags.who, 32) : defaultSender(root), stamp = utcStamp();
-  const ref = fetchMailRef(root, remote, branch);
+  const ref = fetchRef(root, remote, branch);
   if (!ref) fail(`mail branch "${branch}" does not exist yet`);
   const targetRes = tryGit(root, ['rev-parse', '--verify', targetArg]);
   if (!targetRes.ok) fail(`commit not found: ${targetArg}`);

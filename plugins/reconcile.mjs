@@ -4,10 +4,11 @@ import {dirname, join} from 'node:path';
 import {tmpdir} from 'node:os';
 import {
   CLOSED_STATUSES, appendRowAtomic, clip, findRecord, gitOut, gitTry, hasGitRemote, isMissionDecision,
-  jobOf, loadDecisions, loadWork, nowInZone, parseList, parseTimestamp, shortStamp, withRecordsLock,
+  loadDecisions, loadWork, nowInZone, parseList, parseTimestamp, shortStamp, withRecordsLock,
   writeFileAtomic, writeItem,
   cachePath, dispositionsPath, readCache,
 } from '../core.mjs';
+import {projectOf} from '../projects.mjs';
 
 const HOUR = 3600000, DAY = 24 * HOUR, SAVED_LIMIT_MS = 4 * 60000;
 const git = (root, args, timeout = 120000) => gitOut(root, args, timeout);
@@ -476,7 +477,7 @@ export function incomingLines(root, cfg, {nowMs = Date.now(), limit = 5, counts 
     const {oldN, shown} = pick(open, limit);
     out.push(`INCOMING WORK NOT ON THE BOARD (${open.length}: sent to the lead, no home holds it, no item or disposition names it; newest first${oldN ? ', then the longest waiting' : ''}):`,
       ...shown.map(n => `- ${n.branch}: from ${n.from}, ${atStamp(cfg, n.epochMs)} (${n.mail})`), ...(open.length > shown.length ? [`- and ${open.length - shown.length} more (recollector incoming)`] : []),
-      `Each stays here until it lands, a work item under its job names it (recollector item open "<title>" --job <job-id> --note "from <mail>"), or ${dispositionsPath(cfg)} records its fate.`);
+      `Each stays here until it lands, a work item names it (recollector item open "<title>" --project <id> --note "from <mail>"), or ${dispositionsPath(cfg)} records its fate.`);
   }
   try { const mailed = new Set(open.map(n => n.branch)); loose = unrecorded(root, cfg, {nowMs}).filter(b => !mailed.has(b.branch)); } catch {}
   if (loose.length) {
@@ -530,7 +531,7 @@ function droppedByName(root, cfg) {
 }
 
 export function stillOpen(root, cfg, item, items, {nowMs = Date.now()} = {}) {
-  const pieces = items.filter(w => w.id !== item.id && !CLOSED_STATUSES.has(w.status) && jobOf(w) === item.id);
+  const pieces = items.filter(w => w.id !== item.id && !CLOSED_STATUSES.has(w.status) && projectOf(w) === item.id);
   const own = parseList(item.meta?.branches ?? item.branches).map(b => b.replace(/^(?:refs\/remotes\/)?origin\//, ''));
   if (!own.length) return {pieces, branches: []};
   const scope = refScope(root);

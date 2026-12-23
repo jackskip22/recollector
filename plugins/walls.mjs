@@ -1,6 +1,6 @@
 import {existsSync, readFileSync} from 'node:fs';
 import {join} from 'node:path';
-import {appendRowAtomic, clip, gitStateFile, nowInZone, readRecords, withRecordsLock} from '../core.mjs';
+import {appendRowAtomic, clip, gitStateFile, nowInZone, readRecords, withRecordsLock, unionMerge} from '../core.mjs';
 
 const HOST = /\bhttps?:\/\/(?:[^\s/@'"]*@)?((?:[a-z0-9-]+\.)+[a-z]{2,})\b/gi;
 const REFUSED = /HTTP Error (403|407|429)\b|\bHTTP\/[\d.]+ (403|407|429)\b|CONNECT tunnel failed, response (\d{3})|\b(403) Forbidden\b|\b(429) Too Many Requests\b/i;
@@ -23,6 +23,7 @@ export function noteWall(root, cfg, input) {
   const said = REFUSED.exec(out), hosts = hostsIn(input?.tool_input?.command), sites = new Set(hosts.map(h => siteOf(h).domain));
   if (!said || sites.size !== 1) return;
   const file = wallsFile(root, cfg), now = nowInZone(cfg);
+  if (!existsSync(file)) unionMerge(root, `${cfg.recordsDir}/walls.tsv`);
   withRecordsLock(root, () => appendRowAtomic(file, [now.stamp, [...sites][0], said.slice(1).find(Boolean)].join('\t')));
 }
 

@@ -1,6 +1,7 @@
+import {isatty} from 'node:tty';
 import {execFileSync, spawnSync} from 'node:child_process';
 import {createHash, randomUUID} from 'node:crypto';
-import {appendFileSync, existsSync, mkdirSync, readdirSync, readFileSync, realpathSync, renameSync, rmSync, rmdirSync, statSync, unlinkSync, writeFileSync} from 'node:fs';
+import {appendFileSync, existsSync, mkdirSync, readdirSync, readFileSync, realpathSync, renameSync, rmSync, rmdirSync, statSync, unlinkSync, writeFileSync, readSync} from 'node:fs';
 import {basename, dirname, join, relative, resolve} from 'node:path';
 import {assertCites, unquotedFigures} from './cite.mjs';
 import {applyAskFields, cmdDecideChoice, matchNoDecisions, parsePipeList, resolveParkStatus} from './choice.mjs';
@@ -50,7 +51,7 @@ export const dispositionsPath = cfg => cfg?.raw?.reconcile?.dispositions || cfg?
 export const DEFAULT_STATUSES = ['running', 'waiting on the owner', 'blocked', 'queued', 'idea', 'done', 'declined', 'parked'];
 export const CLOSED_STATUSES = new Set(['done', 'declined', 'superseded']);
 export const CLOCK_GRACE_MS = 5 * 60 * 1000;
-export const WORK_KEY_ORDER = ['id', 'title', 'area', 'status', 'priority', 'holder', 'lane', 'where', 'next', 'agent_note', 'question', 'options', 'asked', 'answered', 'due', 'minutes', 'done_when', 'updated', 'status_inferred', 'words', 'tags', 'view', 'section', 'order', 'branches', 'evidence', 'proof'];
+export const WORK_KEY_ORDER = ['id', 'title', 'names', 'area', 'status', 'priority', 'holder', 'lane', 'where', 'next', 'agent_note', 'question', 'options', 'asked', 'answered', 'due', 'minutes', 'done_when', 'updated', 'status_inferred', 'words', 'tags', 'view', 'section', 'order', 'branches', 'evidence', 'proof'];
 export const DECISION_KEY_ORDER = ['id', 'title', 'area', 'status', 'pin', 'once', 'home', 'spec', 'test', 'topics', 'words', 'supersedes', 'superseded_by', 'beside', 'updated'];
 export const PROCEDURE_KEY_ORDER = ['id', 'title', 'owner', 'when', 'on', 'tool', 'updated', 'words', 'replaced', 'tags', 'section', 'order'];
 export const FUNDAMENTALS_MAX = 12;
@@ -69,7 +70,33 @@ export const escRegex = s => String(s).replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
 export const fail = msg => { throw new Error(msg); };
 export const clip = (str, max = 120) => { const c = String(str || '').replace(/\s+/g, ' ').trim(); return c.length > max ? c.slice(0, max - 3).replace(/[\ud800-\udbff]$/, '') + '...' : c; };
 export const optionText = v => (typeof v === 'string' ? v.trim() : '');
-export const optionBody = v => (v === '-' ? readFileSync(0, 'utf8').trim() : optionText(v));
+export const typedIn = () => isatty(0);
+export function handedIn(encoding = 'utf8') {
+  void process.stdin;
+  const parts = [], room = Buffer.alloc(1 << 16);
+  let last = Date.now();
+  for (;;) {
+    let n = 0;
+    try { n = readSync(0, room, 0, room.length, null); } catch (err) {
+      if (err.code === 'EOF') break;
+      if (err.code !== 'EAGAIN') throw err;
+      if (parts.length && Date.now() - last > 30000) fail('the text that was handed in stopped in the middle for 30 seconds, so nothing was done with it. Hand it in again');
+      if (!parts.length && Date.now() - last > 10000) { console.error('recollector: nothing was handed in for 10 seconds'); break; }
+      Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, 10);
+      continue;
+    }
+    if (!n) break;
+    parts.push(Buffer.from(room.subarray(0, n)));
+    last = Date.now();
+  }
+  const all = Buffer.concat(parts);
+  return encoding ? all.toString(encoding) : all;
+}
+export const optionBody = v => (v === '-' ? handedIn().trim() : optionText(v));
+export function unionMerge(root, rel) {
+  const path = join(root, '.gitattributes'), had = existsSync(path) ? readFileSync(path, 'utf8') : '';
+  if (!had.includes(`${rel} merge=union`)) writeFileAtomic(path, `${had}${had && !had.endsWith('\n') ? '\n' : ''}${rel} merge=union\n`);
+}
 export const draftHash = text => createHash('sha256').update(String(text).replace(/\s+/g, ' ').trim()).digest('hex');
 export const isRelayPrompt = text => /^(?:@["“]|<cross-session-message\b)/.test(String(text || '').trim());
 export const parseList = val => (val ? String(val).split(',').map(s => s.trim()).filter(Boolean) : []);
@@ -335,10 +362,16 @@ export function slugify(text, maxLen = 64) {
   return s;
 }
 
+export function wholeSlug(text, maxLen = 64) {
+  const s = slugify(text, maxLen), cut = s.lastIndexOf('-');
+  return slugify(text, maxLen + 1).length > s.length && cut > maxLen / 3 ? s.slice(0, cut) : s;
+}
 export function recordSlug(dir, name, title, update = false) {
-  let slug = slugify(name || title);
-  if (!name && !update) for (let seq = 2; existsSync(join(dir, `${slug}.md`)); seq++) slug = `${slugify(name || title)}-${seq}`;
-  return slug;
+  if (name || update) return slugify(name || title);
+  const slug = wholeSlug(title);
+  let own = slug;
+  for (let seq = 2; existsSync(join(dir, `${own}.md`)); seq++) own = `${slug}-${seq}`;
+  return own;
 }
 
 export function parseFrontMatter(text) {
@@ -419,7 +452,7 @@ export function loadConfig(root) {
     areas: Array.isArray(raw.areas) && raw.areas.length ? raw.areas : ['general'],
     statuses: Array.isArray(raw.statuses) && raw.statuses.length ? raw.statuses : DEFAULT_STATUSES,
     views: views.map(v => ({...v, path: repoPath(v.path)})),
-    plugins: [...new Set([...(Array.isArray(raw.plugins) ? raw.plugins.map(String) : []), ...(raw.walls === false ? [] : ['walls'])])],
+    plugins: [...new Set([...(Array.isArray(raw.plugins) ? raw.plugins.map(String) : []), ...['walls', 'flaky'].filter(name => raw[name] !== false)])],
     person: raw.person || null,
     logs: (Array.isArray(raw.logs) ? raw.logs : []).map(l => l?.path ? {...l, path: repoPath(l.path)} : l),
     journal: Array.isArray(raw.journal) ? raw.journal : [],
@@ -546,7 +579,7 @@ export function assertTheirs(byCite, ids) {
 export function citedWords(root, cfg, ids) {
   if (!ids.length) return new Map();
   const words = loadWords(root, cfg);
-  for (const id of ids) if (!words.byCite.has(id)) { assertCites(root, cfg, id, words); fail(`no recorded words have the cite ${id}: copy it from records/words/<day>.md (grep -n "## w-")`); }
+  for (const id of ids) if (!words.byCite.has(id)) { assertCites(root, cfg, id, words); fail(/^w-\d{8}-/.test(id) ? `write the whole cite: ${[...words.byCite.keys()].find(c => c.endsWith(`#${id}`)) || `<day>#${id}`}` : /#w-\d{8}-/.test(id) ? `no recorded words have the cite ${id}: copy it from records/words/<day>.md (grep -n "## w-")` : `--words takes the cite of words that are saved. Save them first, it prints the cite: recollector save "<their words>"`); }
   assertTheirs(words.byCite, ids);
   return words.byCite;
 }
@@ -844,7 +877,7 @@ export function parkWork(root, cfg, closed, res) {
   const topics = loadParked(root, cfg);
   if (topics.length) for (const w of res.items) {
     if (closed.has(w.status) || ['parked', 'idea'].includes(w.status) || w.tags.some(t => /^(keep|job)$/i.test(t))) continue;
-    const t = parkedTopicOf(topics, `${w.title} ${w.tags.filter(t => !/^job:/i.test(t)).join(' ')} area:${w.area}`, w.tags.join(' '));
+    const t = parkedTopicOf(topics, `${w.title} ${w.tags.filter(t => !/^(?:group|job):/i.test(t)).join(' ')} area:${w.area}`, w.tags.join(' '));
     if (t) { w.parkedBy = t.id; w.status = 'parked'; }
   }
   return res;
@@ -977,7 +1010,7 @@ export const myLaneFile = root => gitStateFile(root, 'recollector-lane');
 export const readMyLane = root => { try { return readFileSync(myLaneFile(root), 'utf8').trim(); } catch { return ''; } };
 export function laneConfig(cfg, id, root = '') {
   const lanes = cfg.raw?.lanes || {}, key = (id && id !== true ? String(id) : '') || process.env.RECOLLECTOR_LANE || (root ? readMyLane(root) : '');
-  if (!key) return null;
+  if (!key || (key === 'all' && !lanes.all)) return null;
   if (!lanes[key]) fail(`unknown lane "${key}" (records/config.json lanes: ${Object.keys(lanes).join(', ') || 'none'})`);
   return {id: key, ...lanes[key]};
 }
@@ -987,106 +1020,12 @@ export const laneItems = (root, cfg, lane) => loadWork(root, cfg).items.filter(w
 export const statusKind = w => (w.status || '').toLowerCase().trim().split(/[\s:(,]/)[0];
 export const laneGroup = w => { const s = (w.status || '').toLowerCase(), k = statusKind(w); return k === 'parked' ? 'parked' : k === 'idea' ? 'idea' : s === 'queued' ? 'next' : /waiting|blocked|held/.test(s) ? 'waiting' : 'flight'; };
 
-const PIECE_TAG = /^job:(.+)$/i;
-export const jobOf = w => (w.tags || parseList(w.meta?.tags)).map(t => PIECE_TAG.exec(String(t))?.[1]?.trim()).find(Boolean) || '';
-export const isJobItem = (w, items) => (w.tags || parseList(w.meta?.tags)).some(t => String(t).toLowerCase() === 'job') || items.some(p => p !== w && jobOf(p) === w.id);
-const isOpenItem = w => !CLOSED_STATUSES.has(w.status);
-
 export function matchesHolder(w, holder) {
   if (!holder) return true;
   const want = String(holder).trim().toLowerCase(), raw = String(w.holder || '').trim().toLowerCase();
   if (!raw) return false;
   const first = raw.split(/[\s(;,]/)[0];
   return raw === want || first === want || raw.startsWith(`${want} `) || raw.startsWith(`${want}(`);
-}
-
-export function jobBoardLines({work, items, lane = null, holder = '', moveIds = new Set(), askedIds = new Set(), compact = false, level = 0, L = null, line, byOldest}) {
-  const open = work.filter(isOpenItem), jobIds = new Set(open.filter(w => isJobItem(w, open)).map(w => w.id));
-  if (!jobIds.size) return null;
-  const rank = {flight: 0, waiting: 1, next: 2}, order = (a, b) => rank[laneGroup(a)] - rank[laneGroup(b)] || (laneGroup(a) === 'next' ? a.order - b.order : 0) || byOldest(a, b);
-  const live = open.filter(w => !jobIds.has(w.id) && w.status !== 'closing' && rank[laneGroup(w)] !== undefined && !moveIds.has(w.id) && !askedIds.has(w.id)).sort(order);
-  const loose = live.filter(w => !jobIds.has(jobOf(w)) && items.includes(w)), out = [];
-  const allJobs = open.filter(w => jobIds.has(w.id)).sort((a, b) => a.order - b.order || a.title.localeCompare(b.title));
-  const laneRe = lane ? laneWordsMatch(lane) : null;
-  const jobIsMine = j => {
-    const pieces = live.filter(w => jobOf(w) === j.id);
-    if (holder) return matchesHolder(j, holder) || pieces.some(w => matchesHolder(w, holder));
-    if (!lane) return true;
-    if (j.meta?.lane) return j.meta.lane === lane.id;
-    if (pieces.some(w => w.meta?.lane === lane.id)) return true;
-    if (laneRe && laneRe.test(`${j.title} ${j.id} ${(j.tags || []).join(' ')}`)) return true;
-    return !pieces.some(w => w.meta?.lane && w.meta.lane !== lane.id) && !laneRe;
-  };
-  const jobs = allJobs.filter(jobIsMine), otherJobs = allJobs.filter(j => !jobIsMine(j));
-  if (loose.length) {
-    out.push(`NOT UNDER A JOB (${loose.length}; put each under its job: item update <id> --job <job-id>, or make it a job: --tags job):`);
-    for (const w of loose.slice(0, compact ? 6 : Infinity)) out.push(line(w));
-    if (compact && loose.length > 6) out.push(`  + ${loose.length - 6} more: recollector item jobs`);
-  }
-  if (jobs.length) {
-    out.push(`JOBS (${jobs.length}; each stays open until every piece under it has landed or been dropped by name; recollector item jobs <id> shows one whole):`);
-    const perJob = compact ? [3, 2, 2, 1][level] ?? 1 : Infinity;
-    for (const j of jobs) {
-      const allPieces = live.filter(w => jobOf(w) === j.id);
-      const minePieces = holder ? allPieces.filter(w => matchesHolder(w, holder)) : (lane ? allPieces.filter(w => !w.meta?.lane || w.meta.lane === lane.id) : allPieces);
-      const otherPieceCount = allPieces.length - minePieces.length;
-      const quiet = open.filter(w => jobOf(w) === j.id && ['idea', 'parked'].includes(laneGroup(w))).length;
-      out.push(`JOB ${clip(j.title.replace(/^Job:\s*/i, ''), L ? L.title + 20 : 140)} [${j.holder || 'NO OWNER'}]: ${minePieces.length} open${otherPieceCount ? `, ${otherPieceCount} on other lanes` : ''}${quiet ? `, ${quiet} idea or parked` : ''}${j.status === 'closing' ? ', closing' : ''} [${j.id}]`);
-      for (const w of minePieces.slice(0, perJob)) out.push(`  ${line(w)}`);
-      if (minePieces.length > perJob) out.push(`    + ${minePieces.length - perJob} more: recollector item jobs ${j.id}`);
-    }
-  }
-  if (otherJobs.length) {
-    const otherOpen = otherJobs.reduce((n, j) => n + live.filter(w => jobOf(w) === j.id).length, 0);
-    out.push(`Other ${holder ? 'holders' : 'lanes'}: ${otherJobs.length} job${otherJobs.length === 1 ? '' : 's'}, ${otherOpen} open item${otherOpen === 1 ? '' : 's'} (recollector item jobs).`);
-  }
-  return out;
-}
-
-export function jobLines(root, cfg, {limit = 8} = {}) {
-  let items = [];
-  try { items = loadWork(root, cfg).items.filter(isOpenItem); } catch { return []; }
-  const jobs = items.filter(w => isJobItem(w, items)).sort((a, b) => (a.order ?? 999999) - (b.order ?? 999999) || a.title.localeCompare(b.title)), ids = new Set(items.map(w => w.id));
-  const orphans = items.filter(w => jobOf(w) && !ids.has(jobOf(w))), loose = items.filter(w => !jobOf(w) && !jobs.includes(w));
-  if (!jobs.length && !orphans.length) return loose.length ? [`NOT UNDER A JOB: all ${loose.length} open items. Make each job an item tagged job, and put the work started for it under it (recollector item update <id> --tags job:<job-id>); recollector item jobs lists them.`] : [];
-  const line = j => { const ps = items.filter(p => jobOf(p) === j.id), owner = ps.filter(p => !p.holder).length; return `- ${clip(j.title.replace(/^Job:\s*/i, ''), 90)} [${j.holder || 'NO OWNER'}]: ${ps.length ? `${ps.length} open${owner ? `, ${owner} with no owner` : ''}: ${ps.slice(0, 2).map(p => `${clip(p.title, 40)} (${p.holder || 'no owner'})`).join('; ')}${ps.length > 2 ? `; +${ps.length - 2} more` : ''}` : 'no pieces open'}${j.status === 'closing' ? ', closing' : ''} [${j.id.slice(0, 40)}]`; };
-  return [`JOBS (${jobs.length}; each stays open until every piece under it has landed or been dropped by name):`, ...jobs.slice(0, limit).map(line),
-    ...(jobs.length > limit ? [`- and ${jobs.length - limit} more (recollector item jobs)`] : []),
-    ...(orphans.length ? [`PIECES WHOSE JOB IS NOT OPEN (${orphans.length}): ${orphans.slice(0, 5).map(w => `${w.id.slice(0, 40)} -> ${jobOf(w)}`).join(', ')}`] : []),
-    ...(loose.length ? [`NOT UNDER A JOB (${loose.length}): put each under its job (recollector item update <id> --tags job:<job-id>) or tag it job; recollector item jobs lists them.`] : [])];
-}
-
-export function requireJob(root, cfg, flags) {
-  const tags = parseList(flags.tags).map(t => String(t).trim());
-  if (tags.some(t => t.toLowerCase() === 'job')) return;
-  const items = loadWork(root, cfg).items.filter(isOpenItem), jobs = items.filter(w => isJobItem(w, items));
-  const named = tags.map(t => /^job:(.+)$/i.exec(t)?.[1]?.trim()).find(Boolean);
-  if (named ? jobs.some(j => j.id === named) : !jobs.length) return;
-  fail([named ? `no open job ${named}.` : 'new work opens under a job: add --job <job-id>, or open it as a job with --tags job.',
-    ...(jobs.length ? ['Open jobs:', ...jobs.map(j => `  ${j.id}: ${clip(j.title, 100)} [${j.holder || 'no owner'}]`)] : ['No job is open: open one with recollector item job "<title>" --holder <who>.'])].join('\n'));
-}
-
-export function jobOpenFlags(flags, pos) {
-  const title = (flags.title && flags.title !== true ? String(flags.title) : pos.join(' ')).trim();
-  if (!title) fail('usage: recollector item job "<title>" --holder <who> [--words <cites>]');
-  return {...flags, title: /^job:/i.test(title) ? title : `Job: ${title}`, tags: [...parseList(flags.tags), 'job'].join(', ')};
-}
-
-export function cmdJob(root, cfg, id) {
-  const items = loadWork(root, cfg).items.filter(isOpenItem), job = items.find(w => w.id === id) || items.find(w => w.id.startsWith(id) && isJobItem(w, items));
-  if (!job) fail(`no open job ${id} (recollector item jobs lists them)`);
-  const pieces = items.filter(w => jobOf(w) === job.id);
-  console.log(`JOB ${job.title} [${job.holder || 'NO OWNER'}] (${job.status}) [${job.id}]`);
-  if (job.next) console.log(`  next: ${job.next}`);
-  for (const w of pieces) console.log(`  - ${w.status} | ${clip(w.title, 110)} | ${w.holder || 'no owner'}${w.next ? ` | next: ${clip(w.next, 120)}` : ''} [${w.id}]`);
-  if (!pieces.length) console.log('  no pieces open: when its work is done, recollector item done ' + job.id + ' --outcome "<what shipped>" --seen "<where a person sees it in the app>"');
-}
-
-export function cmdJobs(root, cfg) {
-  const lines = jobLines(root, cfg, {limit: Infinity}), items = loadWork(root, cfg).items.filter(isOpenItem);
-  const loose = items.filter(w => !jobOf(w) && !isJobItem(w, items));
-  for (const l of lines.length ? lines : ['jobs: no open work']) console.log(l);
-  for (const w of loose) console.log(`  - ${w.id}: ${clip(w.title, 100)} [${w.holder || 'no owner'}]`);
 }
 
 
@@ -1154,7 +1093,7 @@ export function cmdSettled(root, cfg, flags, rest = []) {
     for (const f of facts) console.log(`- ${f.title}`);
     return;
   }
-  const text = check === true || check === '-' ? readFileSync(0, 'utf8') : readFileSync(resolve(root, check), 'utf8');
+  const text = check === true || check === '-' ? handedIn() : readFileSync(resolve(root, check), 'utf8');
   const keyed = facts.map(f => ({f, keys: settledKeys(f.title)}));
   let hits = 0;
   text.split('\n').forEach((line, i) => {
@@ -1533,7 +1472,7 @@ export function cmdWord(root, cfg, flags, pos, opts = {}) {
     return res.recorded;
   }
   let text = pos.join(' ').trim();
-  if ((!text || text === '-') && !process.stdin.isTTY) text = readFileSync(0, 'utf8').trim();
+  if ((!text || text === '-') && !typedIn()) text = handedIn().trim();
   if (!text) fail('usage: recollector save <quote>');
   const res = recordWord(root, cfg, {
     text, tags: flags.tags, context: flags.context, source: flags.source, lane: flags.lane,
@@ -1788,7 +1727,7 @@ export function writeItem(root, cfg, op, opts = {}) {
       citedWords(root, c, wordCites);
       assertCites(root, c, [title, opts.next, opts.note, opts.done_when, opts.body, opts.ask, opts.options].filter(Boolean).join('\n'));
       const meta = {
-        id: slug, title, area, status, priority: workPriority(opts.priority, tagList.includes('promise') ? 'P0' : ''), holder,
+        id: slug, title, ...(opts.names && opts.names !== true ? {names: formatList(parseList(opts.names))} : {}), area, status, priority: workPriority(opts.priority, tagList.includes('promise') ? 'P0' : ''), holder,
         where: String(opts.where || '').trim(), next: nextWithoutTime(opts.next || ''),
         due: opts.due !== undefined ? (opts.due === true ? fail('--due requires a value') : parseDue(opts.due, now, c)) : '',
         minutes: opts.minutes !== undefined ? (opts.minutes === true ? fail('--minutes requires a value') : parseMinutes(opts.minutes)) : '',
@@ -1851,6 +1790,7 @@ export function writeItem(root, cfg, op, opts = {}) {
     const prevTags = parseList(entry.meta.tags), nextTags = applyTags(prevTags, opts.tags, opts.untag);
     const removedTags = prevTags.filter(t => !nextTags.some(x => x.toLowerCase() === t.toLowerCase()));
     if (formatList(nextTags) !== formatList(prevTags)) { const f = formatList(nextTags); if (f) entry.meta.tags = f; else delete entry.meta.tags; changes.push(`tags -> ${f || 'none'}`); }
+    if (opts.names !== undefined && opts.names !== true) { entry.meta.names = formatList([...parseList(entry.meta.names), ...parseList(opts.names)]); changes.push(`names -> ${entry.meta.names}`); }
     if (opts.branch !== undefined) { entry.meta.branches = formatList([...parseList(entry.meta.branches), ...parseList(opts.branch)]); changes.push(`branches -> ${entry.meta.branches}`); }
     if (opts.order !== undefined && opts.order !== true) { entry.meta.order = String(Number(opts.order)); changes.push(`order -> ${entry.meta.order}`); }
     if (opts.lane !== undefined) { const lid = opts.lane === true || /^(?:none|-)$/i.test(String(opts.lane)) ? '' : laneConfig(c, String(opts.lane).trim()).id; if (lid) entry.meta.lane = lid; else delete entry.meta.lane; changes.push(`lane -> ${lid || 'none'}`); }

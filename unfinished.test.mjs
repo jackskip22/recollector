@@ -142,3 +142,34 @@ test('a question about what they were handed is stopped without naming the kind 
   assert.doesNotMatch(run(root, ['check', 'Did you install recipes-1.1.zip yet?', '--kind', 'owner']).stdout, /ASK: record it/);
 });
 
+
+test('a lane\'s board names what they asked on other lanes, and board all shows every lane from any of them', () => {
+  const root = project();
+  writeFileSync(join(root, 'records/config.json'), '{"timezone": "UTC", "lanes": {"web": {"name": "the website"}, "app": {"name": "the app"}}}\n');
+  const cite = said(root, 'build the export button in the app', 9), file = join(root, 'records/words', `${cite.slice(0, 10)}.md`);
+  writeFileSync(file, readFileSync(file, 'utf8').replace('source: prompt\n', 'source: prompt\nlane: app\n'));
+  const web = run(root, ['board', 'web']).stdout, all = run(root, ['board', 'all', '--full']);
+  assert.doesNotMatch(web, /export button/);
+  assert.match(web, /THEY ASKED ON OTHER LANES, STILL OPEN: 1 on app\. All of them: recollector board all/);
+  assert.equal(all.status, 0, all.stderr);
+  assert.match(all.stdout, /export button/);
+  assert.match(run(root, ['board', 'app']).stdout, /export button/);
+});
+
+test('a branch an open item names that only origin has is said, and once it is fetched the work on it is shown', () => {
+  const root = project(), bare = mkdtempSync(join(tmpdir(), 'unfinished-origin-'));
+  git(bare, 'init', '-q', '--bare', '-b', 'main');
+  git(root, 'remote', 'add', 'origin', bare); git(root, 'push', '-q', '-u', 'origin', 'main');
+  git(root, 'checkout', '-q', '-b', 'task/fast-search'); writeFileSync(join(root, 'search.txt'), 'fast\n');
+  git(root, 'add', '-A'); git(root, 'commit', '-qm', 'fast search'); git(root, 'push', '-q', 'origin', 'task/fast-search');
+  git(root, 'checkout', '-q', 'main');
+  git(root, 'branch', '-q', '-D', 'task/fast-search'); git(root, 'update-ref', '-d', 'refs/remotes/origin/task/fast-search');
+  item(root, 'faster-search', {title: 'A faster search', words: said(root, 'make the search twice as fast', 20), next: 'land task/fast-search, then docs/search and tool/nothing-there', moved: 17});
+  const before = board(root);
+  assert.match(before, /NOT ON THIS MACHINE \(1\), so the board cannot tell what is built there: git fetch origin task\/fast-search\n/);
+  assert.doesNotMatch(before, /BUILT, NOT OUT/);
+  git(root, 'fetch', '-q', 'origin', 'task/fast-search:refs/remotes/origin/task/fast-search');
+  const after = board(root);
+  assert.doesNotMatch(after, /NOT ON THIS MACHINE/);
+  assert.match(after, /BUILT, NOT OUT, 17h .*on task\/fast-search/);
+});

@@ -7,7 +7,7 @@ import {
   escRegex, fail, findDecisions, gitStateFile, hasPersonCite, isLiveWork, isMissionDecision,
   loadDecisions, loadFundamentals, loadProcedures, loadWords, loadWork, noteShownLater, optionText,
   printProcedure, procedureScopes, proceduresOn, searchText, settledKeys, splitProseSentences,
-  standingWords, stemOf, topicTokens, touches, unwrapProcedureSteps,
+  standingWords, stemOf, topicTokens, touches, unwrapProcedureSteps, handedIn, typedIn
 } from './core.mjs';
 import {checkDraftCites} from './cite.mjs';
 import {answeredAlready, answeredLines, formatNoDecided, unrecordedAskReminders} from './choice.mjs';
@@ -674,7 +674,7 @@ export function beforeReport(root, cfg, text, opts = {}) {
 }
 
 function readDraftWithPaths(root, rest) {
-  if (!rest.length || (rest.length === 1 && rest[0] === '-')) return {text: process.stdin.isTTY ? '' : readFileSync(0, 'utf8'), paths: []};
+  if (!rest.length || (rest.length === 1 && rest[0] === '-')) return {text: typedIn() ? '' : handedIn(), paths: []};
   const paths = rest.map(a => [resolve(process.cwd(), a), resolve(root, a)].find(p => existsSync(p) && statSync(p).isFile()));
   return paths.every(Boolean) ? {text: paths.map(p => readFileSync(p, 'utf8')).join('\n'), paths} : {text: rest.join(' '), paths: []};
 }

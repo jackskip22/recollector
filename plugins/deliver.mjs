@@ -4,14 +4,14 @@ import {appendFileSync, existsSync, mkdirSync, mkdtempSync, readdirSync, readFil
 import {tmpdir} from 'node:os';
 import {basename, dirname, join, relative, resolve, sep} from 'node:path';
 import {inflateRawSync} from 'node:zlib';
-import {cmdSettled, inspectFindingsSection, keepAssessed, CLOSED_STATUSES, COMMON, RULE_STOP, cleanBranchRef, clip, detectDraftKind, escRegex, fail, findRecord, gitTry, hasGitRemote, latestItemTimestamp, loadDecisions, loadProcedures, loadWork, nowInZone, optionBody, optionText, parseTimestamp, posix, printProcedure, readMyLane, readRecords, redactKeys, shortStamp, slugify, standingWords, withRecordsLock, writeFileAtomic, writeItem} from '../core.mjs';
+import {cmdSettled, inspectFindingsSection, keepAssessed, CLOSED_STATUSES, COMMON, RULE_STOP, cleanBranchRef, clip, detectDraftKind, escRegex, fail, findRecord, gitTry, hasGitRemote, latestItemTimestamp, loadDecisions, loadProcedures, loadWork, nowInZone, optionBody, optionText, parseTimestamp, posix, printProcedure, readMyLane, readRecords, redactKeys, shortStamp, slugify, standingWords, withRecordsLock, writeFileAtomic, writeItem, handedIn} from '../core.mjs';
 import {isPidAlive, loadRuns, packetCodeOf, parseRunOutput, runsDir, upsertRunRecord} from '../watch.mjs';
 
 
 export const PACKET_LAUNCH_DELAY_MS = 5 * 60 * 1000;
 export const PACKET_RETURN_WINDOW_MS = 6 * 3600 * 1000;
 
-export function buildPacket(root, cfg, {name, title = '', product = '', body = '', base = '', outFile = '', holder = 'outside-worker', lane = '', procedureId = '', openItem = true, job = ''} = {}) {
+export function buildPacket(root, cfg, {name, title = '', product = '', body = '', base = '', outFile = '', holder = 'outside-worker', lane = '', procedureId = '', openItem = true, project = ''} = {}) {
   if (!name) fail('packet name is required');
   const fundamentals = readRecords(root, cfg, 'fundamentals'), decisions = readRecords(root, cfg, 'decisions').items, wordsData = readRecords(root, cfg, 'words');
   const facts = standingWords(root, cfg, decisions, wordsData), parts = [`# Packet ${name}`];
@@ -28,7 +28,7 @@ export function buildPacket(root, cfg, {name, title = '', product = '', body = '
   if (outFile) writeFileAtomic(resolve(root, outFile), content);
   const item = openItem ? writeItem(root, cfg, 'open', {
     title: title || `Packet ${name}`, status: 'running', holder, lane: lane || undefined,
-    tags: ['packet', name.toLowerCase(), ...(job ? [`job:${job}`] : [])], next: `Sent${base ? ` on ${base}` : ''}; waiting for return`,
+    tags: ['packet', name.toLowerCase(), ...(project ? [`project:${project}`] : [])], next: `Sent${base ? ` on ${base}` : ''}; waiting for return`,
   }) : null;
   return {name, content, outFile: outFile ? resolve(root, outFile) : '', item};
 }
@@ -224,7 +224,7 @@ export function cmdPackets(root, cfg, flags, pos) {
       name: pos[1] || optionText(flags.name), title: optionText(flags.title), product: optionText(flags.product),
       body: flags.body !== undefined ? optionBody(flags.body) : '', base: optionText(flags.base),
       outFile: optionText(flags.out), holder: optionText(flags.holder) || 'outside-worker',
-      lane: optionText(flags.lane), procedureId: optionText(flags.procedure), openItem: flags['no-item'] !== true, job: optionText(flags.job),
+      lane: optionText(flags.lane), procedureId: optionText(flags.procedure), openItem: flags['no-item'] !== true, project: optionText(flags.project),
     });
     if (res.outFile) console.log(`packet ${res.name} written to ${res.outFile}${res.item ? ` (item ${res.item.id})` : ''}`);
     else process.stdout.write(res.content);
@@ -560,7 +560,7 @@ export function cmdReturn(root, cfg, flags, pos) {
   const inputArg = pos[0] || '', name = pos[1] || optionText(flags.name);
   if (!inputArg || !name) fail('usage: recollector return <zip|text> <name> [--base REF] [--repo PATH] [--item ID] [--worker NAME] [--branch BRANCH] [--remote REMOTE] [--no-push]');
   let inputAbs = '', stdinText = null;
-  if (inputArg === '-') stdinText = readFileSync(0, 'utf8');
+  if (inputArg === '-') stdinText = handedIn();
   else { inputAbs = [resolve(process.cwd(), inputArg), resolve(root, inputArg)].find(p => existsSync(p)) || ''; if (!inputAbs) fail(`return input not found: ${inputArg}`); }
   const remote = optionText(flags.remote) || cfg.raw?.returns?.remote || 'origin';
   const rawRepo = optionText(flags.repo) || cfg.raw?.returns?.repo || '', repoDir = rawRepo ? resolve(root, rawRepo) : root;

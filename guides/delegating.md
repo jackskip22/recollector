@@ -2,6 +2,11 @@
 
 These handoffs preserve the person's intent and usable work when sessions end.
 
+For an agent that reaches the repository, `recollector job start "<what>" --to <who>` does most of this: the brief stands on the job's page
+with the person's words and the exact start, every report carries its commit, and `recollector jobs` names what nobody took, what was
+finished and is on no branch that goes out, and what waits for you. What follows is what makes a good brief, and how to work with one that
+cannot reach the repository: write its page for it, with `job take <job>` and `job say "<line>" --job <job> --as <who>`.
+
 1. Send a self-contained packet: the person's settled decisions, why in their words, the exact starting revision,
    what proves the work done, and what to return and where. Select the starting branch and copy its full hash from
    `git rev-parse HEAD`. The worker should not have to reconstruct the intent or guess which code was meant.

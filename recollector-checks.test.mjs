@@ -333,7 +333,7 @@ describe('recollector draft checks and optional hooks', () => {
     const settingsFile = join(root, '.claude', 'settings.json');
     const existingStart = {hooks: [{type: 'command', command: 'echo workspace-start'}]};
     writeFileSync(settingsFile, JSON.stringify({permissions: {allow: ['Read']}, hooks: {SessionStart: [existingStart]}}));
-    assert.match(check(['init', '--claude-code']), /7 hook\(s\) written/);
+    assert.match(check(['init', '--claude-code']), /8 hook\(s\) written/);
     const settings = JSON.parse(readFileSync(settingsFile, 'utf8'));
     assert.deepEqual(settings.permissions, {allow: ['Read']});
     assert.deepEqual(settings.hooks.SessionStart[0], existingStart);
@@ -735,11 +735,11 @@ describe('recollector team-on-track core acceptance tests', () => {
     assert.ok(!existsSync(join(root, 'records', 'backlog.md')), 'tidy writes no second list');
   });
 
-  it('10. a job stays open while a piece under it is open, and closes once each piece is done or dropped by name', () => {
-    runCmd(root, ['item', 'open', '--name', 'split', '--title', 'Split the paint app out of the editor', '--holder', 'lead', '--tags', 'job']);
-    runCmd(root, ['item', 'open', '--name', 'split-ios', '--title', 'iOS piece', '--holder', 'ann', '--job', 'split']);
-    runCmd(root, ['item', 'open', '--name', 'split-web', '--title', 'Website piece', '--holder', 'bob', '--job', 'split']);
-    assert.match(runCmd(root, ['item', 'jobs']).stdout, /JOBS \(1; .*\n- Split the paint app out of the editor \[lead\]: 2 open: iOS piece \(ann\); Website piece \(bob\)/);
+  it('10. a project stays open while a piece under it is open, and closes once each piece is done or dropped by name', () => {
+    runCmd(root, ['item', 'open', '--name', 'split', '--title', 'Split the paint app out of the editor', '--holder', 'lead', '--tags', 'project']);
+    runCmd(root, ['item', 'open', '--name', 'split-ios', '--title', 'iOS piece', '--holder', 'ann', '--project', 'split']);
+    runCmd(root, ['item', 'open', '--name', 'split-web', '--title', 'Website piece', '--holder', 'bob', '--project', 'split']);
+    assert.match(runCmd(root, ['projects']).stdout, /PROJECTS \(1; .*\n- Split the paint app out of the editor \[split\] \| lead: 2 open/);
     const kept = runCmd(root, ['item', 'done', 'split', '--outcome', 'all three apps']).stdout;
     assert.match(kept, /kept open split as closing: 2 still open under it\n- piece split-ios \(ann\)\n- piece split-web \(bob\)/);
     assert.match(readFileSync(join(root, 'records', 'work', 'split.md'), 'utf8'), /^status: closing$/m);

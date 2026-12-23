@@ -1,12 +1,14 @@
-import {existsSync, readFileSync, readdirSync, writeFileSync} from 'node:fs';
+import {existsSync, readFileSync, readdirSync, statSync, writeFileSync} from 'node:fs';
 import {basename, join} from 'node:path';
 import {
-  CLOSED_STATUSES, appendRowAtomic, clip, dispositionsPath, extractCitedWordIds, formatAge, gitOut, gitStateFile, isJobItem, isPersonWords,
+  CLOSED_STATUSES, appendRowAtomic, clip, dispositionsPath, extractCitedWordIds, formatAge, gitOut, gitStateFile, isPersonWords,
   laneGroup, loadDecisions, loadProcedures, loadWords, loadWork, nowInZone, resolveBranchRef, shortStamp, stampMs, withRecordsLock,
 } from './core.mjs';
+import {isProject} from './projects.mjs';
 import {progressMs} from './brief.mjs';
 import {askTokens, questionsIn} from './choice.mjs';
 import {unheldOrders} from './health.mjs';
+import {jobLife} from './jobs.mjs';
 
 const HOUR = 3600e3, DAY = 24 * HOUR;
 const BRANCH = /(?<![\w./-])([a-z0-9][a-z0-9_.-]*\/[A-Za-z0-9._-]+(?:\/[A-Za-z0-9._-]+)*)(?![\w/-])/g;
@@ -25,15 +27,26 @@ function builtBranches(root, cfg, items, since) {
   if (young.length) for (const [r, t] of list([...refs.map(r => `--no-merged=${r}`), ...young])) at.set(short(r), Number(t) * 1000);
   return at;
 }
+function notHere(root, cfg, items, since, nowZ) {
+  const has = new Set(gitOut(root, ['for-each-ref', '--format=%(refname)', 'refs/remotes/origin', 'refs/heads'], 20000).split('\n').map(r => r.replace(/^refs\/(?:remotes\/origin|heads)\//, '')));
+  const names = [...new Set(items.filter(w => progressMs(w, cfg, nowZ) >= since).flatMap(namesIn))].filter(b => !has.has(b) && !existsSync(join(root, b)));
+  if (!names.length || !gitOut(root, ['config', 'remote.origin.url'], 5000).trim()) return [];
+  const file = gitStateFile(root, 'origin-heads'), kept = existsSync(file) && nowZ.epochMs - statSync(file).mtimeMs < HOUR;
+  const heads = kept ? readFileSync(file, 'utf8') : gitOut(root, ['ls-remote', '--heads', 'origin'], 5000);
+  if (!kept && heads) writeFileSync(file, heads);
+  const there = new Set(heads.split('\n').map(l => l.split('\trefs/heads/')[1]));
+  return names.filter(b => there.has(b));
+}
 const newestOf = (w, built) => namesIn(w).filter(n => built.has(n)).map(name => ({name, at: built.get(name)})).sort((a, b) => b.at - a.at)[0] || null;
-const isOpen = (w, items) => !CLOSED_STATUSES.has(w.status) && !['parked', 'idea', 'waiting on the owner'].includes(w.status) && !['parked', 'idea'].includes(laneGroup(w)) && !w.tags.some(t => t.toLowerCase() === 'owner') && !isJobItem(w, items);
+const isOpen = (w, items) => !CLOSED_STATUSES.has(w.status) && !['parked', 'idea', 'waiting on the owner'].includes(w.status) && !['parked', 'idea'].includes(laneGroup(w)) && !w.tags.some(t => t.toLowerCase() === 'owner') && !isProject(w, items);
 
 export function stillOpen(root, cfg, {wordsData = null, work = null, decisions = null, procedures = null, now = null} = {}) {
   const nowZ = now || nowInZone(cfg), {quiet, days} = settings(cfg), words = wordsData || loadWords(root, cfg), items = work || loadWork(root, cfg).items;
   const at = w => stampMs(w.time || w.date, cfg, nowZ), out = [];
   const open = items.filter(x => isOpen(x, items)), ours = [], built = builtBranches(root, cfg, open, nowZ.epochMs - days);
+  const lives = jobLife(root);
   for (const w of open) {
-    const moved = progressMs(w, cfg, nowZ), on = newestOf(w, built);
+    const moved = Math.max(progressMs(w, cfg, nowZ), lives.get(w.id) || 0), on = newestOf(w, built);
     const said = [...new Set([...(w.words || []), ...extractCitedWordIds(`${w.title}\n${w.body}`)])].map(c => words.byCite.get(c)).filter(x => x && isPersonWords(x)).sort((a, b) => at(b) - at(a));
     if (said.length && nowZ.epochMs - at(said[0]) <= days) {
       const still = nowZ.epochMs - Math.max(moved, at(said[0]));
@@ -48,7 +61,7 @@ export function stillOpen(root, cfg, {wordsData = null, work = null, decisions =
     if (still <= days) out.push({words: w, asked: at(w), still, built: null});
   }
   const order = list => list.sort((a, b) => Number(Boolean(b.built)) - Number(Boolean(a.built)) || b.asked - a.asked || a.still - b.still);
-  return {asked: order(out), ours: order(ours)};
+  return {asked: order(out), ours: order(ours), away: notHere(root, cfg, open, nowZ.epochMs - days, nowZ)};
 }
 
 const askedLine = (x, cfg) => (x.words
@@ -140,8 +153,10 @@ export const onlyHereLines = (list, nowMs = Date.now()) => (!list.length ? [] : 
 export function unfinishedLines(root, cfg, {wordsData = null, work = null, now = null, lane = null, max = 5} = {}) {
   const nowZ = now || nowInZone(cfg), words = wordsData || loadWords(root, cfg);
   const open = stillOpen(root, cfg, {wordsData: words, work, decisions: loadDecisions(root, cfg).items, procedures: loadProcedures(root, cfg).items, now: nowZ});
+  const others = lane ? open.asked.filter(x => x.words?.lane && x.words.lane !== lane.id).map(x => x.words.lane) : [];
   if (lane) open.asked = open.asked.filter(x => !x.words?.lane || x.words.lane === lane.id);
-  return [...askedLines(open, cfg, {max}), ...sentLines(sentFiles(root, cfg, {wordsData: words, now: nowZ}), nowZ), ...onlyHereLines(onlyHere(root, {nowMs: nowZ.epochMs}), nowZ.epochMs), ...handedLines(handed(root, cfg, {now: nowZ}))];
+  const byLane = [...new Set(others)].sort().map(id => `${others.filter(o => o === id).length} on ${id}`).join(', ');
+  return [...askedLines(open, cfg, {max}), ...(open.away?.length ? [`NOT ON THIS MACHINE (${open.away.length}), so the board cannot tell what is built there: git fetch origin ${open.away.slice(0, 3).join(' ')}${open.away.length > 3 ? ' ...' : ''}`] : []), ...(others.length ? [`THEY ASKED ON OTHER LANES, STILL OPEN: ${byLane}. All of them: recollector board all`] : []), ...sentLines(sentFiles(root, cfg, {wordsData: words, now: nowZ}), nowZ), ...onlyHereLines(onlyHere(root, {nowMs: nowZ.epochMs}), nowZ.epochMs), ...handedLines(handed(root, cfg, {now: nowZ}))];
 }
 
 export function nudge(root, cfg) {
